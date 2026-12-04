@@ -19,6 +19,36 @@ const SERVER_SECRET_KEYS = [
   'BETTER_AUTH_URL',
 ];
 
+function removeLocalEnvironmentFiles(directory: string): string[] {
+  if (!fs.existsSync(directory)) return [];
+  const removed: string[] = [];
+
+  const walk = (current: string): void => {
+    for (const entry of fs.readdirSync(current, {withFileTypes: true})) {
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        continue;
+      }
+
+      const name = entry.name.toLowerCase();
+      const isEnvironmentFile =
+        name === '.dev.vars' ||
+        name.startsWith('.dev.vars.') ||
+        name === '.env' ||
+        name.startsWith('.env.');
+      if (isEnvironmentFile) {
+        // Fail the build if removal fails; do not silently ship a local secret file.
+        fs.unlinkSync(fullPath);
+        removed.push(path.relative(directory, fullPath));
+      }
+    }
+  };
+
+  walk(directory);
+  return removed;
+}
+
 export default defineConfig(({command}) => {
   return {
     plugins: [
@@ -62,19 +92,11 @@ export default defineConfig(({command}) => {
               }
             }
           }
-          // Ensure .dev.vars or local secret files are never distributed in build output
-          const forbiddenDistFiles = [
-            path.resolve(__dirname, 'dist/reelmark/.dev.vars'),
-            path.resolve(__dirname, 'dist/.dev.vars'),
-          ];
-          for (const file of forbiddenDistFiles) {
-            if (fs.existsSync(file)) {
-              try {
-                fs.unlinkSync(file);
-              } catch {
-                // ignore
-              }
-            }
+          // Scan every build target recursively, not only the known Worker output path.
+          const distDir = path.resolve(__dirname, 'dist');
+          const removedSecretFiles = removeLocalEnvironmentFiles(distDir);
+          if (removedSecretFiles.length > 0) {
+            console.info(`[build-security] Removed ${removedSecretFiles.length} local environment file(s) from dist output.`);
           }
         },
       },

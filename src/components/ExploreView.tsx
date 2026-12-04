@@ -1,6 +1,7 @@
 import {Compass, Loader2} from 'lucide-react';
 import {useState} from 'react';
 import type {CustomCollection, DiscoveredTitle, DiscoveryResponse, LibraryItem} from '../shared/types';
+import {partitionDiscoveryResults} from '../shared/discoveryResults';
 import {ResultCard} from './ResultCard';
 
 const ARCHIVAL_IMAGE = '/src/assets/images/explore_archival_animation_1796412409030.jpg';
@@ -88,6 +89,7 @@ export function ExploreView({
   const [activePreset, setActivePreset] = useState<string>('forgotten_cartoons');
   const [countryFacet, setCountryFacet] = useState('');
   const [eraFacet, setEraFacet] = useState('');
+  const resultGroups = partitionDiscoveryResults(response?.results || []);
 
   return (
     <div className="mx-auto max-w-6xl px-6 py-10 space-y-10">
@@ -201,27 +203,58 @@ export function ExploreView({
               {response.query}
             </h2>
             <span className="font-mono-tabular text-xs text-[#9C9890]">
-              {response.results.length} verified discoveries
+              {resultGroups.verified.length} verified · {resultGroups.discoveryLeads.length} leads
             </span>
           </div>
-          {response.results.length === 0 ? (
+          {resultGroups.verified.length === 0 && resultGroups.discoveryLeads.length === 0 ? (
             <p className="rounded-xl border border-white/10 bg-[#16181D] p-6 text-sm text-[#9C9890]">
               No titles matched those exact facets. Clear the country or era filter to broaden the thread.
             </p>
           ) : (
-            <div className="space-y-4">
-              {response.results.map((item) => (
-                <ResultCard
-                  key={item.itemKey}
-                  item={item}
-                  libraryEntry={libraryByKey.get(item.itemKey)}
-                  collections={collections}
-                  onSaveUpdate={onSaveUpdate}
-                  onToggleCollection={onToggleCollection}
-                  onExcludeTitle={onExcludeTitle}
-                  onExploreSimilar={onExploreSimilar}
-                />
-              ))}
+            <div className="space-y-6">
+              {resultGroups.verified.length > 0 && (
+                <section className="space-y-3">
+                  <h3 className="font-display text-lg text-[#F3F1EC]">
+                    Verified discoveries ({resultGroups.verified.length})
+                  </h3>
+                  {resultGroups.verified.map((item) => (
+                    <ResultCard
+                      key={item.itemKey}
+                      item={item}
+                      libraryEntry={libraryByKey.get(item.itemKey)}
+                      collections={collections}
+                      onSaveUpdate={onSaveUpdate}
+                      onToggleCollection={onToggleCollection}
+                      onExcludeTitle={onExcludeTitle}
+                      onExploreSimilar={onExploreSimilar}
+                    />
+                  ))}
+                </section>
+              )}
+              {resultGroups.discoveryLeads.length > 0 && (
+                <section className="space-y-3">
+                  <div>
+                    <h3 className="font-display text-lg text-amber-200">
+                      Discovery leads ({resultGroups.discoveryLeads.length})
+                    </h3>
+                    <p className="text-xs text-[#9C9890]">
+                      These candidates have not been independently corroborated and are not counted as verified discoveries.
+                    </p>
+                  </div>
+                  {resultGroups.discoveryLeads.map((item) => (
+                    <ResultCard
+                      key={item.itemKey}
+                      item={item}
+                      libraryEntry={libraryByKey.get(item.itemKey)}
+                      collections={collections}
+                      onSaveUpdate={onSaveUpdate}
+                      onToggleCollection={onToggleCollection}
+                      onExcludeTitle={onExcludeTitle}
+                      onExploreSimilar={onExploreSimilar}
+                    />
+                  ))}
+                </section>
+              )}
             </div>
           )}
         </div>

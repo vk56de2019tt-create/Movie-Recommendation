@@ -3,6 +3,7 @@ import test from 'node:test';
 import type {D1Database, KVNamespace} from '@cloudflare/workers-types';
 import {
   computeEvidenceScore,
+  constrainModelScoresToEvidence,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
   type WorkspaceDiscoveryContext,
@@ -22,6 +23,7 @@ import {
   validateWatchableCandidate,
 } from '../src/worker/sources/candidateValidator.ts';
 import type {RawCandidate} from '../src/worker/sources/types.ts';
+import {partitionDiscoveryResults} from '../src/shared/discoveryResults.ts';
 
 interface MockDbOptions {
   tasteSignals?: Array<{dimension: string; value: string; weight: number}>;
@@ -838,7 +840,7 @@ test('16. Forum discussions and unproduced project rumors are rejected', () => {
   });
   const val = validateWatchableCandidate(forumCandidate, {requestedCategory: 'everything'});
   assert.equal(val.valid, false);
-  assert.match(val.reason || '', /News announcement, forum discussion, or unproduced project rumor/i);
+  assert.match(val.reason || '', /Source discussion or unproduced project page/i);
 });
 
 test('17. Missing character and mood evidence earns zero score', () => {
@@ -899,3 +901,83 @@ test('19. Unverified discovery leads never count as verified picks', () => {
 });
 
 
+
+
+test('20. NIM scores are capped by independent deterministic evidence', () => {
+  const evidence = {
+    premiseSimilarity: 8,
+    genreAlignment: 7,
+    narrativeSimilarity: 0,
+    characterSimilarity: 0,
+    moodAtmosphere: 0,
+    userPreferences: 4,
+    confidence: 'low' as const,
+    evidenceCount: 2,
+  };
+  const calibrated = constrainModelScoresToEvidence(
+    {
+      premiseSimilarity: 25,
+      genreAlignment: 20,
+      narrativeSimilarity: 20,
+      characterSimilarity: 15,
+      moodAtmosphere: 15,
+    },
+    evidence,
+  );
+
+  assert.equal(calibrated.premiseSimilarity, 8);
+  assert.equal(calibrated.genreAlignment, 7);
+  assert.equal(calibrated.narrativeSimilarity, 0);
+  assert.equal(calibrated.characterSimilarity, 0);
+  assert.equal(calibrated.moodAtmosphere, 0);
+  assert.equal(calibrated.userPreferences, 4);
+  assert.equal(calibrated.evidenceCount, 2);
+  assert.notEqual(calibrated.confidence, 'high');
+});
+
+test('21. Verified results and discovery leads are partitioned for accurate UI accounting', () => {
+  const groups = partitionDiscoveryResults([
+    {title: 'Catalog-backed title', verifiedBySources: true},
+    {title: 'Unverified web lead', verifiedBySources: false},
+    {title: 'Second verified title', verifiedBySources: true},
+  ]);
+
+  assert.deepEqual(groups.verified.map((item) => item.title), ['Catalog-backed title', 'Second verified title']);
+  assert.deepEqual(groups.discoveryLeads.map((item) => item.title), ['Unverified web lead']);
+});
+
+test('22. Unverified search links cannot verify a candidate by domain count alone', () => {
+  assert.equal(
+    isCrediblyVerifiedBySources([
+      {source: 'Web Search', url: 'https://one.example/story', verified: false},
+      {source: 'Web Search', url: 'https://two.example/story', verified: false},
+    ]),
+    false,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources([
+      {source: 'Independent Catalog A', url: 'https://one.example/title', verified: true},
+      {source: 'Independent Catalog B', url: 'https://two.example/title', verified: true},
+    ]),
+    true,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources([
+      {source: 'TMDB', url: 'https://www.themoviedb.org/movie/42', verified: true},
+    ]),
+    true,
+  );
+});
+
+test('23. Announcement wording inside a real entertainment synopsis is not a false-positive rejection', () => {
+  const candidate = makeRawCandidate({
+    title: 'The Announcement',
+    categoryHint: 'movies',
+    description: 'A feature film about a public announcement that changes the lives of a close-knit community.',
+    sources: [{source: 'TMDB', url: 'https://www.themoviedb.org/movie/42', verified: true}],
+  });
+  const result = validateWatchableCandidate(candidate, {requestedCategory: 'movies'});
+
+  assert.equal(result.valid, true);
+  assert.equal(result.classifiedCategory, 'movies');
+});

@@ -10,6 +10,7 @@ import {ResultCard} from './components/ResultCard';
 import {TasteAndSetupView} from './components/TasteAndSetupView';
 import {TopNav, type ActiveTab} from './components/TopNav';
 import {DEFAULT_CATEGORIES, DISCOVERY_MODE_META, EXAMPLE_PROMPTS} from './shared/categories';
+import {partitionDiscoveryResults} from './shared/discoveryResults';
 import type {
   CategoryDefinition,
   CustomCollection,
@@ -270,6 +271,7 @@ export default function App() {
   };
 
   const activeCategoryObj = categories.find((c) => c.slug === filters.category);
+  const discoveryResultGroups = partitionDiscoveryResults(discoveryResponse?.results || []);
 
   return (
     <div className="min-h-screen bg-[#0E0F12] text-[#F3F1EC] flex flex-col">
@@ -507,7 +509,10 @@ export default function App() {
                   <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9C9890]">
                       <span className="capitalize">
-                        {discoveryResponse.mode.replace(/_/g, ' ')} · {discoveryResponse.results.length} verified picks
+                        {discoveryResponse.mode.replace(/_/g, ' ')} · {discoveryResultGroups.verified.length} verified picks
+                        {discoveryResultGroups.discoveryLeads.length > 0
+                          ? ` · ${discoveryResultGroups.discoveryLeads.length} discovery leads`
+                          : ''}
                       </span>
                       <span className="font-mono-tabular">
                         {discoveryResponse.diagnostics?.activeProvider || discoveryResponse.aiProviderUsed}
@@ -643,28 +648,59 @@ export default function App() {
                     </div>
                   </div>
 
-                  {discoveryResponse.results.length === 0 ? (
+                  {discoveryResultGroups.verified.length === 0 && discoveryResultGroups.discoveryLeads.length === 0 ? (
                     <div className="rounded-xl border border-white/10 bg-[#16181D] p-8 text-center space-y-2">
-                      <p className="text-sm text-[#F3F1EC]">No verified candidates matched your active filters.</p>
+                      <p className="text-sm text-[#F3F1EC]">No candidates matched your active filters.</p>
                       <p className="text-xs text-[#9C9890]">
                         Try loosening runtime, country, or exclusion constraints—or run Deep Research to search more
                         broadly.
                       </p>
                     </div>
                   ) : (
-                    <div className="space-y-4">
-                      {discoveryResponse.results.map((item) => (
-                        <ResultCard
-                          key={item.itemKey}
-                          item={item}
-                          libraryEntry={libraryByKey.get(item.itemKey)}
-                          collections={collections}
-                          onSaveUpdate={handleSaveUpdate}
-                          onToggleCollection={handleToggleCollection}
-                          onExcludeTitle={handleExcludeTitle}
-                          onExploreSimilar={handleExploreSimilar}
-                        />
-                      ))}
+                    <div className="space-y-6">
+                      {discoveryResultGroups.verified.length > 0 && (
+                        <section className="space-y-3">
+                          <h3 className="font-display text-lg text-[#F3F1EC]">
+                            Verified recommendations ({discoveryResultGroups.verified.length})
+                          </h3>
+                          {discoveryResultGroups.verified.map((item) => (
+                            <ResultCard
+                              key={item.itemKey}
+                              item={item}
+                              libraryEntry={libraryByKey.get(item.itemKey)}
+                              collections={collections}
+                              onSaveUpdate={handleSaveUpdate}
+                              onToggleCollection={handleToggleCollection}
+                              onExcludeTitle={handleExcludeTitle}
+                              onExploreSimilar={handleExploreSimilar}
+                            />
+                          ))}
+                        </section>
+                      )}
+                      {discoveryResultGroups.discoveryLeads.length > 0 && (
+                        <section className="space-y-3">
+                          <div>
+                            <h3 className="font-display text-lg text-amber-200">
+                              Discovery leads ({discoveryResultGroups.discoveryLeads.length})
+                            </h3>
+                            <p className="text-xs text-[#9C9890]">
+                              These candidates have not been independently corroborated. Treat them as leads, not verified picks.
+                            </p>
+                          </div>
+                          {discoveryResultGroups.discoveryLeads.map((item) => (
+                            <ResultCard
+                              key={item.itemKey}
+                              item={item}
+                              libraryEntry={libraryByKey.get(item.itemKey)}
+                              collections={collections}
+                              onSaveUpdate={handleSaveUpdate}
+                              onToggleCollection={handleToggleCollection}
+                              onExcludeTitle={handleExcludeTitle}
+                              onExploreSimilar={handleExploreSimilar}
+                            />
+                          ))}
+                        </section>
+                      )}
                     </div>
                   )}
                 </section>
