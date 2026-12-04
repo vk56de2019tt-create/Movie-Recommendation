@@ -6,6 +6,7 @@ import type {
   ResearchCandidateView,
   ResearchSessionView,
 } from '../shared/types';
+import {partitionDiscoveryResults} from '../shared/discoveryResults';
 import {ResultCard} from './ResultCard';
 
 interface DeepResearchPanelProps {
@@ -43,8 +44,6 @@ const PROGRESS_MILESTONES = [
 
 function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): DiscoveredTitle {
   const score = Math.round(c.matchScore || 0);
-  const confidence: DiscoveredTitle['confidence'] =
-    score >= 58 ? 'high' : score >= 34 ? 'medium' : score >= 14 ? 'low' : 'insufficient';
   return {
     itemKey: c.normalizedKey,
     title: c.title,
@@ -64,7 +63,6 @@ function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): 
     obscurityLabel: 'Deep Cut',
     sources: c.sources,
     matchScore: score,
-    confidence,
     verifiedBySources: c.verified,
   };
 }
@@ -85,6 +83,8 @@ export function DeepResearchPanel({
   const rankedSurvivors = session.candidates
     .filter((c) => !c.excludedReason && (c.rankOrder !== null || session.status !== 'completed'))
     .sort((a, b) => (a.rankOrder ?? 999) - (b.rankOrder ?? 999));
+  const verificationComplete = session.currentStage >= 4 || session.status === 'completed';
+  const resultGroups = partitionDiscoveryResults(rankedSurvivors);
 
   const excludedCandidates = session.candidates.filter((c) => Boolean(c.excludedReason));
 
@@ -271,9 +271,9 @@ export function DeepResearchPanel({
         <div className="space-y-4">
           <div className="flex items-baseline justify-between">
             <h3 className="font-display text-xl font-medium text-[#F3F1EC]">
-              {session.status === 'completed'
-                ? `Verified Recommendations (${rankedSurvivors.length})`
-                : `Discovered Candidates So Far (${rankedSurvivors.length})`}
+              {verificationComplete
+                ? `Verified Recommendations (${resultGroups.verified.length}) · Discovery Leads (${resultGroups.discoveryLeads.length})`
+                : `Candidates Under Investigation (${rankedSurvivors.length})`}
             </h3>
             {excludedCandidates.length > 0 && (
               <span className="text-xs text-[#9C9890]">
@@ -282,23 +282,77 @@ export function DeepResearchPanel({
             )}
           </div>
 
-          <div className="space-y-4">
-            {rankedSurvivors.slice(0, 12).map((cand) => {
-              const titleObj = toDiscoveredTitle(cand, session.category);
-              return (
-                <ResultCard
-                  key={cand.id}
-                  item={titleObj}
-                  libraryEntry={libraryByKey.get(titleObj.itemKey)}
-                  collections={collections}
-                  onSaveUpdate={onSaveUpdate}
-                  onToggleCollection={onToggleCollection}
-                  onExcludeTitle={onExcludeTitle}
-                  onExploreSimilar={onExploreSimilar}
-                />
-              );
-            })}
-          </div>
+          {verificationComplete ? (
+            <div className="space-y-6">
+              {resultGroups.verified.length > 0 && (
+                <section className="space-y-3">
+                  <h4 className="font-display text-lg text-[#F3F1EC]">
+                    Verified Recommendations ({resultGroups.verified.length})
+                  </h4>
+                  {resultGroups.verified.slice(0, 12).map((cand) => {
+                    const titleObj = toDiscoveredTitle(cand, session.category);
+                    return (
+                      <ResultCard
+                        key={cand.id}
+                        item={titleObj}
+                        libraryEntry={libraryByKey.get(titleObj.itemKey)}
+                        collections={collections}
+                        onSaveUpdate={onSaveUpdate}
+                        onToggleCollection={onToggleCollection}
+                        onExcludeTitle={onExcludeTitle}
+                        onExploreSimilar={onExploreSimilar}
+                      />
+                    );
+                  })}
+                </section>
+              )}
+              {resultGroups.discoveryLeads.length > 0 && (
+                <section className="space-y-3">
+                  <div>
+                    <h4 className="font-display text-lg text-amber-200">
+                      Discovery Leads ({resultGroups.discoveryLeads.length})
+                    </h4>
+                    <p className="text-xs text-[#9C9890]">
+                      These candidates have not passed independent source verification and are not counted as verified recommendations.
+                    </p>
+                  </div>
+                  {resultGroups.discoveryLeads.slice(0, 12).map((cand) => {
+                    const titleObj = toDiscoveredTitle(cand, session.category);
+                    return (
+                      <ResultCard
+                        key={cand.id}
+                        item={titleObj}
+                        libraryEntry={libraryByKey.get(titleObj.itemKey)}
+                        collections={collections}
+                        onSaveUpdate={onSaveUpdate}
+                        onToggleCollection={onToggleCollection}
+                        onExcludeTitle={onExcludeTitle}
+                        onExploreSimilar={onExploreSimilar}
+                      />
+                    );
+                  })}
+                </section>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {rankedSurvivors.slice(0, 12).map((cand) => {
+                const titleObj = toDiscoveredTitle(cand, session.category);
+                return (
+                  <ResultCard
+                    key={cand.id}
+                    item={titleObj}
+                    libraryEntry={libraryByKey.get(titleObj.itemKey)}
+                    collections={collections}
+                    onSaveUpdate={onSaveUpdate}
+                    onToggleCollection={onToggleCollection}
+                    onExcludeTitle={onExcludeTitle}
+                    onExploreSimilar={onExploreSimilar}
+                  />
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
     </section>

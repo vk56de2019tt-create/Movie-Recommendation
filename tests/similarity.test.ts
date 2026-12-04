@@ -944,6 +944,13 @@ test('21. Verified results and discovery leads are partitioned for accurate UI a
 
   assert.deepEqual(groups.verified.map((item) => item.title), ['Catalog-backed title', 'Second verified title']);
   assert.deepEqual(groups.discoveryLeads.map((item) => item.title), ['Unverified web lead']);
+
+  const researchGroups = partitionDiscoveryResults([
+    {title: 'Verified research candidate', verified: true},
+    {title: 'Unverified research candidate', verified: false},
+  ]);
+  assert.deepEqual(researchGroups.verified.map((item) => item.title), ['Verified research candidate']);
+  assert.deepEqual(researchGroups.discoveryLeads.map((item) => item.title), ['Unverified research candidate']);
 });
 
 test('22. Unverified search links cannot verify a candidate by domain count alone', () => {
