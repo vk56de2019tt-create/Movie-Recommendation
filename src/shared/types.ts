@@ -52,6 +52,17 @@ export interface SourceLink {
   verified: boolean;
 }
 
+export interface MatchScoreBreakdown {
+  premiseSimilarity: number;
+  genreAlignment: number;
+  narrativeSimilarity: number;
+  characterSimilarity: number;
+  moodAtmosphere: number;
+  userPreferences: number;
+  confidence: 'high' | 'medium' | 'low' | 'insufficient';
+  evidenceCount: number;
+}
+
 export interface DiscoveredTitle {
   itemKey: string;
   title: string;
@@ -73,7 +84,52 @@ export interface DiscoveredTitle {
   posterUrl?: string | null;
   sources: SourceLink[];
   matchScore: number;
+  confidence?: 'high' | 'medium' | 'low' | 'insufficient';
+  scoreBreakdown?: MatchScoreBreakdown;
   verifiedBySources: boolean;
+}
+
+export interface ResolvedReferenceWork {
+  requestedTitle: string;
+  resolvedTitle: string;
+  mediaType: string;
+  year?: number | null;
+  genres: string[];
+  creators?: string | null;
+  synopsis: string;
+  sourceName: string;
+  sourceUrl: string;
+  resolved: boolean;
+}
+
+export interface SimilarityProfile {
+  references: ResolvedReferenceWork[];
+  sharedGenres: string[];
+  sharedPremiseTraits: string[];
+  protagonistArchetypes: string[];
+  characterDynamics: string[];
+  writingStyle: string[];
+  themes: string[];
+  atmosphere: string[];
+  pacing: string;
+  storyStructure: string[];
+  visualStyle: string[];
+  searchAngles: Array<{
+    angle: string;
+    query: string;
+    rationale: string;
+  }>;
+  analysisSource: 'nim_tool_agent' | 'nim_analysis' | 'deterministic_metadata_analysis';
+}
+
+export interface AiDiagnostics {
+  configuredModel: string;
+  activeProvider: string;
+  nimConfigured: boolean;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  nimErrorType?: string;
+  toolsInvoked: string[];
 }
 
 export interface DiscoveryResponse {
@@ -83,6 +139,9 @@ export interface DiscoveryResponse {
   interpretedIntent: InterpretedIntent;
   aiProviderUsed: string;
   fallbackUsed: boolean;
+  fallbackReason?: string;
+  diagnostics?: AiDiagnostics;
+  similarityProfile?: SimilarityProfile;
   sourcesConsulted: SourceProviderStatus[];
   results: DiscoveredTitle[];
   editorialNote?: string;
@@ -175,6 +234,8 @@ export interface ResearchSessionView {
     executiveSummary: string;
     aiProviderUsed: string;
     fallbackUsed: boolean;
+    fallbackReason?: string;
+    diagnostics?: AiDiagnostics;
     crossCheckNotes: string[];
   } | null;
   steps: ResearchStepLog[];

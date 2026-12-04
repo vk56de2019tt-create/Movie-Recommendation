@@ -1,4 +1,5 @@
 import type {
+  AiDiagnostics,
   DiscoveredTitle,
   DiscoveryFilters,
   DiscoveryMode,
@@ -8,7 +9,8 @@ import type {
   TemporaryOverrides,
 } from '../../shared/types';
 import {RequestBudget, type WorkerEnv} from '../env';
-import {NimClient} from '../nim';
+import {NimClient, type NimErrorType} from '../nim';
+import {classifyMediaType, validateWatchableCandidate} from '../sources/candidateValidator';
 import {
   searchInternetArchive,
   searchJikan,
@@ -22,11 +24,13 @@ import {mergeRawCandidates, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
   checkCandidateExcluded,
+  computeEvidenceScore,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
   loadWorkspaceDiscoveryContext,
   type WorkspaceDiscoveryContext,
 } from './contextBuilder';
+import {executeSimilarToDiscovery} from './similarityEngine';
 
 export interface ModeRequestPayload {
   mode: Exclude<DiscoveryMode, 'deep_research'>;
@@ -64,10 +68,20 @@ async function interpretWithNimOrFallback(
   overrides: TemporaryOverrides,
   ctx: WorkspaceDiscoveryContext,
   budget: RequestBudget,
-): Promise<{intent: InterpretedIntent; providerLabel: string}> {
+): Promise<{
+  intent: InterpretedIntent;
+  providerLabel: string;
+  fallbackReason?: string;
+  errorType?: NimErrorType;
+}> {
   const fallback = deterministicInterpretPrompt(query, filters.category, filters, overrides);
   if (!nim.isConfigured) {
-    return {intent: fallback, providerLabel: 'deterministic-metadata-fallback'};
+    return {
+      intent: fallback,
+      providerLabel: 'deterministic-metadata-fallback',
+      fallbackReason: 'NVIDIA_NIM_API_KEY is not configured in Worker secrets.',
+      errorType: 'unconfigured',
+    };
   }
 
   const tasteContext =
@@ -109,12 +123,17 @@ Hard Exclusions (avoid): ${ctx.exclusions.map((e) => e.value).join(', ') || 'non
 
   const res = await nim.completeJson<Partial<InterpretedIntent>>(systemPrompt, userPrompt, budget, {
     temperature: 0.25,
-    maxTokens: 700,
-    timeoutMs: 9000,
+    maxTokens: 1100,
+    timeoutMs: 11000,
   });
 
   if (!res.ok || !res.data) {
-    return {intent: fallback, providerLabel: res.providerLabel};
+    return {
+      intent: fallback,
+      providerLabel: res.providerLabel,
+      fallbackReason: res.errorMessage,
+      errorType: res.errorType,
+    };
   }
 
   return {
@@ -153,18 +172,31 @@ async function rankWithNimOrFallback(
   filters: DiscoveryFilters,
   modeBoost: 'balanced' | 'obscurity' | 'mood' | 'serendipity',
   budget: RequestBudget,
+  priorError: {reason?: string; type?: NimErrorType},
   limit = 8,
-): Promise<{results: DiscoveredTitle[]; editorialNote: string; providerLabel: string; fallbackUsed: boolean}> {
+): Promise<{
+  results: DiscoveredTitle[];
+  editorialNote: string;
+  providerLabel: string;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  nimErrorType?: NimErrorType;
+}> {
   const deterministic = deterministicScoreAndFormat(candidates, query, intent, ctx, filters, modeBoost, limit);
   if (!nim.isConfigured || candidates.length === 0) {
+    const reason = !nim.isConfigured
+      ? 'NVIDIA_NIM_API_KEY is not configured in Worker secrets.'
+      : 'No verified candidates matched all active filters and exclusions.';
     return {
       results: deterministic,
       editorialNote:
         candidates.length === 0
           ? 'No verified candidates matched all active filters and exclusions.'
-          : 'Ranked using deterministic multi-source verification and your active taste profile.',
+          : 'Ranked using deterministic multi-source evidence scoring and your active taste profile.',
       providerLabel: 'deterministic-metadata-fallback',
-      fallbackUsed: true,
+      fallbackUsed: !nim.isConfigured,
+      fallbackReason: !nim.isConfigured ? reason : undefined,
+      nimErrorType: !nim.isConfigured ? 'unconfigured' : undefined,
     };
   }
 
@@ -172,7 +204,7 @@ async function rankWithNimOrFallback(
     index: idx,
     title: c.title,
     year: c.year,
-    category: c.categoryHint,
+    category: classifyMediaType(c.title, c.description, c.categoryHint),
     runtimeMinutes: c.runtimeMinutes,
     creators: c.creators,
     genres: c.genres.slice(0, 4),
@@ -185,6 +217,7 @@ async function rankWithNimOrFallback(
 CRITICAL GROUNDING RULES:
 - NEVER invent titles, years, creators, ratings, or URLs.
 - Only select candidate indices present in the input array.
+- Score honestly from candidate evidence (0..98). Never inflate weak matches.
 - Return valid JSON:
 {
   "editorialNote": string,
@@ -216,14 +249,17 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       moods?: string[];
       obscurityLabel?: DiscoveredTitle['obscurityLabel'];
     }>;
-  }>(systemPrompt, userPrompt, budget, {temperature: 0.3, maxTokens: 1300, timeoutMs: 11000});
+  }>(systemPrompt, userPrompt, budget, {temperature: 0.3, maxTokens: 1600, timeoutMs: 14000});
 
   if (!res.ok || !res.data?.picks?.length) {
+    const reason = res.errorMessage || priorError.reason || 'NVIDIA NIM ranking did not return valid picks.';
     return {
       results: deterministic,
-      editorialNote: 'Ranked via grounded multi-source scoring (NIM ranking unavailable or skipped).',
+      editorialNote: `Ranked via deterministic multi-source evidence scoring (${reason}).`,
       providerLabel: res.providerLabel,
       fallbackUsed: true,
+      fallbackReason: reason,
+      nimErrorType: res.errorType || priorError.type || 'invalid_response',
     };
   }
 
@@ -241,10 +277,23 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     }
     seenIndices.add(pick.index);
     const raw = candidates[pick.index];
+    const classified = classifyMediaType(raw.title, raw.description, raw.categoryHint);
+    const breakdown = computeEvidenceScore(raw, query, intent, ctx, filters, modeBoost);
+    const rawScore = Math.max(0, Math.min(98, Math.round(pick.matchScore ?? 72)));
+    const confidence: DiscoveredTitle['confidence'] =
+      rawScore >= 65 && breakdown.evidenceCount >= 2
+        ? 'high'
+        : rawScore >= 40
+          ? 'medium'
+          : rawScore >= 20
+            ? 'low'
+            : 'insufficient';
+    if (confidence === 'insufficient') continue;
+
     groundedResults.push({
       itemKey: raw.normalizedKey,
       title: raw.title,
-      category: raw.categoryHint || filters.category,
+      category: classified,
       year: raw.year ?? null,
       runtimeMinutes: raw.runtimeMinutes ?? null,
       country: raw.country ?? null,
@@ -261,18 +310,23 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       availabilityHint: raw.sources[0]?.source === 'Internet Archive' ? 'Streamable on Internet Archive' : null,
       posterUrl: raw.posterUrl ?? null,
       sources: raw.sources,
-      matchScore: Math.max(30, Math.min(99, Math.round(pick.matchScore ?? 82))),
+      matchScore: rawScore,
+      confidence,
+      scoreBreakdown: {...breakdown, confidence},
       verifiedBySources: true,
     });
     if (groundedResults.length >= limit) break;
   }
 
   if (groundedResults.length === 0) {
+    const reason = 'NIM ranking returned no verified picks above minimum confidence threshold.';
     return {
       results: deterministic,
-      editorialNote: 'Ranked via deterministic multi-source verification.',
+      editorialNote: `Ranked via deterministic multi-source evidence scoring (${reason}).`,
       providerLabel: 'deterministic-metadata-fallback',
       fallbackUsed: true,
+      fallbackReason: reason,
+      nimErrorType: 'invalid_response',
     };
   }
 
@@ -289,6 +343,38 @@ export async function executeDiscoveryMode(
   workspaceId: string,
   payload: ModeRequestPayload,
 ): Promise<DiscoveryResponse> {
+  // Route Similar To through the dedicated multi-entity reference resolution & similarity engine
+  if (payload.mode === 'similar_to') {
+    const response = await executeSimilarToDiscovery(env, workspaceId, {
+      query: payload.query,
+      filters: payload.filters,
+      overrides: payload.overrides,
+    });
+
+    await env.DB.prepare(
+      `INSERT INTO discovery_runs
+       (id, workspace_id, mode, query, category, custom_category_detail, filters_json, overrides_json, summary, results_json, ai_provider_used, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        response.runId,
+        workspaceId,
+        'similar_to',
+        response.query,
+        payload.filters.category,
+        payload.filters.customCategoryDetail || null,
+        JSON.stringify(payload.filters),
+        JSON.stringify(payload.overrides || {}),
+        response.editorialNote || '',
+        JSON.stringify(response.results),
+        response.aiProviderUsed,
+        response.createdAt,
+      )
+      .run();
+
+    return response;
+  }
+
   const budget = new RequestBudget(24, 4);
   const nim = new NimClient(env);
   const webSearch = new WebSearchAdapter();
@@ -303,50 +389,18 @@ export async function executeDiscoveryMode(
         ? (EXPLORE_PRESETS[payload.explorePreset || 'forgotten_cartoons'] || EXPLORE_PRESETS.forgotten_cartoons)[0]
         : 'critically acclaimed independent film or series');
 
-  const {intent, providerLabel: intentProvider} = await interpretWithNimOrFallback(
-    nim,
-    payload.mode,
-    effectiveQuery,
-    payload.filters,
-    overrides,
-    ctx,
-    budget,
-  );
+  const {
+    intent,
+    providerLabel: intentProvider,
+    fallbackReason: intentFallbackReason,
+    errorType: intentErrorType,
+  } = await interpretWithNimOrFallback(nim, payload.mode, effectiveQuery, payload.filters, overrides, ctx, budget);
 
   const statuses: SourceProviderStatus[] = [];
   let rawPool: RawCandidate[] = [];
   let modeBoost: 'balanced' | 'obscurity' | 'mood' | 'serendipity' = 'balanced';
-  let anchorExclusions: string[] = [];
 
-  if (payload.mode === 'similar_to') {
-    // Pipeline: Decompose anchor titles from live sources first, then search spiritual cousins
-    const anchorQuery = intent.anchorTitles[0] || effectiveQuery;
-    anchorExclusions = [anchorQuery, ...intent.anchorTitles];
-
-    const [anchorWiki, anchorTv] = await Promise.all([
-      searchWikipedia(anchorQuery, payload.filters.category, env, budget, 3),
-      searchTVMaze(anchorQuery, env, budget, 3),
-    ]);
-    statuses.push(anchorWiki.status, anchorTv.status);
-
-    const anchorMeta = [...anchorWiki.candidates, ...anchorTv.candidates][0];
-    const cousinQuery = anchorMeta
-      ? `${anchorMeta.genres.slice(0, 2).join(' ')} ${intent.moods.slice(0, 2).join(' ')} ${
-          payload.filters.category !== 'everything' ? payload.filters.category.replace(/_/g, ' ') : 'series film'
-        }`.trim()
-      : intent.searchQueries[0] || effectiveQuery;
-
-    const [wiki2, wd, ia, jikan] = await Promise.all([
-      searchWikipedia(cousinQuery, payload.filters.category, env, budget, 6),
-      searchWikidata(cousinQuery, payload.filters.category, env, budget, 5),
-      searchInternetArchive(cousinQuery, payload.filters.category, env, budget, 4),
-      searchJikan(cousinQuery, env, budget, 4),
-    ]);
-    statuses.push(wiki2.status, wd.status, ia.status, jikan.status);
-    rawPool = [...wiki2.candidates, ...wd.candidates, ...ia.candidates, ...jikan.candidates];
-    modeBoost = 'mood';
-  } else if (payload.mode === 'surprise_me') {
-    // Pipeline: Random-walk cross-category anti-mainstream sampling
+  if (payload.mode === 'surprise_me') {
     const randomSeed = SURPRISE_SEEDS[Math.floor(Math.random() * SURPRISE_SEEDS.length)];
     const seedQuery = payload.query.trim() ? `${payload.query.trim()} obscure` : randomSeed;
     const [ia, wiki, jikan, web] = await Promise.all([
@@ -359,7 +413,6 @@ export async function executeDiscoveryMode(
     rawPool = [...ia.candidates, ...wiki.candidates, ...jikan.candidates, ...web.candidates];
     modeBoost = 'serendipity';
   } else if (payload.mode === 'hidden_gems') {
-    // Pipeline: Obscurity-calibrated independent, archival, and community sources
     const q1 = intent.searchQueries[0] || effectiveQuery;
     const [ia, wd, wiki, jikan, web] = await Promise.all([
       searchInternetArchive(q1, payload.filters.category, env, budget, 6),
@@ -372,7 +425,6 @@ export async function executeDiscoveryMode(
     rawPool = [...ia.candidates, ...wd.candidates, ...wiki.candidates, ...jikan.candidates, ...web.candidates];
     modeBoost = 'obscurity';
   } else if (payload.mode === 'mood_finder') {
-    // Pipeline: Affective tone + pacing matrix
     const moodTerms = [overrides.temporaryMood, payload.filters.mood, ...intent.moods].filter(Boolean).join(' ');
     const moodQuery = `${moodTerms} ${intent.searchQueries[0] || effectiveQuery}`.trim();
     const [wiki, tv, jikan, tmdb] = await Promise.all([
@@ -385,7 +437,6 @@ export async function executeDiscoveryMode(
     rawPool = [...wiki.candidates, ...tv.candidates, ...jikan.candidates, ...tmdb.candidates];
     modeBoost = 'mood';
   } else if (payload.mode === 'explore') {
-    // Pipeline: Faceted editorial browsing with zero text prompt needed
     const presetQueries = EXPLORE_PRESETS[payload.explorePreset || 'forgotten_cartoons'] || [effectiveQuery];
     const facetQuery = [
       presetQueries[0],
@@ -417,8 +468,20 @@ export async function executeDiscoveryMode(
       searchJikan(q, env, budget, 5),
       searchInternetArchive(q, payload.filters.category, env, budget, 4),
       searchOptionalTmdb(q, env, budget, 5),
-      isCreatorCategory ? searchOptionalYouTube(q, env, budget, 5) : Promise.resolve({candidates: [], status: {provider: 'YouTube Data API (Optional)', category: 'optional_api' as const, status: 'unconfigured' as const, resultCount: 0}}),
-      isCreatorCategory ? webSearch.search(q, payload.filters.category, env, budget) : Promise.resolve({candidates: [], statuses: []}),
+      isCreatorCategory
+        ? searchOptionalYouTube(q, env, budget, 5)
+        : Promise.resolve({
+            candidates: [],
+            status: {
+              provider: 'YouTube Data API (Optional)',
+              category: 'optional_api' as const,
+              status: 'unconfigured' as const,
+              resultCount: 0,
+            },
+          }),
+      isCreatorCategory
+        ? webSearch.search(q, payload.filters.category, env, budget)
+        : Promise.resolve({candidates: [], statuses: []}),
     ]);
     statuses.push(wiki.status, tv.status, jikan.status, ia.status, tmdb.status, yt.status, ...web.statuses);
     rawPool = [
@@ -433,10 +496,23 @@ export async function executeDiscoveryMode(
     modeBoost = 'balanced';
   }
 
+  const allowFranchises = /\b(franchise|cinematic universe)\b/i.test(effectiveQuery);
+  const queryTerms = effectiveQuery
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
+
   const deduped = mergeRawCandidates(rawPool);
-  const filtered = deduped.filter(
-    (c) => checkCandidateExcluded(c, ctx, payload.filters, intent.avoid, anchorExclusions) === null,
-  );
+  const filtered = deduped.filter((c) => {
+    if (checkCandidateExcluded(c, ctx, payload.filters, intent.avoid, []) !== null) return false;
+    const val = validateWatchableCandidate(c, {
+      allowFranchises,
+      requestedCategory: payload.filters.category,
+      anchorTitles: intent.anchorTitles,
+      queryTerms,
+    });
+    return val.valid;
+  });
 
   const ranked = await rankWithNimOrFallback(
     nim,
@@ -448,12 +524,23 @@ export async function executeDiscoveryMode(
     payload.filters,
     modeBoost,
     budget,
+    {reason: intentFallbackReason, type: intentErrorType},
     8,
   );
 
   const runId = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   const providerUsed = ranked.fallbackUsed ? intentProvider : ranked.providerLabel;
+  const fallbackReason = ranked.fallbackReason || intentFallbackReason;
+  const diagnostics: AiDiagnostics = {
+    configuredModel: nim.modelName,
+    activeProvider: providerUsed,
+    nimConfigured: nim.isConfigured,
+    fallbackUsed: ranked.fallbackUsed,
+    fallbackReason,
+    nimErrorType: ranked.nimErrorType || intentErrorType,
+    toolsInvoked: [],
+  };
 
   await env.DB.prepare(
     `INSERT INTO discovery_runs
@@ -483,6 +570,8 @@ export async function executeDiscoveryMode(
     interpretedIntent: intent,
     aiProviderUsed: providerUsed,
     fallbackUsed: ranked.fallbackUsed,
+    fallbackReason,
+    diagnostics,
     sourcesConsulted: statuses,
     results: ranked.results,
     editorialNote: ranked.editorialNote,

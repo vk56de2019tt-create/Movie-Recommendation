@@ -22,10 +22,12 @@ import {
   searchWikidata,
   searchWikipedia,
 } from '../sources/catalogSources';
+import {classifyMediaType, validateWatchableCandidate} from '../sources/candidateValidator';
 import {mergeRawCandidates, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
   checkCandidateExcluded,
+  computeEvidenceScore,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
   loadWorkspaceDiscoveryContext,
@@ -597,6 +599,11 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     const rows = candidateRows.results || [];
     let verifiedCount = 0;
     let excludedCount = 0;
+    const allowFranchises = /\b(franchise|cinematic universe)\b/i.test(row.query);
+    const queryTerms = row.query
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3);
 
     const stmts = rows.map((c) => {
       const sources = safeJsonParse<SourceLink[]>(c.sources_json, []);
@@ -615,7 +622,15 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         description: c.description || '',
         sources,
       };
-      const exclusionReason = checkCandidateExcluded(rawLike, ctx, filters, intent.avoid);
+      const val = validateWatchableCandidate(rawLike, {
+        allowFranchises,
+        requestedCategory: filters.category,
+        anchorTitles: intent.anchorTitles,
+        queryTerms,
+      });
+      const exclusionReason =
+        checkCandidateExcluded(rawLike, ctx, filters, intent.avoid) ||
+        (!val.valid ? val.reason || 'Failed candidate validation' : null);
       const isVerified = sources.some((s) => s.verified) && Boolean((c.description || '').length >= 20);
       if (exclusionReason) {
         excludedCount += 1;
@@ -624,9 +639,15 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       }
       return env.DB.prepare(
         `UPDATE research_candidates
-         SET verified = ?, excluded_reason = ?
+         SET verified = ?, excluded_reason = ?, category = ?
          WHERE id = ? AND workspace_id = ?`,
-      ).bind(isVerified && !exclusionReason ? 1 : 0, exclusionReason, c.id, workspaceId);
+      ).bind(
+        isVerified && !exclusionReason ? 1 : 0,
+        exclusionReason,
+        val.classifiedCategory !== 'unknown' ? val.classifiedCategory : c.category,
+        c.id,
+        workspaceId,
+      );
     });
 
     await env.DB.batch([
@@ -707,13 +728,19 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     ];
     let aiProviderUsed = 'deterministic-metadata-fallback';
     let fallbackUsed = true;
+    let fallbackReason: string | undefined = !nim.isConfigured
+      ? 'NVIDIA_NIM_API_KEY is not configured in Worker secrets.'
+      : pool.length === 0
+        ? 'No verified candidates survived validation.'
+        : undefined;
+    let nimErrorType: string | undefined = !nim.isConfigured ? 'unconfigured' : undefined;
 
     if (nim.isConfigured && pool.length > 0) {
       const compact = pool.slice(0, 16).map((c, idx) => ({
         index: idx,
         title: c.title,
         year: c.year,
-        category: c.categoryHint,
+        category: classifyMediaType(c.title, c.description, c.categoryHint),
         creators: c.creators,
         sources: c.sources.map((s) => s.source),
         description: c.description.slice(0, 320),
@@ -749,7 +776,7 @@ Category: ${row.category}${row.custom_category_detail ? ` (${row.custom_category
 Interpreted Intent: ${JSON.stringify(intent)}
 Candidates: ${JSON.stringify(compact)}`,
         budget,
-        {temperature: 0.3, maxTokens: 1400, timeoutMs: 12000},
+        {temperature: 0.3, maxTokens: 1600, timeoutMs: 14000},
       );
 
       if (nimRes.ok && nimRes.data?.ranked?.length) {
@@ -761,10 +788,14 @@ Candidates: ${JSON.stringify(compact)}`,
           }
           seen.add(item.index);
           const raw = pool[item.index];
+          const detBreak = computeEvidenceScore(raw, row.query, intent, ctx, filters, 'obscurity');
+          const rawScore = Math.max(0, Math.min(98, Math.round(item.matchScore ?? 75)));
+          const confidence: DiscoveredTitle['confidence'] =
+            rawScore >= 65 && detBreak.evidenceCount >= 2 ? 'high' : rawScore >= 38 ? 'medium' : 'low';
           nimRanked.push({
             itemKey: raw.normalizedKey,
             title: raw.title,
-            category: raw.categoryHint || row.category,
+            category: classifyMediaType(raw.title, raw.description, raw.categoryHint),
             year: raw.year ?? null,
             runtimeMinutes: raw.runtimeMinutes ?? null,
             country: raw.country ?? null,
@@ -780,7 +811,9 @@ Candidates: ${JSON.stringify(compact)}`,
             obscurityLabel: 'Deep Cut',
             posterUrl: raw.posterUrl ?? null,
             sources: raw.sources,
-            matchScore: Math.max(35, Math.min(99, Math.round(item.matchScore ?? 85))),
+            matchScore: rawScore,
+            confidence,
+            scoreBreakdown: {...detBreak, confidence},
             verifiedBySources: true,
           });
         }
@@ -792,7 +825,15 @@ Candidates: ${JSON.stringify(compact)}`,
           }
           aiProviderUsed = nimRes.providerLabel;
           fallbackUsed = false;
+          fallbackReason = undefined;
+          nimErrorType = undefined;
+        } else {
+          fallbackReason = 'NIM returned no valid candidate picks.';
+          nimErrorType = 'invalid_response';
         }
+      } else {
+        fallbackReason = nimRes.errorMessage || 'NIM synthesis failed; deterministic scoring applied.';
+        nimErrorType = nimRes.errorType || 'invalid_response';
       }
     }
 
@@ -811,6 +852,16 @@ Candidates: ${JSON.stringify(compact)}`,
       executiveSummary,
       aiProviderUsed,
       fallbackUsed,
+      fallbackReason,
+      diagnostics: {
+        configuredModel: nim.modelName,
+        activeProvider: aiProviderUsed,
+        nimConfigured: nim.isConfigured,
+        fallbackUsed,
+        fallbackReason,
+        nimErrorType,
+        toolsInvoked: [],
+      },
       crossCheckNotes,
     };
 

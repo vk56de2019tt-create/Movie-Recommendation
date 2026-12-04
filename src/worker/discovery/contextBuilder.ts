@@ -275,6 +275,151 @@ export function deterministicInterpretPrompt(
   };
 }
 
+import type {MatchScoreBreakdown} from '../../shared/types';
+import {validateWatchableCandidate} from '../sources/candidateValidator';
+
+export function computeEvidenceScore(
+  c: RawCandidate,
+  query: string,
+  intent: InterpretedIntent,
+  ctx: WorkspaceDiscoveryContext,
+  filters: DiscoveryFilters,
+  modeBoost: 'balanced' | 'obscurity' | 'mood' | 'serendipity' = 'balanced',
+  similarityCues: {
+    premiseTerms?: string[];
+    genres?: string[];
+    narrativeTerms?: string[];
+    characterTerms?: string[];
+    moodTerms?: string[];
+  } = {},
+): MatchScoreBreakdown {
+  const titleLower = c.title.toLowerCase();
+  const descLower = (c.description || '').toLowerCase();
+  const genreBlob = c.genres.join(' ').toLowerCase();
+  const themeBlob = c.themes.join(' ').toLowerCase();
+  const fullBlob = `${titleLower} ${descLower} ${genreBlob} ${themeBlob} ${(c.creators || '').toLowerCase()}`;
+
+  const stopWords = new Set(['and', 'the', 'for', 'with', 'similar', 'like', 'movies', 'shows', 'series', 'something']);
+  const baseQueryTerms = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3 && !stopWords.has(t));
+
+  // 1. Premise Similarity (0..25)
+  const premisePool = [...new Set([...(similarityCues.premiseTerms || []), ...intent.themes, ...baseQueryTerms])];
+  let premiseHits = 0;
+  for (const term of premisePool) {
+    if (term.length >= 3 && fullBlob.includes(term.toLowerCase())) {
+      premiseHits += 1;
+    }
+  }
+  const premiseSimilarity = Math.min(25, premiseHits * 6);
+
+  // 2. Genre Alignment (0..20)
+  const targetGenres = [...new Set([...(similarityCues.genres || []), ...intent.genres, ...(filters.genre ? [filters.genre] : [])])];
+  let genreHits = 0;
+  for (const g of targetGenres) {
+    const clean = g.trim().toLowerCase();
+    if (clean.length >= 3 && (genreBlob.includes(clean) || fullBlob.includes(clean))) {
+      genreHits += 1;
+    }
+  }
+  const genreAlignment = Math.min(20, genreHits * 8);
+
+  // 3. Narrative & Format Similarity (0..20)
+  const narrativePool = [...new Set([...(similarityCues.narrativeTerms || []), ...intent.narrativeStyle])];
+  let narrativeHits = 0;
+  for (const n of narrativePool) {
+    if (n.length >= 3 && fullBlob.includes(n.toLowerCase())) {
+      narrativeHits += 1;
+    }
+  }
+  let narrativeSimilarity = Math.min(16, narrativeHits * 6);
+  if (filters.category !== 'everything' && filters.category !== 'other' && c.categoryHint === filters.category) {
+    narrativeSimilarity = Math.min(20, narrativeSimilarity + 6);
+  } else if (c.categoryHint !== 'unknown') {
+    narrativeSimilarity = Math.min(20, narrativeSimilarity + 2);
+  }
+
+  // 4. Character Archetypes & Dynamics (0..15)
+  const charPool = [...new Set([...(similarityCues.characterTerms || []), ...intent.characterArchetypes])];
+  let charHits = 0;
+  for (const ch of charPool) {
+    if (ch.length >= 3 && fullBlob.includes(ch.toLowerCase())) {
+      charHits += 1;
+    }
+  }
+  const characterSimilarity = Math.min(15, charHits * 6);
+
+  // 5. Mood & Atmosphere (0..15)
+  const moodPool = [...new Set([...(similarityCues.moodTerms || []), ...intent.moods, ...(filters.mood ? [filters.mood] : [])])];
+  let moodHits = 0;
+  for (const m of moodPool) {
+    if (m.length >= 3 && fullBlob.includes(m.toLowerCase())) {
+      moodHits += 1;
+    }
+  }
+  let moodAtmosphere = Math.min(15, moodHits * 6);
+  if (modeBoost === 'obscurity' && c.popularityHint === 'obscure_deep_cut') {
+    moodAtmosphere = Math.min(15, moodAtmosphere + 5);
+  }
+
+  // 6. User Preferences (-15..+10)
+  let userPreferences = 0;
+  for (const sig of ctx.positiveSignals) {
+    if (fullBlob.includes(sig.value.toLowerCase())) {
+      userPreferences += Math.min(4, Math.max(1, sig.weight));
+    }
+  }
+  for (const sig of ctx.negativeSignals) {
+    if (fullBlob.includes(sig.value.toLowerCase())) {
+      userPreferences -= 6;
+    }
+  }
+  if (modeBoost === 'serendipity' && ctx.watchedItemKeys.has(c.normalizedKey)) {
+    userPreferences -= 12;
+  }
+  userPreferences = Math.max(-15, Math.min(10, Math.round(userPreferences)));
+
+  const evidenceDimensions = [
+    premiseSimilarity > 0,
+    genreAlignment > 0,
+    narrativeSimilarity > 4,
+    characterSimilarity > 0,
+    moodAtmosphere > 0,
+  ].filter(Boolean).length;
+
+  const rawTotal = Math.max(
+    0,
+    Math.min(
+      98,
+      Math.round(
+        premiseSimilarity + genreAlignment + narrativeSimilarity + characterSimilarity + moodAtmosphere + userPreferences,
+      ),
+    ),
+  );
+
+  let confidence: MatchScoreBreakdown['confidence'] = 'insufficient';
+  if (rawTotal >= 60 && evidenceDimensions >= 3) {
+    confidence = 'high';
+  } else if (rawTotal >= 34 && evidenceDimensions >= 2) {
+    confidence = 'medium';
+  } else if (rawTotal >= 18 && evidenceDimensions >= 1) {
+    confidence = 'low';
+  }
+
+  return {
+    premiseSimilarity,
+    genreAlignment,
+    narrativeSimilarity,
+    characterSimilarity,
+    moodAtmosphere,
+    userPreferences,
+    confidence,
+    evidenceCount: evidenceDimensions,
+  };
+}
+
 export function deterministicScoreAndFormat(
   candidates: RawCandidate[],
   query: string,
@@ -283,101 +428,107 @@ export function deterministicScoreAndFormat(
   filters: DiscoveryFilters,
   modeBoost: 'balanced' | 'obscurity' | 'mood' | 'serendipity' = 'balanced',
   limit = 8,
+  similarityCues: {
+    premiseTerms?: string[];
+    genres?: string[];
+    narrativeTerms?: string[];
+    characterTerms?: string[];
+    moodTerms?: string[];
+    anchorTitles?: string[];
+  } = {},
 ): DiscoveredTitle[] {
-  const queryTerms = query
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length > 2);
+  const allowFranchises = /\b(franchise|cinematic universe|series of films)\b/i.test(query);
+  const queryTerms = [
+    ...query.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 3),
+    ...(similarityCues.premiseTerms || []),
+    ...(similarityCues.genres || []),
+  ];
 
-  const scored = candidates.map((c) => {
-    const blob = `${c.title} ${c.description} ${c.genres.join(' ')} ${c.themes.join(' ')} ${c.creators || ''}`.toLowerCase();
-    let score = 45;
-
-    // Multi-source corroboration bonus
-    score += Math.min(18, c.sources.length * 7);
-
-    // Query keyword overlap
-    let hits = 0;
-    for (const term of queryTerms) {
-      if (blob.includes(term)) hits += 1;
-    }
-    score += Math.min(22, hits * 5);
-
-    // Category alignment
-    if (filters.category !== 'everything' && filters.category !== 'other' && c.categoryHint === filters.category) {
-      score += 10;
+  const scored: DiscoveredTitle[] = [];
+  for (const c of candidates) {
+    const validation = validateWatchableCandidate(c, {
+      allowFranchises,
+      requestedCategory: filters.category,
+      anchorTitles: similarityCues.anchorTitles || intent.anchorTitles,
+      queryTerms,
+    });
+    if (!validation.valid) {
+      continue;
     }
 
-    // Taste profile influence
-    for (const sig of ctx.positiveSignals) {
-      if (blob.includes(sig.value.toLowerCase())) {
-        score += Math.min(10, sig.weight * 3);
-      }
-    }
-    for (const sig of ctx.negativeSignals) {
-      if (blob.includes(sig.value.toLowerCase())) {
-        score -= 10;
-      }
-    }
+    const normalizedCandidate: RawCandidate = {
+      ...c,
+      categoryHint: validation.classifiedCategory,
+    };
 
-    // Mode-specific calibration
-    if (modeBoost === 'obscurity' || intent.obscurityTarget === 'obscure_deep_cut') {
-      if (c.popularityHint === 'obscure_deep_cut') score += 14;
-      if (c.popularityHint === 'cult_indie') score += 8;
-      if (c.popularityHint === 'mainstream') score -= 12;
-    }
-    if (modeBoost === 'mood') {
-      for (const m of intent.moods) {
-        if (blob.includes(m.toLowerCase())) score += 9;
-      }
-    }
-    if (modeBoost === 'serendipity') {
-      if (ctx.watchedItemKeys.has(c.normalizedKey)) score -= 25;
-      if (c.popularityHint === 'obscure_deep_cut') score += 12;
+    const breakdown = computeEvidenceScore(normalizedCandidate, query, intent, ctx, filters, modeBoost, similarityCues);
+    const total = Math.max(
+      0,
+      Math.min(
+        98,
+        breakdown.premiseSimilarity +
+          breakdown.genreAlignment +
+          breakdown.narrativeSimilarity +
+          breakdown.characterSimilarity +
+          breakdown.moodAtmosphere +
+          breakdown.userPreferences,
+      ),
+    );
+
+    // Never return zero-evidence junk with inflated confidence
+    if (breakdown.confidence === 'insufficient' || total < 18) {
+      continue;
     }
 
     const fitFactors: string[] = [];
-    if (c.sources.length >= 2) fitFactors.push(`Cross-checked across ${c.sources.length} sources`);
-    if (c.format === 'animation') fitFactors.push('Animated medium');
-    if (c.popularityHint === 'obscure_deep_cut') fitFactors.push('Under-seen / archival pick');
-    if (hits > 0) fitFactors.push(`Matches ${hits} thematic cue${hits > 1 ? 's' : ''}`);
-    if (fitFactors.length === 0) fitFactors.push('Verified catalog match');
+    if (breakdown.premiseSimilarity >= 6) fitFactors.push(`Premise alignment (+${breakdown.premiseSimilarity})`);
+    if (breakdown.genreAlignment >= 8) fitFactors.push(`Genre match (+${breakdown.genreAlignment})`);
+    if (breakdown.narrativeSimilarity >= 6) fitFactors.push(`Narrative & format (+${breakdown.narrativeSimilarity})`);
+    if (breakdown.characterSimilarity >= 6) fitFactors.push(`Character archetype (+${breakdown.characterSimilarity})`);
+    if (breakdown.moodAtmosphere >= 6) fitFactors.push(`Mood & atmosphere (+${breakdown.moodAtmosphere})`);
+    if (normalizedCandidate.sources.length >= 2) {
+      fitFactors.push(`Corroborated across ${normalizedCandidate.sources.length} sources`);
+    }
 
     const obscurityLabel: DiscoveredTitle['obscurityLabel'] =
-      c.popularityHint === 'mainstream'
+      normalizedCandidate.popularityHint === 'mainstream'
         ? 'Mainstream'
-        : c.popularityHint === 'cult_indie'
+        : normalizedCandidate.popularityHint === 'cult_indie'
           ? 'Cult / Indie'
-          : c.sources.some((s) => s.source === 'Internet Archive')
+          : normalizedCandidate.sources.some((s) => s.source === 'Internet Archive')
             ? 'Archival / Niche'
             : 'Deep Cut';
 
-    return {
-      itemKey: c.normalizedKey,
-      title: c.title,
-      category: c.categoryHint || filters.category,
-      year: c.year ?? null,
-      runtimeMinutes: c.runtimeMinutes ?? null,
-      country: c.country ?? null,
-      language: c.language ?? null,
-      creators: c.creators ?? null,
-      format: c.format || 'unknown',
-      genres: c.genres,
-      moods: c.moods.length ? c.moods : intent.moods.slice(0, 3),
-      themes: c.themes,
-      summary: c.description || 'Verified entry retrieved from external entertainment records.',
-      rationale: `Selected via ${c.sources.map((s) => s.source).join(' & ')} metadata matching your ${
-        intent.moods.length ? `${intent.moods.slice(0, 2).join(', ')} ` : ''
-      }criteria.`,
+    scored.push({
+      itemKey: normalizedCandidate.normalizedKey,
+      title: normalizedCandidate.title,
+      category: normalizedCandidate.categoryHint,
+      year: normalizedCandidate.year ?? null,
+      runtimeMinutes: normalizedCandidate.runtimeMinutes ?? null,
+      country: normalizedCandidate.country ?? null,
+      language: normalizedCandidate.language ?? null,
+      creators: normalizedCandidate.creators ?? null,
+      format: normalizedCandidate.format || 'unknown',
+      genres: normalizedCandidate.genres,
+      moods: normalizedCandidate.moods.length ? normalizedCandidate.moods : intent.moods.slice(0, 3),
+      themes: normalizedCandidate.themes,
+      summary: normalizedCandidate.description || 'Verified entry retrieved from external entertainment records.',
+      rationale:
+        fitFactors.length > 0
+          ? `Evidence-scored match (${breakdown.confidence} confidence): ${fitFactors.slice(0, 3).join(', ')}.`
+          : `Matched via ${normalizedCandidate.sources.map((s) => s.source).join(' & ')}.`,
       fitFactors,
       obscurityLabel,
-      availabilityHint: c.sources[0]?.source === 'Internet Archive' ? 'Streamable on Internet Archive' : null,
-      posterUrl: c.posterUrl ?? null,
-      sources: c.sources,
-      matchScore: Math.max(20, Math.min(98, Math.round(score))),
-      verifiedBySources: c.sources.some((s) => s.verified),
-    } satisfies DiscoveredTitle;
-  });
+      availabilityHint:
+        normalizedCandidate.sources[0]?.source === 'Internet Archive' ? 'Streamable on Internet Archive' : null,
+      posterUrl: normalizedCandidate.posterUrl ?? null,
+      sources: normalizedCandidate.sources,
+      matchScore: total,
+      confidence: breakdown.confidence,
+      scoreBreakdown: breakdown,
+      verifiedBySources: normalizedCandidate.sources.some((s) => s.verified),
+    });
+  }
 
   scored.sort((a, b) => b.matchScore - a.matchScore);
   return scored.slice(0, limit);

@@ -24,6 +24,6 @@
   ],
   "vars": {
     "NVIDIA_NIM_BASE_URL": "https://integrate.api.nvidia.com/v1",
-    "NVIDIA_NIM_MODEL": "meta/llama-3.1-70b-instruct"
+    "NVIDIA_NIM_MODEL": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
   }
 }

@@ -241,11 +241,16 @@ export function DeepResearchPanel({
 
       {/* Final Synthesis Summary */}
       {session.finalSynthesis && (
-        <div className="rounded-xl border border-[#E5A93C]/30 bg-[#16181D] p-5 space-y-2">
+        <div className="rounded-xl border border-[#E5A93C]/30 bg-[#16181D] p-5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9C9890]">
             <span>Deep Research Synthesis</span>
             <span className="font-mono-tabular">{session.finalSynthesis.aiProviderUsed}</span>
           </div>
+          {session.finalSynthesis.fallbackUsed && session.finalSynthesis.fallbackReason && (
+            <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              AI Fallback Active: {session.finalSynthesis.fallbackReason}
+            </div>
+          )}
           <p className="text-sm leading-relaxed text-[#F3F1EC]">{session.finalSynthesis.executiveSummary}</p>
           {session.finalSynthesis.crossCheckNotes.length > 0 && (
             <p className="text-xs text-[#9C9890]">

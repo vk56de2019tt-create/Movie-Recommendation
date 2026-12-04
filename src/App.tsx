@@ -505,16 +505,94 @@ export default function App() {
 
               {!loadingDiscovery && discoveryResponse && (
                 <section className="space-y-6">
-                  <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-3">
+                  <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9C9890]">
                       <span className="capitalize">
                         {discoveryResponse.mode.replace(/_/g, ' ')} · {discoveryResponse.results.length} verified picks
                       </span>
-                      <span className="font-mono-tabular">{discoveryResponse.aiProviderUsed}</span>
+                      <span className="font-mono-tabular">
+                        {discoveryResponse.diagnostics?.activeProvider || discoveryResponse.aiProviderUsed}
+                        {discoveryResponse.diagnostics?.toolsInvoked?.length
+                          ? ` · Tools: ${discoveryResponse.diagnostics.toolsInvoked.join(', ')}`
+                          : ''}
+                      </span>
                     </div>
+
+                    {discoveryResponse.fallbackUsed && (
+                      <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                        <strong>Deterministic Fallback Active:</strong>{' '}
+                        {discoveryResponse.fallbackReason ||
+                          discoveryResponse.diagnostics?.fallbackReason ||
+                          'NVIDIA NIM semantic evaluation was unavailable; scores reflect deterministic multi-source evidence.'}
+                      </div>
+                    )}
+
                     {discoveryResponse.editorialNote && (
                       <p className="text-sm text-[#F3F1EC]">{discoveryResponse.editorialNote}</p>
                     )}
+
+                    {discoveryResponse.similarityProfile && (
+                      <div className="border-t border-white/10 pt-3.5 space-y-2.5 text-xs">
+                        <div className="font-medium text-[#E5A93C]">
+                          Resolved Reference Works &amp; Similarity Profile
+                        </div>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          {discoveryResponse.similarityProfile.references.map((ref, idx) => (
+                            <div
+                              key={`${ref.requestedTitle}-${idx}`}
+                              className="rounded-lg border border-white/10 bg-[#0E0F12] p-3 space-y-1"
+                            >
+                              <div className="flex items-baseline justify-between gap-2">
+                                <span className="font-medium text-[#F3F1EC]">
+                                  {ref.resolvedTitle}
+                                  {ref.year ? ` (${ref.year})` : ''}
+                                </span>
+                                <span className="font-mono-tabular text-[11px] capitalize text-[#9C9890]">
+                                  {ref.mediaType.replace(/_/g, ' ')} · {ref.sourceName}
+                                </span>
+                              </div>
+                              {ref.genres.length > 0 && (
+                                <div className="text-[11px] text-[#9C9890]">{ref.genres.join(' · ')}</div>
+                              )}
+                              {ref.synopsis && (
+                                <p className="line-clamp-2 text-[11px] leading-relaxed text-[#D7D4CC]">
+                                  {ref.synopsis}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                        <div className="space-y-1 text-[#9C9890]">
+                          {discoveryResponse.similarityProfile.sharedGenres.length > 0 && (
+                            <p>
+                              <span className="text-[#D7D4CC]">Shared genres:</span>{' '}
+                              {discoveryResponse.similarityProfile.sharedGenres.join(' · ')}
+                            </p>
+                          )}
+                          {discoveryResponse.similarityProfile.sharedPremiseTraits.length > 0 && (
+                            <p>
+                              <span className="text-[#D7D4CC]">Shared premise &amp; narrative DNA:</span>{' '}
+                              {discoveryResponse.similarityProfile.sharedPremiseTraits.join(' · ')}
+                            </p>
+                          )}
+                          {discoveryResponse.similarityProfile.protagonistArchetypes.length > 0 && (
+                            <p>
+                              <span className="text-[#D7D4CC]">Protagonist archetypes:</span>{' '}
+                              {discoveryResponse.similarityProfile.protagonistArchetypes.join(' · ')}
+                            </p>
+                          )}
+                          {discoveryResponse.similarityProfile.searchAngles.length > 0 && (
+                            <p className="font-mono-tabular text-[11px]">
+                              <span className="text-[#D7D4CC]">Search angles executed:</span>{' '}
+                              {discoveryResponse.similarityProfile.searchAngles
+                                .map((a) => `${a.angle} ("${a.query}")`)
+                                .join(' · ')}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#9C9890]">
                       <span>Sources checked:</span>
                       {discoveryResponse.sourcesConsulted.map((s, idx) => (

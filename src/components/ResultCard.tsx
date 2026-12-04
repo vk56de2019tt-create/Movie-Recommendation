@@ -77,7 +77,9 @@ export function ResultCard({
           <div className="flex items-baseline justify-between gap-4">
             <h3 className="font-display text-xl font-medium tracking-tight text-[#F3F1EC]">{item.title}</h3>
             <span className="font-mono-tabular shrink-0 text-xs text-[#E5A93C]">
-              {item.matchScore}% match
+              {item.confidence === 'insufficient'
+                ? 'Insufficient evidence'
+                : `${item.matchScore}% match${item.confidence ? ` · ${item.confidence} confidence` : ''}`}
             </span>
           </div>
 
@@ -88,6 +90,15 @@ export function ResultCard({
           <p className="text-sm leading-relaxed text-[#D7D4CC]">{item.summary}</p>
 
           <p className="text-sm leading-relaxed text-[#E5A93C]/90">{item.rationale}</p>
+
+          {item.scoreBreakdown && (
+            <p className="font-mono-tabular text-[11px] text-[#9C9890]">
+              Score evidence: Premise {item.scoreBreakdown.premiseSimilarity}/25 · Genre {item.scoreBreakdown.genreAlignment}/20 · Narrative {item.scoreBreakdown.narrativeSimilarity}/20 · Character {item.scoreBreakdown.characterSimilarity}/15 · Mood {item.scoreBreakdown.moodAtmosphere}/15
+              {item.scoreBreakdown.userPreferences !== 0
+                ? ` · Taste ${item.scoreBreakdown.userPreferences > 0 ? `+${item.scoreBreakdown.userPreferences}` : item.scoreBreakdown.userPreferences}`
+                : ''}
+            </p>
+          )}
 
           {item.fitFactors.length > 0 && (
             <p className="text-xs text-[#9C9890]">

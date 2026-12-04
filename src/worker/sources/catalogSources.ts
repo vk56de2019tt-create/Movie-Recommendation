@@ -9,20 +9,10 @@ import {
   type RawCandidate,
 } from './types';
 
-function inferCategoryFromText(text: string, fallback = 'movies'): string {
-  const lower = text.toLowerCase();
-  if (lower.includes('web series') || lower.includes('webseries')) return 'web_series';
-  if (lower.includes('youtube') || lower.includes('video essay')) return 'youtube_videos';
-  if (lower.includes('miniseries') || lower.includes('limited series')) return 'miniseries';
-  if (lower.includes('anime')) return 'anime';
-  if (lower.includes('cartoon')) return 'cartoons';
-  if (lower.includes('animated series') || lower.includes('animated television')) return 'animated_series';
-  if (lower.includes('documentary')) return 'documentaries';
-  if (lower.includes('short film') || lower.includes('animated short')) return 'short_films';
-  if (lower.includes('independent film') || lower.includes('indie film')) return 'independent_films';
-  if (lower.includes('television series') || lower.includes('tv series')) return 'television_series';
-  if (lower.includes('special') || lower.includes('concert film')) return 'specials_and_performances';
-  return fallback;
+import {classifyMediaType} from './candidateValidator';
+
+function inferCategoryFromText(text: string, fallback = 'unknown'): string {
+  return classifyMediaType('', text, fallback === 'everything' ? 'unknown' : fallback);
 }
 
 export async function searchWikipedia(
@@ -32,7 +22,7 @@ export async function searchWikipedia(
   budget: RequestBudget,
   limit = 7,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
-  const cacheKey = `cache:wiki:${await sha256Hex(`${query}|${limit}`)}`;
+  const cacheKey = `cache:wiki:v2:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
     return {
@@ -62,7 +52,7 @@ export async function searchWikipedia(
     };
     const rows = json.query?.search || [];
     const candidates: RawCandidate[] = rows
-      .filter((r) => !/^(List of |Category:|Template:|Portal:)/i.test(r.title))
+      .filter((r) => !/^(List of |Category:|Template:|Portal:|Index of )/i.test(r.title) && !/\(disambiguation\)/i.test(r.title))
       .map((r) => {
         const cleanSnippet = stripHtml(r.snippet);
         const cleanTitle = r.title
@@ -70,7 +60,8 @@ export async function searchWikipedia(
           .trim();
         const year = extractYearFromText(`${r.title} ${cleanSnippet}`);
         const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(r.title.replace(/ /g, '_'))}`;
-        const inferredCat = inferCategoryFromText(`${r.title} ${cleanSnippet}`, categoryHint === 'everything' ? 'movies' : categoryHint);
+        // Do NOT default unknown Wikipedia entries to 'movies'
+        const inferredCat = classifyMediaType(r.title, cleanSnippet, 'unknown');
         const isAnim = /animat|cartoon|anime|stop-motion|cel/i.test(`${r.title} ${cleanSnippet}`);
         return {
           normalizedKey: normalizeTitleKey(cleanTitle, year),
@@ -192,7 +183,7 @@ export async function searchWikidata(
     const candidates: RawCandidate[] = rows.map((item) => {
       const desc = item.description || '';
       const year = extractYearFromText(desc);
-      const inferred = inferCategoryFromText(desc, categoryHint === 'everything' ? 'movies' : categoryHint);
+      const inferred = classifyMediaType(item.label, desc, 'unknown');
       return {
         normalizedKey: normalizeTitleKey(item.label, year),
         title: item.label,
@@ -240,7 +231,7 @@ export async function searchTVMaze(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
-  const cacheKey = `cache:tvmaze:${await sha256Hex(`${query}|${limit}`)}`;
+  const cacheKey = `cache:tvmaze:v2:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
     return {
@@ -285,12 +276,14 @@ export async function searchTVMaze(
       const year = extractYearFromText(show.premiered);
       const summary = stripHtml(show.summary);
       const isAnim = (show.type || '').toLowerCase() === 'animation' || (show.genres || []).some((g) => /anime|animation/i.test(g));
+      const webName = (show.webChannel?.name || '').toLowerCase();
+      const isIndieWebChannel = Boolean(show.webChannel) && /\b(youtube|vimeo|nebula|dropout|twitch|rooster teeth|newgrounds)\b/i.test(webName);
       const cat =
         show.type === 'Animation'
           ? 'animated_series'
           : show.type === 'Documentary'
             ? 'documentaries'
-            : show.webChannel
+            : isIndieWebChannel
               ? 'web_series'
               : 'television_series';
       return {
@@ -502,7 +495,7 @@ export async function searchInternetArchive(
         const subjects = Array.isArray(d.subject) ? d.subject : d.subject ? [d.subject] : [];
         const creators = Array.isArray(d.creator) ? d.creator.join(', ') : d.creator || null;
         const textBlob = `${title} ${cleanDesc} ${subjects.join(' ')}`;
-        const inferred = inferCategoryFromText(textBlob, categoryHint === 'everything' ? 'short_films' : categoryHint);
+        const inferred = classifyMediaType(title, textBlob, 'unknown');
         return {
           normalizedKey: normalizeTitleKey(title, year),
           title,

@@ -17,19 +17,15 @@ function cleanWebCandidateTitle(rawTitle: string): string {
     .trim();
 }
 
-function inferCategoryFromWebResult(title: string, url: string, snippet: string, fallback: string): string {
+import {classifyMediaType, isListicleOrArticleTitle} from './candidateValidator';
+
+function inferCategoryFromWebResult(title: string, url: string, snippet: string): string {
   const blob = `${title} ${url} ${snippet}`.toLowerCase();
-  if (blob.includes('youtube.com') || blob.includes('youtu.be')) return 'youtube_videos';
-  if (blob.includes('vimeo.com') || blob.includes('nebula.tv') || blob.includes('dropout.tv')) return 'online_creator_content';
-  if (blob.includes('web series') || blob.includes('webseries')) return 'web_series';
-  if (blob.includes('short film')) return 'short_films';
-  if (blob.includes('documentary')) return 'documentaries';
-  if (blob.includes('miniseries')) return 'miniseries';
-  if (blob.includes('anime')) return 'anime';
-  if (blob.includes('cartoon')) return 'cartoons';
-  if (blob.includes('animated series')) return 'animated_series';
-  if (blob.includes('educational') || blob.includes('lecture') || blob.includes('video essay')) return 'educational_videos';
-  return fallback === 'everything' ? 'online_creator_content' : fallback;
+  if (blob.includes('youtube.com/watch') || blob.includes('youtu.be/')) return 'youtube_videos';
+  if (blob.includes('vimeo.com/') || blob.includes('nebula.tv/') || blob.includes('dropout.tv/')) {
+    return 'online_creator_content';
+  }
+  return classifyMediaType(title, `${url} ${snippet}`, 'unknown');
 }
 
 async function queryBraveSearch(
@@ -444,6 +440,51 @@ async function queryHackerNewsAlgolia(
  * (web series, creator essays, niche forums, Vimeo/YouTube/independent releases).
  */
 export class WebSearchAdapter {
+  async searchRawSnippets(
+    query: string,
+    env: WorkerEnv,
+    budget: RequestBudget,
+  ): Promise<{items: WebSearchResultItem[]; statuses: SourceProviderStatus[]}> {
+    const cacheKey = `cache:webraw:${await sha256Hex(query)}`;
+    const cached = await kvGetJson<{items: WebSearchResultItem[]; statuses: SourceProviderStatus[]}>(env.CACHE_KV, cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const tasks: Array<Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}>> = [];
+    const statuses: SourceProviderStatus[] = [];
+
+    if (env.BRAVE_SEARCH_API_KEY) tasks.push(queryBraveSearch(query, env, budget));
+    if (env.TAVILY_API_KEY) tasks.push(queryTavilySearch(query, env, budget));
+    if (env.SERPER_API_KEY) tasks.push(querySerperSearch(query, env, budget));
+    if (env.SEARXNG_BASE_URL) tasks.push(querySearxngSearch(query, env, budget));
+
+    tasks.push(queryDuckDuckGoLite(query, budget));
+    tasks.push(queryRedditOpenSearch(query, budget));
+    tasks.push(queryHackerNewsAlgolia(query, budget));
+
+    const settled = await Promise.all(tasks);
+    const allItems: WebSearchResultItem[] = [];
+    for (const res of settled) {
+      statuses.push(res.status);
+      allItems.push(...res.items);
+    }
+
+    if (!env.BRAVE_SEARCH_API_KEY && !env.TAVILY_API_KEY && !env.SERPER_API_KEY && !env.SEARXNG_BASE_URL) {
+      statuses.push({
+        provider: 'Optional Search APIs (Brave/Tavily/Serper)',
+        category: 'web_search',
+        status: 'unconfigured',
+        resultCount: 0,
+        detail: 'Using keyless open web search channels.',
+      });
+    }
+
+    const out = {items: allItems, statuses};
+    await kvPutJson(env.CACHE_KV, cacheKey, out, 1200);
+    return out;
+  }
+
   async search(
     query: string,
     categoryHint: string,
@@ -456,45 +497,15 @@ export class WebSearchAdapter {
       return cached;
     }
 
-    const tasks: Array<Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}>> = [];
-    const statuses: SourceProviderStatus[] = [];
-
-    // Query configured optional search providers first if present
-    if (env.BRAVE_SEARCH_API_KEY) tasks.push(queryBraveSearch(query, env, budget));
-    if (env.TAVILY_API_KEY) tasks.push(queryTavilySearch(query, env, budget));
-    if (env.SERPER_API_KEY) tasks.push(querySerperSearch(query, env, budget));
-    if (env.SEARXNG_BASE_URL) tasks.push(querySearxngSearch(query, env, budget));
-
-    // Always include keyless open web discovery channels
-    tasks.push(queryDuckDuckGoLite(query, budget));
-    tasks.push(queryRedditOpenSearch(query, budget));
-    tasks.push(queryHackerNewsAlgolia(query, budget));
-
-    const settled = await Promise.all(tasks);
-    const allItems: WebSearchResultItem[] = [];
-    for (const res of settled) {
-      statuses.push(res.status);
-      allItems.push(...res.items);
-    }
-
-    // Report unconfigured optional web providers honestly when none of them ran
-    if (!env.BRAVE_SEARCH_API_KEY && !env.TAVILY_API_KEY && !env.SERPER_API_KEY && !env.SEARXNG_BASE_URL) {
-      statuses.push({
-        provider: 'Optional Search APIs (Brave/Tavily/Serper)',
-        category: 'web_search',
-        status: 'unconfigured',
-        resultCount: 0,
-        detail: 'Using keyless open web search channels.',
-      });
-    }
+    const {items: allItems, statuses} = await this.searchRawSnippets(query, env, budget);
 
     const candidates: RawCandidate[] = allItems
-      .filter((item) => item.title.length >= 3)
+      .filter((item) => item.title.length >= 3 && !isListicleOrArticleTitle(item.title))
       .slice(0, 12)
       .map((item) => {
         const cleanTitle = cleanWebCandidateTitle(item.title);
         const year = extractYearFromText(`${item.title} ${item.snippet}`);
-        const inferredCat = inferCategoryFromWebResult(item.title, item.url, item.snippet, categoryHint);
+        const inferredCat = inferCategoryFromWebResult(item.title, item.url, item.snippet);
         return {
           normalizedKey: normalizeTitleKey(cleanTitle, year),
           title: cleanTitle,
