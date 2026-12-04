@@ -1,0 +1,16 @@
+{
+  "name": "Movie Recommendation",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:1-22-bookworm",
+  "postCreateCommand": "curl -fsSL https://opencode.ai/install | bash && sudo ln -sfn /home/node/.opencode/bin/opencode /usr/local/bin/opencode",
+  "postStartCommand": "echo 'OpenCode: ~/.opencode/bin/opencode'",
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:/home/node/.opencode/bin"
+  },
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}
