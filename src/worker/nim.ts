@@ -222,20 +222,23 @@ export class NimClient {
       };
     }
 
-    const res = await this.postCompletion(
-      {
-        model: this.config.model,
-        messages: [
-          {role: 'system', content: systemPrompt},
-          {role: 'user', content: userPrompt},
-        ],
-        temperature: options.temperature ?? this.config.temperature,
-        max_tokens: options.maxTokens ?? this.config.maxTokens,
-        stream: false,
-      },
-      budget,
-      options.timeoutMs ?? this.config.timeoutMs,
-    );
+    const isNemotronReasoning =
+      this.config.model.includes('nemotron') && this.config.model.includes('reasoning');
+    const bodyObj: Record<string, unknown> = {
+      model: this.config.model,
+      messages: [
+        {role: 'system', content: systemPrompt},
+        {role: 'user', content: userPrompt},
+      ],
+      temperature: options.temperature ?? this.config.temperature,
+      max_tokens: options.maxTokens ?? this.config.maxTokens,
+      stream: false,
+    };
+    if (isNemotronReasoning) {
+      bodyObj.chat_template_kwargs = {enable_thinking: false};
+    }
+
+    const res = await this.postCompletion(bodyObj, budget, options.timeoutMs ?? this.config.timeoutMs);
 
     if (!res.ok) {
       return {
@@ -320,6 +323,8 @@ export class NimClient {
 
     for (let round = 0; round <= maxRounds; round += 1) {
       const includeTools = round < maxRounds && tools.length > 0;
+      const isNemotronReasoning =
+        this.config.model.includes('nemotron') && this.config.model.includes('reasoning');
       const body: Record<string, unknown> = {
         model: this.config.model,
         messages,
@@ -327,6 +332,9 @@ export class NimClient {
         max_tokens: options.maxTokens ?? this.config.maxTokens,
         stream: false,
       };
+      if (isNemotronReasoning) {
+        body.chat_template_kwargs = {enable_thinking: false};
+      }
       if (includeTools) {
         body.tools = tools;
         body.tool_choice = 'auto';

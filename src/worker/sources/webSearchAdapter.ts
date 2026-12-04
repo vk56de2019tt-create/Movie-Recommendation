@@ -445,7 +445,8 @@ export class WebSearchAdapter {
     env: WorkerEnv,
     budget: RequestBudget,
   ): Promise<{items: WebSearchResultItem[]; statuses: SourceProviderStatus[]}> {
-    const cacheKey = `cache:webraw:${await sha256Hex(query)}`;
+    const provSig = `${Boolean(env.BRAVE_SEARCH_API_KEY)}|${Boolean(env.TAVILY_API_KEY)}|${Boolean(env.SERPER_API_KEY)}|${Boolean(env.SEARXNG_BASE_URL)}`;
+    const cacheKey = `cache:webraw:${await sha256Hex(`${query}|${provSig}`)}`;
     const cached = await kvGetJson<{items: WebSearchResultItem[]; statuses: SourceProviderStatus[]}>(env.CACHE_KV, cacheKey);
     if (cached) {
       return cached;
@@ -491,7 +492,8 @@ export class WebSearchAdapter {
     env: WorkerEnv,
     budget: RequestBudget,
   ): Promise<{candidates: RawCandidate[]; statuses: SourceProviderStatus[]}> {
-    const cacheKey = `cache:web:${await sha256Hex(`${query}|${categoryHint}`)}`;
+    const provSig = `${Boolean(env.BRAVE_SEARCH_API_KEY)}|${Boolean(env.TAVILY_API_KEY)}|${Boolean(env.SERPER_API_KEY)}|${Boolean(env.SEARXNG_BASE_URL)}`;
+    const cacheKey = `cache:web:${await sha256Hex(`${query}|${categoryHint}|${provSig}`)}`;
     const cached = await kvGetJson<{candidates: RawCandidate[]; statuses: SourceProviderStatus[]}>(env.CACHE_KV, cacheKey);
     if (cached) {
       return cached;
