@@ -1,0 +1,48 @@
+name: Quality checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-package-lock
+
+      - name: Run regression tests
+        run: npm test
+
+      - name: Run TypeScript checks
+        run: npm run lint
+
+      - name: Build production artifacts
+        run: npm run build
+
+      - name: Verify no local environment files were packaged
+        shell: bash
+        run: |
+          set -euo pipefail
+          matches="$(find dist -type f \( -name '.dev.vars' -o -name '.dev.vars.*' -o -name '.env' -o -name '.env.*' \) -print)"
+          if [[ -n "$matches" ]]; then
+            echo "Environment files found in production output:"
+            echo "$matches"
+            exit 1
+          fi
+          echo "No local environment files found in dist."
