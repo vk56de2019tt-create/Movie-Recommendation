@@ -764,7 +764,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         ? `Cross-checked ${pool.length} surviving candidates across independent catalogs and web search sources.`
         : 'No verified candidates survived active constraints.';
     let crossCheckNotes: string[] = [
-      'All titles verified against retrieved Wikipedia, Wikidata, TVMaze, Jikan, Internet Archive, or web index records.',
+      'Candidate pages were gathered from independent catalogs and web indices; each candidate retains its own verification status.',
       'Workspace exclusions and taste profile overrides enforced deterministically.',
     ];
     let aiProviderUsed = 'deterministic-metadata-fallback';
@@ -918,6 +918,14 @@ Candidates: ${JSON.stringify(compact)}`,
       }
     }
 
+    const verifiedFinalCount = finalResults.filter((res) => res.verifiedBySources).length;
+    const discoveryLeadCount = finalResults.length - verifiedFinalCount;
+    executiveSummary = `${executiveSummary} Verification status: ${verifiedFinalCount} independently verified recommendations; ${discoveryLeadCount} discovery leads, not counted as verified.`;
+    crossCheckNotes = [
+      `Source verification: ${verifiedFinalCount} verified recommendations; ${discoveryLeadCount} discovery leads.`,
+      ...crossCheckNotes.filter((note) => !/all titles verified|every title verified/i.test(note)),
+    ];
+
     const rowByKey = new Map((candidateRows.results || []).map((r) => [r.normalized_key, r.id]));
     const updateStmts = finalResults.map((res, idx) => {
       const candidateId = rowByKey.get(res.itemKey);
@@ -970,7 +978,7 @@ Candidates: ${JSON.stringify(compact)}`,
         crypto.randomUUID(),
         sessionId,
         workspaceId,
-        `Ranked top ${finalResults.length} verified recommendations with comparative rationales and clickable source citations.`,
+        `Ranked ${verifiedFinalCount} verified recommendations and ${discoveryLeadCount} discovery leads with comparative rationales and clickable source citations.`,
         JSON.stringify({rankedCount: finalResults.length}),
         now,
       ),
