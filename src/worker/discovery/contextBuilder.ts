@@ -599,6 +599,57 @@ export function sumMatchScoreBreakdown(b: MatchScoreBreakdown): number {
     ),
   );
 }
+ 
+export type ModelEvidenceScores = Partial<
+  Pick<
+    MatchScoreBreakdown,
+    'premiseSimilarity' | 'genreAlignment' | 'narrativeSimilarity' | 'characterSimilarity' | 'moodAtmosphere'
+  >
+>;
+
+export function constrainModelScoresToEvidence(
+  model: ModelEvidenceScores,
+  evidence: MatchScoreBreakdown,
+): MatchScoreBreakdown {
+  const capToObserved = (proposed: number | undefined, observed: number, maximum: number): number => {
+    const requested = typeof proposed === 'number' && Number.isFinite(proposed)
+      ? Math.round(proposed)
+      : observed;
+    return Math.max(0, Math.min(maximum, observed, requested));
+  };
+
+  const breakdown: MatchScoreBreakdown = {
+    premiseSimilarity: capToObserved(model.premiseSimilarity, evidence.premiseSimilarity, 25),
+    genreAlignment: capToObserved(model.genreAlignment, evidence.genreAlignment, 20),
+    narrativeSimilarity: capToObserved(model.narrativeSimilarity, evidence.narrativeSimilarity, 20),
+    characterSimilarity: capToObserved(model.characterSimilarity, evidence.characterSimilarity, 15),
+    moodAtmosphere: capToObserved(model.moodAtmosphere, evidence.moodAtmosphere, 15),
+    // Personalization can adjust ranking, but never creates semantic evidence.
+    userPreferences: evidence.userPreferences,
+    confidence: 'insufficient',
+    evidenceCount: 0,
+  };
+
+  breakdown.evidenceCount = [
+    breakdown.premiseSimilarity > 0,
+    breakdown.genreAlignment > 0,
+    breakdown.narrativeSimilarity > 0,
+    breakdown.characterSimilarity > 0,
+    breakdown.moodAtmosphere > 0,
+  ].filter(Boolean).length;
+
+  const total = sumMatchScoreBreakdown(breakdown);
+  breakdown.confidence =
+    total >= 62 && breakdown.evidenceCount >= 3
+      ? 'high'
+      : total >= 36 && breakdown.evidenceCount >= 2
+        ? 'medium'
+        : total >= 16 && breakdown.evidenceCount >= 1
+          ? 'low'
+          : 'insufficient';
+
+  return breakdown;
+}
 
 export function deterministicScoreAndFormat(
   candidates: RawCandidate[],

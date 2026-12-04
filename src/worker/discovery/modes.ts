@@ -33,6 +33,7 @@ import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
   checkCandidateExcluded,
   computeEvidenceScore,
+  constrainModelScoresToEvidence,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
   loadWorkspaceDiscoveryContext,
@@ -323,40 +324,19 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     const classified = classifyMediaType(raw.title, raw.description, raw.categoryHint);
     const detBreak = computeEvidenceScore(raw, query, intent, ctx, filters, modeBoost);
 
-    const premiseSimilarity = Math.max(0, Math.min(25, Math.round(pick.premiseSimilarity ?? detBreak.premiseSimilarity)));
-    const genreAlignment = Math.max(0, Math.min(20, Math.round(pick.genreAlignment ?? detBreak.genreAlignment)));
-    const narrativeSimilarity = Math.max(0, Math.min(20, Math.round(pick.narrativeSimilarity ?? detBreak.narrativeSimilarity)));
-    const characterSimilarity = Math.max(0, Math.min(15, Math.round(pick.characterSimilarity ?? detBreak.characterSimilarity)));
-    const moodAtmosphere = Math.max(0, Math.min(15, Math.round(pick.moodAtmosphere ?? detBreak.moodAtmosphere)));
-    const evidenceCount = [
-      premiseSimilarity > 0,
-      genreAlignment > 0,
-      narrativeSimilarity > 0,
-      characterSimilarity > 0,
-      moodAtmosphere > 0,
-    ].filter(Boolean).length;
-
-    const breakdown = {
-      premiseSimilarity,
-      genreAlignment,
-      narrativeSimilarity,
-      characterSimilarity,
-      moodAtmosphere,
-      userPreferences: detBreak.userPreferences,
-      confidence: 'insufficient' as DiscoveredTitle['confidence'] & string,
-      evidenceCount,
-    };
+    const breakdown = constrainModelScoresToEvidence(
+      {
+        premiseSimilarity: pick.premiseSimilarity,
+        genreAlignment: pick.genreAlignment,
+        narrativeSimilarity: pick.narrativeSimilarity,
+        characterSimilarity: pick.characterSimilarity,
+        moodAtmosphere: pick.moodAtmosphere,
+      },
+      detBreak,
+    );
     const rawScore = sumMatchScoreBreakdown(breakdown);
-    const confidence: DiscoveredTitle['confidence'] =
-      rawScore >= 58 && evidenceCount >= 3
-        ? 'high'
-        : rawScore >= 34 && evidenceCount >= 2
-          ? 'medium'
-          : rawScore >= 14 && evidenceCount >= 1
-            ? 'low'
-            : 'insufficient';
+    const confidence = breakdown.confidence;
     if (confidence === 'insufficient') continue;
-    breakdown.confidence = confidence;
 
     groundedResults.push({
       itemKey: raw.normalizedKey,

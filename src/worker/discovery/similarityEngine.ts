@@ -34,6 +34,7 @@ import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
   checkCandidateExcluded,
   computeEvidenceScore,
+  constrainModelScoresToEvidence,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
   loadWorkspaceDiscoveryContext,
@@ -1264,39 +1265,19 @@ Candidates: ${JSON.stringify(compact)}`,
         const cat = classifyMediaType(raw.title, raw.description, raw.categoryHint);
         const detBreak = computeEvidenceScore(raw, payload.query, intent, ctx, effectiveFilters, 'balanced', similarityCues);
 
-        const premiseSimilarity = Math.max(0, Math.min(25, Math.round(pick.premiseSimilarity ?? detBreak.premiseSimilarity)));
-        const genreAlignment = Math.max(0, Math.min(20, Math.round(pick.genreAlignment ?? detBreak.genreAlignment)));
-        const narrativeSimilarity = Math.max(0, Math.min(20, Math.round(pick.narrativeSimilarity ?? detBreak.narrativeSimilarity)));
-        const characterSimilarity = Math.max(0, Math.min(15, Math.round(pick.characterSimilarity ?? detBreak.characterSimilarity)));
-        const moodAtmosphere = Math.max(0, Math.min(15, Math.round(pick.moodAtmosphere ?? detBreak.moodAtmosphere)));
-
-        const breakdown = {
-          premiseSimilarity,
-          genreAlignment,
-          narrativeSimilarity,
-          characterSimilarity,
-          moodAtmosphere,
-          userPreferences: detBreak.userPreferences,
-          confidence: 'insufficient' as DiscoveredTitle['confidence'] & string,
-          evidenceCount: [
-            premiseSimilarity > 0,
-            genreAlignment > 0,
-            narrativeSimilarity > 0,
-            characterSimilarity > 0,
-            moodAtmosphere > 0,
-          ].filter(Boolean).length,
-        };
+        const breakdown = constrainModelScoresToEvidence(
+          {
+            premiseSimilarity: pick.premiseSimilarity,
+            genreAlignment: pick.genreAlignment,
+            narrativeSimilarity: pick.narrativeSimilarity,
+            characterSimilarity: pick.characterSimilarity,
+            moodAtmosphere: pick.moodAtmosphere,
+          },
+          detBreak,
+        );
         const total = sumMatchScoreBreakdown(breakdown);
-        const confidence: DiscoveredTitle['confidence'] =
-          total >= 58 && breakdown.evidenceCount >= 3
-            ? 'high'
-            : total >= 34 && breakdown.evidenceCount >= 2
-              ? 'medium'
-              : total >= 14 && breakdown.evidenceCount >= 1
-                ? 'low'
-                : 'insufficient';
+        const confidence = breakdown.confidence;
         if (confidence === 'insufficient') continue;
-        breakdown.confidence = confidence;
 
         aiResults.push({
           itemKey: normalizeTitleKey(raw.title, raw.year),

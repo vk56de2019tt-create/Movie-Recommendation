@@ -61,23 +61,48 @@ export interface ValidationResult {
   classifiedCategory: string;
 }
 
-export function isCrediblyVerifiedBySources(sources: SourceLink[]): boolean {
-  if (!sources || sources.length === 0) return false;
-  if (sources.some((s) => STRUCTURED_CATALOG_SOURCES.has(s.source) && s.verified !== false)) {
-    return true;
+function isDiscussionSource(source: SourceLink): boolean {
+  if (/\b(reddit|forum|discourse)\b/i.test(source.source)) return true;
+  try {
+    const url = new URL(source.url);
+    const host = url.hostname.toLowerCase();
+    const pathname = url.pathname.toLowerCase();
+    return (
+      /(^|\.)reddit\.com$/.test(host) ||
+      /(^|\.)discourse\./.test(host) ||
+      /^(?:forums?|community)\./.test(host) ||
+      /\/(?:forums?|threads?|discussions?)\//.test(pathname) ||
+      /\/r\/[^/]+\/comments\//.test(pathname)
+    );
+  } catch {
+    return false;
   }
-  const distinctHosts = new Set(
+}
+
+function hasVerifiedCatalogEvidence(sources: SourceLink[]): boolean {
+  return sources.some((s) => s.verified === true && STRUCTURED_CATALOG_SOURCES.has(s.source));
+}
+
+export function isCrediblyVerifiedBySources(sources: SourceLink[]): boolean {
+  if (!Array.isArray(sources) || sources.length === 0) return false;
+
+  // A catalog can verify a work on its own. Otherwise require two independent,
+  // explicitly verified source hosts. Unverified search snippets do not corroborate.
+  if (hasVerifiedCatalogEvidence(sources)) return true;
+
+  const verifiedHosts = new Set(
     sources
+      .filter((s) => s.verified === true)
       .map((s) => {
         try {
-          return new URL(s.url).hostname;
+          return new URL(s.url).hostname.toLowerCase().replace(/^www\./, '');
         } catch {
-          return s.source;
+          return '';
         }
       })
       .filter(Boolean),
   );
-  return distinctHosts.size >= 2;
+  return verifiedHosts.size >= 2;
 }
 
 /**
@@ -206,14 +231,26 @@ export function validateWatchableCandidate(
     return {valid: false, reason: 'Wikipedia disambiguation or list page', classifiedCategory: 'unknown'};
   }
 
-  // Reject forum discussions, news announcements, rumors, development updates, unproduced projects
-  if (
-    /\b(forum|reddit|discussion thread|rumor|rumoured|announcement|development update|press release|bulletin|in development|untitled (?:all-female|female|superhero)?\s*(?:show|series|film|project))\b/i.test(
-      combined,
-    ) ||
-    /^(?:untitled|development of|rumored|announced)\b/i.test(title)
-  ) {
-    return {valid: false, reason: 'News announcement, forum discussion, or unproduced project rumor', classifiedCategory: 'unknown'};
+  // Reject pages that are themselves discussions or project announcements, not works.
+  // Do not reject ordinary entertainment synopses merely for mentioning an announcement,
+  // rumor, forum, or development in passing.
+  const titleIsMetaPage =
+    /\b(?:discussion thread|forum post|reddit (?:post|thread)|news article|press release|development update)\b/i.test(title) ||
+    /^(?:untitled\b|development update\b|press release\b|rumou?red\b|announced\b)/i.test(title);
+  const descriptionIsMetaPage =
+    /^\s*(?:this (?:forum )?(?:post|thread|article)|a (?:forum|reddit) (?:post|thread)|users? (?:on|in) reddit|discussion thread)\b/i.test(
+      candidate.description || '',
+    );
+  const forumOnlySources =
+    candidate.sources.length > 0 &&
+    candidate.sources.every(isDiscussionSource) &&
+    !hasVerifiedCatalogEvidence(candidate.sources);
+  const unproducedUntitledProject =
+    /^untitled\b/i.test(title) &&
+    /\b(?:in development|unproduced|not greenlit|no series order|no production order)\b/i.test(descLower);
+
+  if (titleIsMetaPage || descriptionIsMetaPage || forumOnlySources || unproducedUntitledProject) {
+    return {valid: false, reason: 'Source discussion or unproduced project page, not an entertainment work', classifiedCategory: 'unknown'};
   }
 
   // Reject generic encyclopedia concepts
