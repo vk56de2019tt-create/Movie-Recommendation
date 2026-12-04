@@ -23,7 +23,7 @@ export function TopNav({activeTab, onSelectTab, onOpenAccountModal, accountLabel
           onClick={() => onSelectTab('discover')}
           className="font-display text-xl font-semibold tracking-tight text-[#F3F1EC] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#E5A93C]"
         >
-          Reelmark
+          Discovery
         </button>
 
         <nav aria-label="Primary" className="hidden md:flex items-center gap-7 text-sm font-medium">

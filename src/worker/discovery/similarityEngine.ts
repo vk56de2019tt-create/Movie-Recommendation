@@ -836,7 +836,7 @@ Return ONLY valid JSON:
 }
 CRITICAL RULES:
 - Target media category requested by user: "${effectiveFilters.category}" (if "movies", suggest and search for MOVIES even if references are TV series!).
-- NEVER invent fake titles; only propose real watchable works in candidateSuggestions so Reelmark can verify them against external catalogs.
+- NEVER invent fake titles; only propose real watchable works in candidateSuggestions so the system can verify them against external catalogs.
 - NEVER put franchises, disambiguation pages, or reference titles themselves in candidateSuggestions.
 - Keep searchAngles concise (3–6 words per query) for TVMaze, Wikipedia, and Web Search.`;
 

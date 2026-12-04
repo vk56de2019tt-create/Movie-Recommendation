@@ -43,7 +43,7 @@ export function TasteAndSetupView({
           Taste Profile, Exclusions &amp; Runtime Sources
         </h1>
         <p className="text-sm leading-relaxed text-[#9C9890]">
-          Inspect and edit how Reelmark learns from your likes and ratings. Keep{' '}
+          Inspect and edit how the platform learns from your likes and ratings. Keep{' '}
           <strong className="text-[#F3F1EC]">Forget</strong> (clears learned bias without blocking) strictly separate
           from <strong className="text-[#F3F1EC]">Exclude</strong> (hard-filters titles, genres, franchises, creators,
           and topics across every mode).

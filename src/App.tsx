@@ -156,7 +156,7 @@ export default function App() {
     }
 
     if (activeMode !== 'surprise_me' && !activeQuery.trim()) {
-      setDiscoveryError('Tell Reelmark what you are looking for in the search box above.');
+      setDiscoveryError('Enter what you are looking for in the search box above.');
       return;
     }
 
@@ -300,12 +300,11 @@ export default function App() {
 
               <div className="relative mx-auto max-w-5xl px-6 py-12 space-y-7">
                 <div className="space-y-3 max-w-3xl">
-                  <h1 className="font-display text-3xl sm:text-5xl font-medium tracking-tight text-[#F3F1EC] text-balance leading-[1.12]">
-                    Find something worth watching, even when you don’t know what you’re looking for.
+                  <h1 className="font-display text-3xl sm:text-4xl font-medium tracking-tight text-[#F3F1EC] text-balance leading-[1.15]">
+                    Explore and discover what to watch next.
                   </h1>
-                  <p className="text-sm sm:text-base text-[#9C9890] max-w-2xl leading-relaxed">
-                    Multi-source discovery across cinema, television, forgotten cartoons, unusual documentaries,
-                    independent shorts, and online creator series—verified against real records.
+                  <p className="text-sm text-[#9C9890] max-w-xl leading-relaxed">
+                    Search across cinema, television, series, documentaries, and creator content verified against independent records.
                   </p>
                 </div>
 
@@ -833,7 +832,7 @@ export default function App() {
 
       <footer className="border-t border-white/10 bg-[#0E0F12] px-6 py-6 text-xs text-[#9C9890]">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4">
-          <span>Reelmark · Built for Cloudflare Workers, D1, KV &amp; NVIDIA NIM</span>
+          <span>Entertainment Discovery &amp; Research</span>
           <span className="font-mono-tabular">
             Workspace: {workspace?.workspaceId ? workspace.workspaceId.slice(0, 8) : 'initializing'}
           </span>
