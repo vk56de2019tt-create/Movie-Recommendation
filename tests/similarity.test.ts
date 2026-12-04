@@ -17,6 +17,7 @@ import {
 import {RequestBudget, type WorkerEnv} from '../src/worker/env.ts';
 import {
   classifyMediaType,
+  isCrediblyVerifiedBySources,
   matchesRequestedCategory,
   validateWatchableCandidate,
 } from '../src/worker/sources/candidateValidator.ts';
@@ -822,4 +823,79 @@ test('14. 12-Query Benchmark & Quality Validation Pass', async () => {
     }
   }
 });
+
+test('15. Ambiguous superhero query does not invent format, setting, or pacing', () => {
+  const intent = deterministicInterpretPrompt('superhero with girls being cool', 'everything', {category: 'everything'}, {});
+  assert.equal(intent.animationStyle, undefined);
+  assert.equal(intent.preferredLength, undefined);
+});
+
+test('16. Forum discussions and unproduced project rumors are rejected', () => {
+  const forumCandidate = makeRawCandidate({
+    title: 'Untitled All-Female Superhero Show Discussion Thread on Reddit',
+    description: 'Reddit forum discussion about rumors of an unproduced series in development.',
+    sources: [{source: 'Reddit', url: 'https://reddit.com/r/television/comments/123', verified: false}],
+  });
+  const val = validateWatchableCandidate(forumCandidate, {requestedCategory: 'everything'});
+  assert.equal(val.valid, false);
+  assert.match(val.reason || '', /News announcement, forum discussion, or unproduced project rumor/i);
+});
+
+test('17. Missing character and mood evidence earns zero score', () => {
+  const ctx: WorkspaceDiscoveryContext = {
+    workspaceId: 'ws-test',
+    positiveSignals: [],
+    negativeSignals: [],
+    exclusions: [],
+    hiddenItemKeys: new Set(),
+    watchedItemKeys: new Set(),
+    dislikedTitles: new Set(),
+    likedTitles: [],
+  };
+  const intent = deterministicInterpretPrompt('superhero', 'everything', {category: 'everything'}, {});
+  const cand = makeRawCandidate({
+    title: 'Generic Action Movie',
+    genres: ['Action'],
+    description: 'An action movie about running.',
+  });
+  const breakdown = computeEvidenceScore(cand, 'superhero', intent, ctx, {category: 'everything'}, 'balanced', {
+    premiseTerms: ['superhero'],
+    genres: ['Action'],
+  });
+  assert.equal(breakdown.characterSimilarity, 0);
+  assert.equal(breakdown.moodAtmosphere, 0);
+});
+
+test('18. Genre-only matches cannot achieve high confidence', () => {
+  const ctx: WorkspaceDiscoveryContext = {
+    workspaceId: 'ws-test',
+    positiveSignals: [],
+    negativeSignals: [],
+    exclusions: [],
+    hiddenItemKeys: new Set(),
+    watchedItemKeys: new Set(),
+    dislikedTitles: new Set(),
+    likedTitles: [],
+  };
+  const intent = deterministicInterpretPrompt('action', 'everything', {category: 'everything'}, {});
+  const cand = makeRawCandidate({
+    title: 'Pure Action Flick',
+    genres: ['Action'],
+    description: 'Action packed film.',
+  });
+  const breakdown = computeEvidenceScore(cand, 'action', intent, ctx, {category: 'everything'}, 'balanced', {
+    genres: ['Action'],
+  });
+  assert.notEqual(breakdown.confidence, 'high');
+});
+
+test('19. Unverified discovery leads never count as verified picks', () => {
+  const unverifiedCandidate = makeRawCandidate({
+    title: 'Web Search Lead',
+    sources: [{source: 'Web Search', url: 'https://example.com/lead', verified: false}],
+  });
+  assert.equal(unverifiedCandidate.sources[0].verified, false);
+  assert.equal(isCrediblyVerifiedBySources(unverifiedCandidate.sources), false);
+});
+
 

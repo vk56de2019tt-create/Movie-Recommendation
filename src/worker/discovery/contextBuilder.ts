@@ -485,7 +485,7 @@ export function computeEvidenceScore(
     maxScore: 15,
     ignoreBroadGenres: true,
   });
-  const characterSimilarity = charEval.score;
+  const characterSimilarity = charPool.length === 0 || charEval.hits === 0 ? 0 : charEval.score;
 
   // 5. Mood & Atmosphere (0..15)
   const moodPool = [
@@ -502,10 +502,10 @@ export function computeEvidenceScore(
     maxScore: 15,
     ignoreBroadGenres: true,
   });
-  let moodAtmosphere = moodEval.score;
-  if (modeBoost === 'obscurity' && c.popularityHint === 'obscure_deep_cut' && (premiseSimilarity > 0 || genreAlignment > 0)) {
+  let moodAtmosphere = moodPool.length === 0 || moodEval.hits === 0 ? 0 : moodEval.score;
+  if (moodAtmosphere > 0 && modeBoost === 'obscurity' && c.popularityHint === 'obscure_deep_cut' && (premiseSimilarity > 0 || genreAlignment > 0)) {
     moodAtmosphere = Math.min(15, moodAtmosphere + 3);
-  } else if (modeBoost === 'mood' && c.moods.some((m) => moodPool.some((mp) => mp.toLowerCase() === m.toLowerCase()))) {
+  } else if (moodAtmosphere > 0 && modeBoost === 'mood' && c.moods.some((m) => moodPool.some((mp) => mp.toLowerCase() === m.toLowerCase()))) {
     moodAtmosphere = Math.min(15, moodAtmosphere + 3);
   }
 
@@ -563,11 +563,11 @@ export function computeEvidenceScore(
   );
 
   let confidence: MatchScoreBreakdown['confidence'] = 'insufficient';
-  if (rawTotal >= 58 && evidenceDimensions >= 3) {
+  if (rawTotal >= 62 && evidenceDimensions >= 3) {
     confidence = 'high';
-  } else if (rawTotal >= 34 && evidenceDimensions >= 2) {
+  } else if (rawTotal >= 36 && evidenceDimensions >= 2) {
     confidence = 'medium';
-  } else if (rawTotal >= 14 && evidenceDimensions >= 1) {
+  } else if (rawTotal >= 16 && evidenceDimensions >= 1) {
     confidence = 'low';
   }
 

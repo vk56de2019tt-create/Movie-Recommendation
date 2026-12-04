@@ -206,6 +206,16 @@ export function validateWatchableCandidate(
     return {valid: false, reason: 'Wikipedia disambiguation or list page', classifiedCategory: 'unknown'};
   }
 
+  // Reject forum discussions, news announcements, rumors, development updates, unproduced projects
+  if (
+    /\b(forum|reddit|discussion thread|rumor|rumoured|announcement|development update|press release|bulletin|in development|untitled (?:all-female|female|superhero)?\s*(?:show|series|film|project))\b/i.test(
+      combined,
+    ) ||
+    /^(?:untitled|development of|rumored|announced)\b/i.test(title)
+  ) {
+    return {valid: false, reason: 'News announcement, forum discussion, or unproduced project rumor', classifiedCategory: 'unknown'};
+  }
+
   // Reject generic encyclopedia concepts
   if (GENERIC_CONCEPT_TITLES.has(titleLower)) {
     return {valid: false, reason: 'Generic encyclopedia concept', classifiedCategory: 'unknown'};
