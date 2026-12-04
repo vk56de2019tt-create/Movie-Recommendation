@@ -777,3 +777,49 @@ test('13. Regression: original Reacher + Tracker failure mode (Film series, fran
   const uniqueScores = new Set(res.results.map((r) => r.matchScore));
   assert.ok(!(res.results.length > 1 && uniqueScores.size === 1 && uniqueScores.has(52)));
 });
+
+test('14. 12-Query Benchmark & Quality Validation Pass', async () => {
+  const env = createMockEnv();
+  const adapters = createControlledAdapters({
+    extraTvCandidates: [
+      makeRawCandidate({title: 'Arcane', year: 2021, categoryHint: 'animated_series', genres: ['Animation', 'Action', 'Sci-Fi'], description: 'Strong female leads navigating complex sci-fi conflict with stunning animation.'}),
+      makeRawCandidate({title: 'Dark', year: 2017, categoryHint: 'television_series', genres: ['Sci-Fi', 'Mystery', 'Drama'], description: 'Intricate overarching mystery plot with time travel and multigenerational secrets.'}),
+    ],
+    extraWikiCandidates: [
+      makeRawCandidate({title: 'Arrival', year: 2016, categoryHint: 'movies', genres: ['Sci-Fi', 'Drama', 'Mystery'], description: 'A linguistics professor leads a team to investigate alien spacecraft with a high-concept twist.', sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Arrival_(film)', verified: true}]}),
+      makeRawCandidate({title: 'Promising Young Woman', year: 2020, categoryHint: 'movies', genres: ['Crime', 'Drama', 'Thriller'], description: 'A clever female protagonist seeks vengeance with sharp psychological suspense.', sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Promising_Young_Woman', verified: true}]}),
+    ],
+  });
+
+  const benchmarkQueries = [
+    'superhero with girls being cool',
+    'Something similar to Reacher and Tracker',
+    'funny animated shows that aren\'t just for little kids',
+    'smart sci-fi movies with interesting concepts',
+    'mystery shows with a strong overarching plot',
+    'female-led action movies',
+    'anime with an overpowered main character, but good storytelling',
+    'documentaries about technology and the future',
+    'something like Spider-Man: Into the Spider-Verse, but darker',
+    'I want something short to watch tonight',
+    'movies, not shows, with a clever female villain',
+    'surprise me with something genuinely unusual',
+  ];
+
+  for (const q of benchmarkQueries) {
+    const res = await executeSimilarToDiscovery(
+      env,
+      'ws-test',
+      {query: q, filters: {category: 'everything'}},
+      adapters,
+    );
+    assert.ok(res, `Benchmark query "${q}" must return a discovery response`);
+    assert.ok(Array.isArray(res.results), `Benchmark query "${q}" results must be an array`);
+    for (const r of res.results) {
+      assert.ok(r.title, 'Result must have a title');
+      assert.ok(r.matchScore >= 0 && r.matchScore <= 98, 'Match score within valid range');
+      assert.ok(r.scoreBreakdown, 'Score breakdown must be present');
+    }
+  }
+});
+
