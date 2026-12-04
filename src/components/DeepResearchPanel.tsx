@@ -58,8 +58,16 @@ function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): 
     moods: [],
     themes: [],
     summary: c.description || 'Investigated across independent entertainment records.',
-    rationale: c.matchRationale || 'Verified match identified during multi-stage Deep Research.',
-    fitFactors: c.fitFactors.length ? c.fitFactors : ['Multi-source verified'],
+    rationale:
+      c.matchRationale ||
+      (c.verified
+        ? 'Verified match identified during multi-stage Deep Research.'
+        : 'Discovery lead awaiting independent source corroboration.'),
+    fitFactors: c.fitFactors.length
+      ? c.fitFactors
+      : c.verified
+        ? ['Multi-source verified']
+        : ['Independent catalog corroboration still needed'],
     obscurityLabel: 'Deep Cut',
     sources: c.sources,
     matchScore: score,
