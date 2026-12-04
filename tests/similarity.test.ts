@@ -988,3 +988,38 @@ test('23. Announcement wording inside a real entertainment synopsis is not a fal
   assert.equal(result.valid, true);
   assert.equal(result.classifiedCategory, 'movies');
 });
+
+
+test('24. Taste-profile bonuses cannot inflate semantic confidence', () => {
+  const evidence = {
+    premiseSimilarity: 20,
+    genreAlignment: 20,
+    narrativeSimilarity: 20,
+    characterSimilarity: 0,
+    moodAtmosphere: 0,
+    userPreferences: 10,
+    confidence: 'medium' as const,
+    evidenceCount: 3,
+  };
+  const calibrated = constrainModelScoresToEvidence(
+    {
+      premiseSimilarity: 25,
+      genreAlignment: 20,
+      narrativeSimilarity: 20,
+      characterSimilarity: 0,
+      moodAtmosphere: 0,
+    },
+    evidence,
+  );
+
+  assert.equal(calibrated.userPreferences, 10);
+  assert.equal(calibrated.evidenceCount, 3);
+  assert.equal(calibrated.confidence, 'medium');
+  assert.ok(
+    calibrated.premiseSimilarity +
+      calibrated.genreAlignment +
+      calibrated.narrativeSimilarity +
+      calibrated.characterSimilarity +
+      calibrated.moodAtmosphere < 62,
+  );
+});

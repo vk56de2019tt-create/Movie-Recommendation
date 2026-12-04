@@ -554,20 +554,19 @@ export function computeEvidenceScore(
     cappedUserPref = cappedUserPref > 0 ? Math.min(cappedUserPref, 5) : cappedUserPref;
   }
 
+  const semanticEvidenceTotal = Math.round(cappedPremise + cappedGenre + cappedNarrative + cappedChar + cappedMood);
   const rawTotal = Math.max(
     0,
-    Math.min(
-      98,
-      Math.round(cappedPremise + cappedGenre + cappedNarrative + cappedChar + cappedMood + cappedUserPref),
-    ),
+    Math.min(98, semanticEvidenceTotal + cappedUserPref),
   );
 
+  // Taste preferences can adjust ranking, but cannot increase semantic confidence.
   let confidence: MatchScoreBreakdown['confidence'] = 'insufficient';
-  if (rawTotal >= 62 && evidenceDimensions >= 3) {
+  if (semanticEvidenceTotal >= 62 && evidenceDimensions >= 3) {
     confidence = 'high';
-  } else if (rawTotal >= 36 && evidenceDimensions >= 2) {
+  } else if (semanticEvidenceTotal >= 36 && evidenceDimensions >= 2) {
     confidence = 'medium';
-  } else if (rawTotal >= 16 && evidenceDimensions >= 1) {
+  } else if (semanticEvidenceTotal >= 16 && evidenceDimensions >= 1) {
     confidence = 'low';
   }
 
@@ -638,13 +637,18 @@ export function constrainModelScoresToEvidence(
     breakdown.moodAtmosphere > 0,
   ].filter(Boolean).length;
 
-  const total = sumMatchScoreBreakdown(breakdown);
+  const semanticEvidenceTotal =
+    breakdown.premiseSimilarity +
+    breakdown.genreAlignment +
+    breakdown.narrativeSimilarity +
+    breakdown.characterSimilarity +
+    breakdown.moodAtmosphere;
   breakdown.confidence =
-    total >= 62 && breakdown.evidenceCount >= 3
+    semanticEvidenceTotal >= 62 && breakdown.evidenceCount >= 3
       ? 'high'
-      : total >= 36 && breakdown.evidenceCount >= 2
+      : semanticEvidenceTotal >= 36 && breakdown.evidenceCount >= 2
         ? 'medium'
-        : total >= 16 && breakdown.evidenceCount >= 1
+        : semanticEvidenceTotal >= 16 && breakdown.evidenceCount >= 1
           ? 'low'
           : 'insufficient';
 
