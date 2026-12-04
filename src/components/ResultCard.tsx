@@ -75,7 +75,14 @@ export function ResultCard({
           </div>
 
           <div className="flex items-baseline justify-between gap-4">
-            <h3 className="font-display text-xl font-medium tracking-tight text-[#F3F1EC]">{item.title}</h3>
+            <div className="flex flex-wrap items-baseline gap-2.5 min-w-0">
+              <h3 className="font-display text-xl font-medium tracking-tight text-[#F3F1EC]">{item.title}</h3>
+              {!item.verifiedBySources && (
+                <span className="font-mono-tabular text-[11px] text-amber-300/80">
+                  Discovery lead
+                </span>
+              )}
+            </div>
             <span className="font-mono-tabular shrink-0 text-xs text-[#E5A93C]">
               {item.confidence === 'insufficient'
                 ? 'Insufficient evidence'

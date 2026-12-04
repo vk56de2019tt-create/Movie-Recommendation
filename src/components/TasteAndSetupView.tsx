@@ -1,6 +1,7 @@
-import {Ban, Eraser, Plus, Sparkles, Trash2} from 'lucide-react';
+import {Activity, Ban, Eraser, Loader2, Plus, Sparkles, Trash2} from 'lucide-react';
 import {useState} from 'react';
-import type {ExclusionRule, TasteSignal, WorkspaceSessionInfo} from '../shared/types';
+import {api} from '../api/client';
+import type {ExclusionRule, ProviderDiagnosticsReport, TasteSignal, WorkspaceSessionInfo} from '../shared/types';
 
 interface TasteAndSetupViewProps {
   signals: TasteSignal[];
@@ -31,11 +32,15 @@ export function TasteAndSetupView({
   const [exValue, setExValue] = useState('');
   const [exReason, setExReason] = useState('');
 
+  const [checkingProviders, setCheckingProviders] = useState(false);
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeReport, setProbeReport] = useState<ProviderDiagnosticsReport | null>(null);
+
   return (
     <div className="mx-auto max-w-6xl px-6 py-10 space-y-10">
       <div className="space-y-2 max-w-2xl">
         <h1 className="font-display text-3xl font-medium text-[#F3F1EC]">
-          Taste Profile, Exclusions &amp; Cloudflare Setup
+          Taste Profile, Exclusions &amp; Runtime Sources
         </h1>
         <p className="text-sm leading-relaxed text-[#9C9890]">
           Inspect and edit how Reelmark learns from your likes and ratings. Keep{' '}
@@ -261,29 +266,91 @@ export function TasteAndSetupView({
         </section>
       </div>
 
-      {/* Cloudflare Workers Free Plan + NVIDIA NIM Configuration Reference */}
-      <section className="rounded-xl border border-white/10 bg-[#16181D] p-6 space-y-4">
+      {/* Runtime Capabilities, Provider Diagnostics & Optional Deployment Reference */}
+      <section className="rounded-xl border border-white/10 bg-[#16181D] p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-[#E5A93C]" />
             <h2 className="font-display text-xl font-medium text-[#F3F1EC]">
-              Runtime Capabilities &amp; Cloudflare Deployment Reference
+              Runtime Capabilities &amp; Provider Diagnostics
             </h2>
           </div>
-          <span className="font-mono-tabular text-xs text-[#9C9890]">
-            NIM: {workspace?.nimConfigured ? workspace.nimModel : 'Unconfigured (deterministic fallback active)'}
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-mono-tabular text-xs text-[#9C9890]">
+              NIM: {workspace?.nimConfigured ? `${workspace.nimModel} (${workspace.nimConfigSource || 'configured'})` : 'Unconfigured (deterministic fallback active)'}
+            </span>
+            <button
+              type="button"
+              disabled={checkingProviders}
+              onClick={async () => {
+                setCheckingProviders(true);
+                setProbeError(null);
+                try {
+                  const report = await api.checkProviders();
+                  setProbeReport(report);
+                } catch (err) {
+                  setProbeError(err instanceof Error ? err.message : 'Unable to probe live providers.');
+                } finally {
+                  setCheckingProviders(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0E0F12] px-3 py-1.5 text-xs font-medium text-[#F3F1EC] hover:border-[#E5A93C] disabled:opacity-60 cursor-pointer"
+            >
+              {checkingProviders ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E5A93C]" /> : <Activity className="h-3.5 w-3.5 text-[#E5A93C]" />}
+              <span>{checkingProviders ? 'Probing Providers...' : 'Check Live Provider Connectivity'}</span>
+            </button>
+          </div>
         </div>
+
+        {probeError && (
+          <div className="rounded-lg border border-red-400/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-200">
+            {probeError}
+          </div>
+        )}
+
+        {probeReport && (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 rounded-lg border border-white/10 bg-[#0E0F12] p-4 text-xs">
+            {[probeReport.nim, probeReport.serper].map((item) => (
+              <div key={item.provider} className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-[#F3F1EC]">
+                    {item.provider === 'nvidia_nim' ? 'NVIDIA NIM' : 'Serper Web Search'}
+                  </span>
+                  <span
+                    className={`font-mono-tabular ${
+                      item.reachable
+                        ? 'text-emerald-300'
+                        : item.visibleToRuntime
+                          ? 'text-amber-300'
+                          : 'text-red-300'
+                    }`}
+                  >
+                    {item.statusCategory}
+                    {item.httpStatus ? ` (HTTP ${item.httpStatus})` : ''}
+                    {item.latencyMs !== undefined ? ` · ${item.latencyMs}ms` : ''}
+                  </span>
+                </div>
+                <p className="text-[#9C9890]">
+                  Source: <span className="font-mono-tabular text-[#D7D4CC]">{item.configSource}</span>
+                  {item.model ? ` · Model: ${item.model}` : ''}
+                </p>
+                <p className="text-[#D7D4CC]">{item.detail}</p>
+              </div>
+            ))}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 gap-6 md:grid-cols-2 text-xs leading-relaxed text-[#D7D4CC]">
           <div className="space-y-2">
-            <div className="font-medium text-[#F3F1EC]">1. Active Sources &amp; AI Provider</div>
+            <div className="font-medium text-[#F3F1EC]">1. Active Catalogs, AI &amp; Web Search</div>
             <p className="text-[#9C9890]">
               Keyless Open Sources active by default: Wikipedia, Wikidata, TVMaze, Jikan (MAL), Internet Archive,
               DuckDuckGo Web, Community Index, and HN Algolia.
             </p>
             <p className="text-[#9C9890]">
-              Optional Secrets status: TMDB ({workspace?.optionalSources.tmdb ? 'configured' : 'unset'}), YouTube (
+              Server Secrets Status: NVIDIA NIM ({workspace?.nimConfigured ? `configured via ${workspace.nimConfigSource || 'runtime'}` : 'unset'}),{' '}
+              Serper ({workspace?.optionalSources.serper ? `configured via ${workspace.serperConfigSource || 'runtime'}` : 'unset'}),{' '}
+              TMDB ({workspace?.optionalSources.tmdb ? 'configured' : 'unset'}), YouTube (
               {workspace?.optionalSources.youtube ? 'configured' : 'unset'}), Brave Search (
               {workspace?.optionalSources.braveSearch ? 'configured' : 'unset'}), Tavily (
               {workspace?.optionalSources.tavily ? 'configured' : 'unset'}), Better Auth Sync (
@@ -292,16 +359,15 @@ export function TasteAndSetupView({
           </div>
 
           <div className="space-y-2">
-            <div className="font-medium text-[#F3F1EC]">2. Cloudflare Workers Free Plan Deployment</div>
+            <div className="font-medium text-[#F3F1EC]">2. Runtime Environment Reference</div>
+            <p className="text-[#9C9890]">
+              Server-side secrets are resolved from Worker environment bindings first and host server environment
+              variables second—never exposed to browser JavaScript. Optional Cloudflare Workers deployment commands:
+            </p>
             <pre className="overflow-x-auto rounded-lg border border-white/10 bg-[#0E0F12] p-3 font-mono-tabular text-[11px] text-[#D7D4CC]">
-{`npx wrangler d1 create reelmark-db
-npx wrangler kv namespace create CACHE_KV
-# Update database_id & id in wrangler.jsonc
-npx wrangler d1 migrations apply DB --remote
+{`npx wrangler d1 migrations apply DB --remote
 npx wrangler secret put NVIDIA_NIM_API_KEY
-npx wrangler secret put NVIDIA_NIM_BASE_URL
-npx wrangler secret put NVIDIA_NIM_MODEL
-npx wrangler secret put BETTER_AUTH_SECRET
+npx wrangler secret put SERPER_API_KEY
 npm run build && npx wrangler deploy`}
             </pre>
           </div>

@@ -99,15 +99,33 @@ export interface ResolvedReferenceWork {
   synopsis: string;
   sourceName: string;
   sourceUrl: string;
+  corroboratedBy?: string[];
   resolved: boolean;
+  unresolvedReason?: string;
+}
+
+export interface UniqueReferenceTrait {
+  title: string;
+  distinctiveGenres: string[];
+  distinctiveTraits: string[];
 }
 
 export interface SimilarityProfile {
   references: ResolvedReferenceWork[];
   sharedGenres: string[];
+  partiallySharedGenres?: string[];
   sharedPremiseTraits: string[];
+  partiallySharedTraits?: string[];
+  uniqueReferenceTraits?: UniqueReferenceTrait[];
+  incidentalTraits?: string[];
+  narrativeEngine?: string;
   protagonistArchetypes: string[];
+  characterMotivations?: string[];
   characterDynamics: string[];
+  episodicVsSerialized?: string;
+  stakes?: string;
+  tone?: string[];
+  distinctiveSignature?: string;
   writingStyle: string[];
   themes: string[];
   atmosphere: string[];
@@ -122,10 +140,30 @@ export interface SimilarityProfile {
   analysisSource: 'nim_tool_agent' | 'nim_analysis' | 'deterministic_metadata_analysis';
 }
 
+export type ProviderStatusCategory =
+  | 'ok'
+  | 'zero_results'
+  | 'unconfigured'
+  | 'unauthorized'
+  | 'rate_limited'
+  | 'timeout'
+  | 'unreachable'
+  | 'server_error'
+  | 'invalid_response'
+  | 'budget_skipped';
+
 export interface AiDiagnostics {
   configuredModel: string;
   activeProvider: string;
   nimConfigured: boolean;
+  nimStatusCategory?: ProviderStatusCategory;
+  nimLatencyMs?: number;
+  serperConfigured?: boolean;
+  serperStatusCategory?: ProviderStatusCategory;
+  serperLatencyMs?: number;
+  analysisStageSuccess?: boolean;
+  rankingStageSuccess?: boolean;
+  configSource?: 'worker_binding' | 'process_env' | 'unset';
   fallbackUsed: boolean;
   fallbackReason?: string;
   nimErrorType?: string;
@@ -171,7 +209,10 @@ export interface SourceProviderStatus {
   provider: string;
   category: 'structured_catalog' | 'web_search' | 'optional_api';
   status: 'ok' | 'empty' | 'unavailable' | 'unconfigured' | 'budget_skipped';
+  statusCategory?: ProviderStatusCategory;
   resultCount: number;
+  latencyMs?: number;
+  httpStatus?: number;
   detail?: string;
 }
 
@@ -339,6 +380,8 @@ export interface WorkspaceSessionInfo {
   authEnabled: boolean;
   nimConfigured: boolean;
   nimModel: string;
+  nimConfigSource?: 'worker_binding' | 'process_env' | 'unset';
+  serperConfigSource?: 'worker_binding' | 'process_env' | 'unset';
   optionalSources: {
     tmdb: boolean;
     youtube: boolean;
@@ -347,4 +390,23 @@ export interface WorkspaceSessionInfo {
     serper: boolean;
     searxng: boolean;
   };
+}
+
+export interface LiveProviderDiagnosticItem {
+  provider: 'nvidia_nim' | 'serper';
+  visibleToRuntime: boolean;
+  configSource: 'worker_binding' | 'process_env' | 'unset';
+  model?: string;
+  statusCategory: ProviderStatusCategory;
+  reachable: boolean;
+  httpStatus?: number;
+  latencyMs?: number;
+  detail: string;
+}
+
+export interface ProviderDiagnosticsReport {
+  checkedAt: string;
+  runtimeEnvironment: string;
+  nim: LiveProviderDiagnosticItem;
+  serper: LiveProviderDiagnosticItem;
 }

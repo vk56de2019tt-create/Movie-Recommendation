@@ -5,12 +5,43 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-export default defineConfig(() => {
+const SERVER_SECRET_KEYS = [
+  'NVIDIA_NIM_API_KEY',
+  'NVIDIA_NIM_BASE_URL',
+  'NVIDIA_NIM_MODEL',
+  'SERPER_API_KEY',
+  'TMDB_API_KEY',
+  'YOUTUBE_API_KEY',
+  'BRAVE_SEARCH_API_KEY',
+  'TAVILY_API_KEY',
+  'SEARXNG_BASE_URL',
+  'BETTER_AUTH_SECRET',
+  'BETTER_AUTH_URL',
+];
+
+export default defineConfig(({command}) => {
   return {
     plugins: [
       react(),
       tailwindcss(),
-      cloudflare(),
+      cloudflare(
+        command === 'serve'
+          ? {
+              config(workerConfig) {
+                // Bridge host server-side environment secrets into local Miniflare dev Worker env
+                // (never executed on build, never exposed to client bundles).
+                const devVars = {...(workerConfig.vars || {})};
+                for (const key of SERVER_SECRET_KEYS) {
+                  const val = (process.env[key] || '').trim();
+                  if (val && !(key in devVars)) {
+                    devVars[key] = val;
+                  }
+                }
+                return {vars: devVars};
+              },
+            }
+          : undefined,
+      ),
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build' as const,

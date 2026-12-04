@@ -7,6 +7,7 @@ import type {
   DiscoveryRunSummary,
   ExclusionRule,
   LibraryItem,
+  ProviderDiagnosticsReport,
   ResearchSessionView,
   TasteSignal,
   TemporaryOverrides,
@@ -236,5 +237,9 @@ export const api = {
 
   async syncWorkspaceToAccount(): Promise<{ok: boolean; user: {id: string; name: string; email: string}}> {
     return apiFetch('/api/account/sync-workspace', {method: 'POST'});
+  },
+
+  async checkProviders(): Promise<ProviderDiagnosticsReport> {
+    return apiFetch('/api/diagnostics/check', {method: 'POST'});
   },
 };

@@ -2,6 +2,7 @@ import {betterAuth} from 'better-auth';
 import {drizzleAdapter} from 'better-auth/adapters/drizzle';
 import {drizzle} from 'drizzle-orm/d1';
 import {integer, sqliteTable, text} from 'drizzle-orm/sqlite-core';
+import {resolveRuntimeConfig} from './config';
 import type {WorkerEnv} from './env';
 
 export const user = sqliteTable('user', {
@@ -55,19 +56,18 @@ export const verification = sqliteTable('verification', {
 });
 
 export function isAuthConfigured(env: WorkerEnv): boolean {
-  const secret = (env.BETTER_AUTH_SECRET || '').trim();
-  return secret.length >= 16;
+  return resolveRuntimeConfig(env).betterAuth.configured;
 }
 
 export function createAuth(env: WorkerEnv, requestUrl?: string) {
-  const secret = (env.BETTER_AUTH_SECRET || '').trim();
-  if (!secret || secret.length < 16) {
+  const cfg = resolveRuntimeConfig(env);
+  if (!cfg.betterAuth.configured) {
     return null;
   }
   const db = drizzle(env.DB, {
     schema: {user, session, account, verification},
   });
-  let baseURL = (env.BETTER_AUTH_URL || '').trim();
+  let baseURL = cfg.betterAuth.baseUrl;
   if (!baseURL && requestUrl) {
     try {
       baseURL = new URL(requestUrl).origin;
@@ -81,7 +81,7 @@ export function createAuth(env: WorkerEnv, requestUrl?: string) {
       usePlural: false,
       schema: {user, session, account, verification},
     }),
-    secret,
+    secret: cfg.betterAuth.secret,
     baseURL: baseURL || 'http://localhost:3000',
     emailAndPassword: {
       enabled: true,

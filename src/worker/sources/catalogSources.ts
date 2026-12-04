@@ -1,4 +1,5 @@
-import type {SourceProviderStatus} from '../../shared/types';
+import type {ProviderStatusCategory, SourceProviderStatus} from '../../shared/types';
+import {resolveRuntimeConfig, sanitizeDiagnosticDetail} from '../config';
 import {kvGetJson, kvPutJson, sha256Hex} from '../db';
 import type {RequestBudget, WorkerEnv} from '../env';
 import {
@@ -11,38 +12,81 @@ import {
 
 import {classifyMediaType} from './candidateValidator';
 
-function inferCategoryFromText(text: string, fallback = 'unknown'): string {
-  return classifyMediaType('', text, fallback === 'everything' ? 'unknown' : fallback);
+function catalogErrorStatus(
+  provider: string,
+  category: 'structured_catalog' | 'optional_api',
+  resp: Response | null,
+  latencyMs: number,
+  env: WorkerEnv,
+): SourceProviderStatus {
+  if (!resp) {
+    return {
+      provider,
+      category,
+      status: 'unavailable',
+      statusCategory: 'timeout',
+      resultCount: 0,
+      latencyMs,
+    };
+  }
+  let statusCategory: ProviderStatusCategory = 'unreachable';
+  if (resp.status === 401 || resp.status === 403) statusCategory = 'unauthorized';
+  else if (resp.status === 429) statusCategory = 'rate_limited';
+  else if (resp.status >= 500) statusCategory = 'server_error';
+  return {
+    provider,
+    category,
+    status: 'unavailable',
+    statusCategory,
+    resultCount: 0,
+    httpStatus: resp.status,
+    latencyMs,
+    detail: sanitizeDiagnosticDetail(`HTTP ${resp.status}`, env),
+  };
 }
 
 export async function searchWikipedia(
   query: string,
-  categoryHint: string,
+  _categoryHint: string,
   env: WorkerEnv,
   budget: RequestBudget,
   limit = 7,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
-  const cacheKey = `cache:wiki:v2:${await sha256Hex(`${query}|${limit}`)}`;
+  const cacheKey = `cache:wiki:v3:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
     return {
       candidates: cached,
-      status: {provider: 'Wikipedia', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+      status: {
+        provider: 'Wikipedia',
+        category: 'structured_catalog',
+        status: cached.length ? 'ok' : 'empty',
+        statusCategory: cached.length ? 'ok' : 'zero_results',
+        resultCount: cached.length,
+      },
     };
   }
   if (!budget.canSpend(1)) {
     return {
       candidates: [],
-      status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+      status: {
+        provider: 'Wikipedia',
+        category: 'structured_catalog',
+        status: 'budget_skipped',
+        statusCategory: 'budget_skipped',
+        resultCount: 0,
+      },
     };
   }
 
+  const started = Date.now();
   const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=${limit}&format=json&origin=*`;
   const resp = await budget.runFetch(url);
+  const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
       candidates: [],
-      status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: catalogErrorStatus('Wikipedia', 'structured_catalog', resp, latencyMs, env),
     };
   }
 
@@ -52,7 +96,11 @@ export async function searchWikipedia(
     };
     const rows = json.query?.search || [];
     const candidates: RawCandidate[] = rows
-      .filter((r) => !/^(List of |Category:|Template:|Portal:|Index of )/i.test(r.title) && !/\(disambiguation\)/i.test(r.title))
+      .filter(
+        (r) =>
+          !/^(List of |Lists of |Category:|Template:|Portal:|Index of |Outline of )/i.test(r.title) &&
+          !/\((?:disambiguation|franchise|soundtrack|TV episode|episode)\)/i.test(r.title),
+      )
       .map((r) => {
         const cleanSnippet = stripHtml(r.snippet);
         const cleanTitle = r.title
@@ -93,13 +141,24 @@ export async function searchWikipedia(
         provider: 'Wikipedia',
         category: 'structured_catalog',
         status: candidates.length ? 'ok' : 'empty',
+        statusCategory: candidates.length ? 'ok' : 'zero_results',
         resultCount: candidates.length,
+        httpStatus: resp.status,
+        latencyMs,
       },
     };
   } catch {
     return {
       candidates: [],
-      status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: {
+        provider: 'Wikipedia',
+        category: 'structured_catalog',
+        status: 'unavailable',
+        statusCategory: 'invalid_response',
+        resultCount: 0,
+        httpStatus: resp.status,
+        latencyMs,
+      },
     };
   }
 }
@@ -150,27 +209,41 @@ export async function searchWikidata(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
-  const cacheKey = `cache:wd:${await sha256Hex(`${query}|${limit}`)}`;
+  const cacheKey = `cache:wd:v2:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
     return {
       candidates: cached,
-      status: {provider: 'Wikidata', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+      status: {
+        provider: 'Wikidata',
+        category: 'structured_catalog',
+        status: cached.length ? 'ok' : 'empty',
+        statusCategory: cached.length ? 'ok' : 'zero_results',
+        resultCount: cached.length,
+      },
     };
   }
   if (!budget.canSpend(1)) {
     return {
       candidates: [],
-      status: {provider: 'Wikidata', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+      status: {
+        provider: 'Wikidata',
+        category: 'structured_catalog',
+        status: 'budget_skipped',
+        statusCategory: 'budget_skipped',
+        resultCount: 0,
+      },
     };
   }
 
+  const started = Date.now();
   const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(query)}&language=en&type=item&limit=${limit}&format=json&origin=*`;
   const resp = await budget.runFetch(url);
+  const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
       candidates: [],
-      status: {provider: 'Wikidata', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: catalogErrorStatus('Wikidata', 'structured_catalog', resp, latencyMs, env),
     };
   }
 
@@ -214,13 +287,24 @@ export async function searchWikidata(
         provider: 'Wikidata',
         category: 'structured_catalog',
         status: candidates.length ? 'ok' : 'empty',
+        statusCategory: candidates.length ? 'ok' : 'zero_results',
         resultCount: candidates.length,
+        httpStatus: resp.status,
+        latencyMs,
       },
     };
   } catch {
     return {
       candidates: [],
-      status: {provider: 'Wikidata', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: {
+        provider: 'Wikidata',
+        category: 'structured_catalog',
+        status: 'unavailable',
+        statusCategory: 'invalid_response',
+        resultCount: 0,
+        httpStatus: resp.status,
+        latencyMs,
+      },
     };
   }
 }
@@ -236,21 +320,35 @@ export async function searchTVMaze(
   if (cached) {
     return {
       candidates: cached,
-      status: {provider: 'TVMaze', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+      status: {
+        provider: 'TVMaze',
+        category: 'structured_catalog',
+        status: cached.length ? 'ok' : 'empty',
+        statusCategory: cached.length ? 'ok' : 'zero_results',
+        resultCount: cached.length,
+      },
     };
   }
   if (!budget.canSpend(1)) {
     return {
       candidates: [],
-      status: {provider: 'TVMaze', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+      status: {
+        provider: 'TVMaze',
+        category: 'structured_catalog',
+        status: 'budget_skipped',
+        statusCategory: 'budget_skipped',
+        resultCount: 0,
+      },
     };
   }
 
+  const started = Date.now();
   const resp = await budget.runFetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`);
+  const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
       candidates: [],
-      status: {provider: 'TVMaze', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: catalogErrorStatus('TVMaze', 'structured_catalog', resp, latencyMs, env),
     };
   }
 
@@ -306,7 +404,7 @@ export async function searchTVMaze(
             source: 'TVMaze',
             url: sanitizeHttpUrl(show.url) || 'https://www.tvmaze.com',
             title: show.name,
-            snippet: summary.slice(0, 180),
+            snippet: summary.slice(0, 1000),
             verified: true,
           },
         ],
@@ -320,13 +418,24 @@ export async function searchTVMaze(
         provider: 'TVMaze',
         category: 'structured_catalog',
         status: candidates.length ? 'ok' : 'empty',
+        statusCategory: candidates.length ? 'ok' : 'zero_results',
         resultCount: candidates.length,
+        httpStatus: resp.status,
+        latencyMs,
       },
     };
   } catch {
     return {
       candidates: [],
-      status: {provider: 'TVMaze', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: {
+        provider: 'TVMaze',
+        category: 'structured_catalog',
+        status: 'unavailable',
+        statusCategory: 'invalid_response',
+        resultCount: 0,
+        httpStatus: resp.status,
+        latencyMs,
+      },
     };
   }
 }
@@ -337,28 +446,42 @@ export async function searchJikan(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
-  const cacheKey = `cache:jikan:${await sha256Hex(`${query}|${limit}`)}`;
+  const cacheKey = `cache:jikan:v2:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
     return {
       candidates: cached,
-      status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+      status: {
+        provider: 'Jikan (MAL)',
+        category: 'structured_catalog',
+        status: cached.length ? 'ok' : 'empty',
+        statusCategory: cached.length ? 'ok' : 'zero_results',
+        resultCount: cached.length,
+      },
     };
   }
   if (!budget.canSpend(1)) {
     return {
       candidates: [],
-      status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+      status: {
+        provider: 'Jikan (MAL)',
+        category: 'structured_catalog',
+        status: 'budget_skipped',
+        statusCategory: 'budget_skipped',
+        resultCount: 0,
+      },
     };
   }
 
+  const started = Date.now();
   const resp = await budget.runFetch(
     `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=${limit}&sfw=true`,
   );
+  const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
       candidates: [],
-      status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: catalogErrorStatus('Jikan (MAL)', 'structured_catalog', resp, latencyMs, env),
     };
   }
 
@@ -410,7 +533,7 @@ export async function searchJikan(
             source: 'Jikan / MyAnimeList',
             url: sanitizeHttpUrl(a.url) || `https://myanimelist.net/anime/${a.mal_id}`,
             title: displayTitle,
-            snippet: (a.synopsis || '').slice(0, 180),
+            snippet: (a.synopsis || '').slice(0, 1000),
             verified: true,
           },
         ],
@@ -424,13 +547,24 @@ export async function searchJikan(
         provider: 'Jikan (MAL)',
         category: 'structured_catalog',
         status: candidates.length ? 'ok' : 'empty',
+        statusCategory: candidates.length ? 'ok' : 'zero_results',
         resultCount: candidates.length,
+        httpStatus: resp.status,
+        latencyMs,
       },
     };
   } catch {
     return {
       candidates: [],
-      status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: {
+        provider: 'Jikan (MAL)',
+        category: 'structured_catalog',
+        status: 'unavailable',
+        statusCategory: 'invalid_response',
+        resultCount: 0,
+        httpStatus: resp.status,
+        latencyMs,
+      },
     };
   }
 }
@@ -442,18 +576,30 @@ export async function searchInternetArchive(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
-  const cacheKey = `cache:ia:${await sha256Hex(`${query}|${limit}`)}`;
+  const cacheKey = `cache:ia:v2:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
     return {
       candidates: cached,
-      status: {provider: 'Internet Archive', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+      status: {
+        provider: 'Internet Archive',
+        category: 'structured_catalog',
+        status: cached.length ? 'ok' : 'empty',
+        statusCategory: cached.length ? 'ok' : 'zero_results',
+        resultCount: cached.length,
+      },
     };
   }
   if (!budget.canSpend(1)) {
     return {
       candidates: [],
-      status: {provider: 'Internet Archive', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+      status: {
+        provider: 'Internet Archive',
+        category: 'structured_catalog',
+        status: 'budget_skipped',
+        statusCategory: 'budget_skipped',
+        resultCount: 0,
+      },
     };
   }
 
@@ -462,11 +608,13 @@ export async function searchInternetArchive(
     `https://archive.org/advancedsearch.php?q=${encodeURIComponent(lucene)}` +
     `&fl[]=identifier&fl[]=title&fl[]=description&fl[]=year&fl[]=creator&fl[]=subject&rows=${limit}&page=1&output=json`;
 
+  const started = Date.now();
   const resp = await budget.runFetch(url);
+  const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
       candidates: [],
-      status: {provider: 'Internet Archive', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: catalogErrorStatus('Internet Archive', 'structured_catalog', resp, latencyMs, env),
     };
   }
 
@@ -489,7 +637,7 @@ export async function searchInternetArchive(
       .map((d) => {
         const title = String(d.title).trim();
         const desc = Array.isArray(d.description) ? d.description.join(' ') : String(d.description || '');
-        const cleanDesc = stripHtml(desc).slice(0, 420);
+        const cleanDesc = stripHtml(desc).slice(0, 2000);
         const yearNum = d.year ? parseInt(String(d.year), 10) : extractYearFromText(cleanDesc);
         const year = yearNum && yearNum > 1890 && yearNum <= 2030 ? yearNum : null;
         const subjects = Array.isArray(d.subject) ? d.subject : d.subject ? [d.subject] : [];
@@ -513,7 +661,7 @@ export async function searchInternetArchive(
               source: 'Internet Archive',
               url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
               title,
-              snippet: cleanDesc.slice(0, 180),
+              snippet: cleanDesc.slice(0, 1000),
               verified: true,
             },
           ],
@@ -527,13 +675,24 @@ export async function searchInternetArchive(
         provider: 'Internet Archive',
         category: 'structured_catalog',
         status: candidates.length ? 'ok' : 'empty',
+        statusCategory: candidates.length ? 'ok' : 'zero_results',
         resultCount: candidates.length,
+        httpStatus: resp.status,
+        latencyMs,
       },
     };
   } catch {
     return {
       candidates: [],
-      status: {provider: 'Internet Archive', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+      status: {
+        provider: 'Internet Archive',
+        category: 'structured_catalog',
+        status: 'unavailable',
+        statusCategory: 'invalid_response',
+        resultCount: 0,
+        httpStatus: resp.status,
+        latencyMs,
+      },
     };
   }
 }
@@ -544,27 +703,41 @@ export async function searchOptionalTmdb(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
-  const apiKey = (env.TMDB_API_KEY || '').trim();
-  if (!apiKey) {
+  const cfg = resolveRuntimeConfig(env).tmdb;
+  if (!cfg.configured) {
     return {
       candidates: [],
-      status: {provider: 'TMDB (Optional)', category: 'optional_api', status: 'unconfigured', resultCount: 0},
+      status: {
+        provider: 'TMDB (Optional)',
+        category: 'optional_api',
+        status: 'unconfigured',
+        statusCategory: 'unconfigured',
+        resultCount: 0,
+      },
     };
   }
   if (!budget.canSpend(1)) {
     return {
       candidates: [],
-      status: {provider: 'TMDB (Optional)', category: 'optional_api', status: 'budget_skipped', resultCount: 0},
+      status: {
+        provider: 'TMDB (Optional)',
+        category: 'optional_api',
+        status: 'budget_skipped',
+        statusCategory: 'budget_skipped',
+        resultCount: 0,
+      },
     };
   }
 
+  const started = Date.now();
   const resp = await budget.runFetch(
-    `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(apiKey)}&query=${encodeURIComponent(query)}&include_adult=false`,
+    `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(cfg.apiKey)}&query=${encodeURIComponent(query)}&include_adult=false`,
   );
+  const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
       candidates: [],
-      status: {provider: 'TMDB (Optional)', category: 'optional_api', status: 'unavailable', resultCount: 0},
+      status: catalogErrorStatus('TMDB (Optional)', 'optional_api', resp, latencyMs, env),
     };
   }
 
@@ -618,13 +791,24 @@ export async function searchOptionalTmdb(
         provider: 'TMDB (Optional)',
         category: 'optional_api',
         status: candidates.length ? 'ok' : 'empty',
+        statusCategory: candidates.length ? 'ok' : 'zero_results',
         resultCount: candidates.length,
+        httpStatus: resp.status,
+        latencyMs,
       },
     };
   } catch {
     return {
       candidates: [],
-      status: {provider: 'TMDB (Optional)', category: 'optional_api', status: 'unavailable', resultCount: 0},
+      status: {
+        provider: 'TMDB (Optional)',
+        category: 'optional_api',
+        status: 'unavailable',
+        statusCategory: 'invalid_response',
+        resultCount: 0,
+        httpStatus: resp.status,
+        latencyMs,
+      },
     };
   }
 }
@@ -635,27 +819,41 @@ export async function searchOptionalYouTube(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
-  const apiKey = (env.YOUTUBE_API_KEY || '').trim();
-  if (!apiKey) {
+  const cfg = resolveRuntimeConfig(env).youtube;
+  if (!cfg.configured) {
     return {
       candidates: [],
-      status: {provider: 'YouTube Data API (Optional)', category: 'optional_api', status: 'unconfigured', resultCount: 0},
+      status: {
+        provider: 'YouTube Data API (Optional)',
+        category: 'optional_api',
+        status: 'unconfigured',
+        statusCategory: 'unconfigured',
+        resultCount: 0,
+      },
     };
   }
   if (!budget.canSpend(1)) {
     return {
       candidates: [],
-      status: {provider: 'YouTube Data API (Optional)', category: 'optional_api', status: 'budget_skipped', resultCount: 0},
+      status: {
+        provider: 'YouTube Data API (Optional)',
+        category: 'optional_api',
+        status: 'budget_skipped',
+        statusCategory: 'budget_skipped',
+        resultCount: 0,
+      },
     };
   }
 
+  const started = Date.now();
   const resp = await budget.runFetch(
-    `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=${limit}&q=${encodeURIComponent(query)}&key=${encodeURIComponent(apiKey)}`,
+    `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=${limit}&q=${encodeURIComponent(query)}&key=${encodeURIComponent(cfg.apiKey)}`,
   );
+  const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
       candidates: [],
-      status: {provider: 'YouTube Data API (Optional)', category: 'optional_api', status: 'unavailable', resultCount: 0},
+      status: catalogErrorStatus('YouTube Data API (Optional)', 'optional_api', resp, latencyMs, env),
     };
   }
 
@@ -708,13 +906,24 @@ export async function searchOptionalYouTube(
         provider: 'YouTube Data API (Optional)',
         category: 'optional_api',
         status: candidates.length ? 'ok' : 'empty',
+        statusCategory: candidates.length ? 'ok' : 'zero_results',
         resultCount: candidates.length,
+        httpStatus: resp.status,
+        latencyMs,
       },
     };
   } catch {
     return {
       candidates: [],
-      status: {provider: 'YouTube Data API (Optional)', category: 'optional_api', status: 'unavailable', resultCount: 0},
+      status: {
+        provider: 'YouTube Data API (Optional)',
+        category: 'optional_api',
+        status: 'unavailable',
+        statusCategory: 'invalid_response',
+        resultCount: 0,
+        httpStatus: resp.status,
+        latencyMs,
+      },
     };
   }
 }

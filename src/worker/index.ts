@@ -19,9 +19,9 @@ import {
   stepDeepResearch,
 } from './discovery/deepResearch';
 import {executeDiscoveryMode} from './discovery/modes';
+import {probeProviderConnectivity, resolveRuntimeConfig} from './config';
 import type {WorkerEnv} from './env';
 import {createLibraryRouter, type AppVariables} from './libraryRoutes';
-import {getNimConfig} from './nim';
 
 const app = new Hono<{Bindings: WorkerEnv; Variables: AppVariables}>();
 
@@ -47,18 +47,20 @@ app.all('/api/auth/*', async (c) => {
 });
 
 function buildCapabilities(env: WorkerEnv) {
-  const nim = getNimConfig(env);
+  const cfg = resolveRuntimeConfig(env);
   return {
     authEnabled: isAuthConfigured(env),
-    nimConfigured: nim !== null,
-    nimModel: nim?.model || 'Not configured (using deterministic metadata ranking)',
+    nimConfigured: cfg.nim.configured,
+    nimModel: cfg.nim.configured ? cfg.nim.model : 'Not configured (using deterministic metadata ranking)',
+    nimConfigSource: cfg.nim.source,
+    serperConfigSource: cfg.serper.source,
     optionalSources: {
-      tmdb: Boolean((env.TMDB_API_KEY || '').trim()),
-      youtube: Boolean((env.YOUTUBE_API_KEY || '').trim()),
-      braveSearch: Boolean((env.BRAVE_SEARCH_API_KEY || '').trim()),
-      tavily: Boolean((env.TAVILY_API_KEY || '').trim()),
-      serper: Boolean((env.SERPER_API_KEY || '').trim()),
-      searxng: Boolean((env.SEARXNG_BASE_URL || '').trim()),
+      tmdb: cfg.tmdb.configured,
+      youtube: cfg.youtube.configured,
+      braveSearch: cfg.braveSearch.configured,
+      tavily: cfg.tavily.configured,
+      serper: cfg.serper.configured,
+      searxng: cfg.searxng.configured,
     },
   };
 }
@@ -331,6 +333,17 @@ app.use('/api/collections', requireVerifiedWorkspace);
 app.use('/api/taste/*', requireVerifiedWorkspace);
 app.use('/api/taste', requireVerifiedWorkspace);
 app.route('/api', libraryRouter);
+
+// Explicit on-demand provider connectivity verification (never leaks secrets)
+app.post('/api/diagnostics/check', requireVerifiedWorkspace, async (c) => {
+  const workspaceId = c.get('workspaceId');
+  const rl = await checkRateLimit(c.env, `diag:${workspaceId}`, 10, 60);
+  if (!rl.allowed) {
+    return c.json({error: 'Diagnostics rate limit reached. Wait briefly before retrying.'}, 429);
+  }
+  const report = await probeProviderConnectivity(c.env);
+  return c.json(report);
+});
 
 // Health check
 app.get('/api/health', (c) => {

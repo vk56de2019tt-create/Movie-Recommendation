@@ -42,6 +42,9 @@ const PROGRESS_MILESTONES = [
 ];
 
 function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): DiscoveredTitle {
+  const score = Math.round(c.matchScore || 0);
+  const confidence: DiscoveredTitle['confidence'] =
+    score >= 58 ? 'high' : score >= 34 ? 'medium' : score >= 14 ? 'low' : 'insufficient';
   return {
     itemKey: c.normalizedKey,
     title: c.title,
@@ -60,7 +63,8 @@ function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): 
     fitFactors: c.fitFactors.length ? c.fitFactors : ['Multi-source verified'],
     obscurityLabel: 'Deep Cut',
     sources: c.sources,
-    matchScore: Math.round(c.matchScore || 75),
+    matchScore: score,
+    confidence,
     verifiedBySources: c.verified,
   };
 }
@@ -216,7 +220,9 @@ export function DeepResearchPanel({
                           : 'text-[#6B6860]'
                     }
                   >
-                    {st.status === 'ok' ? `${st.resultCount} hits` : st.status}
+                    {st.status === 'ok'
+                      ? `${st.resultCount} hits${st.latencyMs ? ` (${st.latencyMs}ms)` : ''}`
+                      : st.statusCategory || st.status}
                   </span>
                 </span>
               ))}

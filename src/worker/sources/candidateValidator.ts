@@ -1,3 +1,4 @@
+import type {SourceLink} from '../../shared/types';
 import type {RawCandidate} from './types';
 
 const GENERIC_CONCEPT_TITLES = new Set([
@@ -19,6 +20,10 @@ const GENERIC_CONCEPT_TITLES = new Set([
   'crime television series',
   'detective fiction',
   'police procedural',
+  'crime drama',
+  'film noir',
+  'private investigator',
+  'bounty hunter',
 ]);
 
 const SEARCH_URL_PATTERNS = [
@@ -32,6 +37,17 @@ const SEARCH_URL_PATTERNS = [
   /reddit\.com\/search/i,
 ];
 
+const STRUCTURED_CATALOG_SOURCES = new Set([
+  'TVMaze',
+  'TMDB',
+  'Jikan / MyAnimeList',
+  'Wikipedia',
+  'Wikipedia Summary',
+  'Wikidata',
+  'Internet Archive',
+  'YouTube',
+]);
+
 export interface ValidationOptions {
   allowFranchises?: boolean;
   requestedCategory?: string;
@@ -43,6 +59,25 @@ export interface ValidationResult {
   valid: boolean;
   reason?: string;
   classifiedCategory: string;
+}
+
+export function isCrediblyVerifiedBySources(sources: SourceLink[]): boolean {
+  if (!sources || sources.length === 0) return false;
+  if (sources.some((s) => STRUCTURED_CATALOG_SOURCES.has(s.source) && s.verified !== false)) {
+    return true;
+  }
+  const distinctHosts = new Set(
+    sources
+      .map((s) => {
+        try {
+          return new URL(s.url).hostname;
+        } catch {
+          return s.source;
+        }
+      })
+      .filter(Boolean),
+  );
+  return distinctHosts.size >= 2;
 }
 
 /**
@@ -176,6 +211,19 @@ export function validateWatchableCandidate(
     return {valid: false, reason: 'Generic encyclopedia concept', classifiedCategory: 'unknown'};
   }
 
+  // Reject individual TV episode articles masquerading as standalone series/films
+  if (
+    /\((?:tv\s+)?episode\b/i.test(title) ||
+    /\b(?:is|was)\s+the\s+(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|series\s+premiere|season\s+premiere|season\s+finale|series\s+finale|\d+(?:st|nd|rd|th))\s+episode\s+of\b/i.test(
+      descLower,
+    ) ||
+    /\btelevision\s+episode\b|\bepisode\s+of\s+(?:the\s+)?(?:american|british|canadian)?\s*(?:television\s+)?series\b/i.test(
+      descLower,
+    )
+  ) {
+    return {valid: false, reason: 'Individual TV episode page, not a standalone work', classifiedCategory: 'unknown'};
+  }
+
   // Reject franchise pages unless explicitly requested
   if (!options.allowFranchises) {
     if (
@@ -188,7 +236,27 @@ export function validateWatchableCandidate(
     }
   }
 
-  // Reject non-watchable media such as video games or tabletop games unless explicitly requested
+  // Reject soundtrack albums
+  if (
+    /\b(?:soundtrack album|original motion picture soundtrack|original television soundtrack)\b/i.test(combined)
+  ) {
+    return {valid: false, reason: 'Soundtrack album, not a watchable work', classifiedCategory: 'unknown'};
+  }
+
+  // Reject non-watchable books/novels/comics that are not screen adaptations
+  const hasScreenWords = /\b(?:film|movie|television series|tv series|miniseries|animated|anime|documentary|web series)\b/i.test(
+    combined,
+  );
+  if (
+    !hasScreenWords &&
+    /\b(?:is|was)\s+a\s+(?:\d{4}\s+)?(?:[a-z-]+\s+){0,3}(?:novel|novella|short story|comic book|comic strip|graphic novel|non-fiction book|memoir)\b/i.test(
+      descLower,
+    )
+  ) {
+    return {valid: false, reason: 'Written novel or comic page, not a watchable work', classifiedCategory: 'unknown'};
+  }
+
+  // Reject non-watchable media such as video games or tabletop games
   if (
     /\b(?:video game|role-playing game|action role-playing|first-person shooter|third-person shooter|board game|card game|tabletop game)\b/i.test(
       combined,
@@ -209,7 +277,7 @@ export function validateWatchableCandidate(
     return {valid: false, reason: 'Listicle or review article, not a watchable title', classifiedCategory: 'unknown'};
   }
 
-  // Reject biography / person pages (actors, voice actresses, directors, authors)
+  // Reject biography / person pages & fictional character pages
   const isCatalogEntry = candidate.sources.some((s) =>
     s.source === 'TVMaze' || s.source === 'TMDB' || s.source === 'Jikan / MyAnimeList',
   );
@@ -221,7 +289,7 @@ export function validateWatchableCandidate(
       descLower,
     ) ||
     (!isCatalogEntry &&
-      /\b(?:filmography|best known for (?:his|her) roles?|known for playing|voice actress|voice actor|adr director|voiced (?:the )?(?:role|character)|fictional character|protagonist of the)\b/i.test(
+      /\b(?:filmography|best known for (?:his|her) roles?|known for playing|voice actress|voice actor|adr director|voiced (?:the )?(?:role|character)|fictional character|protagonist of the|is a character in)\b/i.test(
         descLower,
       ))
   ) {

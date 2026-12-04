@@ -4,15 +4,19 @@ import type {
   DiscoveryFilters,
   DiscoveryResponse,
   InterpretedIntent,
+  ProviderStatusCategory,
   ResolvedReferenceWork,
   SimilarityProfile,
   SourceProviderStatus,
   TemporaryOverrides,
+  UniqueReferenceTrait,
 } from '../../shared/types';
+import {resolveRuntimeConfig} from '../config';
 import {RequestBudget, type WorkerEnv} from '../env';
 import {NimClient, type NimToolDefinition} from '../nim';
 import {
   classifyMediaType,
+  isCrediblyVerifiedBySources,
   matchesRequestedCategory,
   validateWatchableCandidate,
 } from '../sources/candidateValidator';
@@ -33,7 +37,8 @@ import {
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
   loadWorkspaceDiscoveryContext,
-  type WorkspaceDiscoveryContext,
+  sumMatchScoreBreakdown,
+  type SimilarityScoringCues,
 } from './contextBuilder';
 
 export interface SimilaritySourceAdapters {
@@ -68,34 +73,126 @@ export function createDefaultSimilarityAdapters(): SimilaritySourceAdapters {
   };
 }
 
+const COMPOUND_CONJUNCTION_TITLES = [
+  'Thelma and Louise',
+  'Thelma & Louise',
+  'Law and Order',
+  'Law & Order',
+  'Turner and Hooch',
+  'Turner & Hooch',
+  'Lock, Stock and Two Smoking Barrels',
+  'Starsky and Hutch',
+  'Starsky & Hutch',
+  'Rizzoli and Isles',
+  'Rizzoli & Isles',
+  'Will and Grace',
+  'Will & Grace',
+  'Franklin and Bash',
+  'Franklin & Bash',
+  'Simon and Simon',
+  'Lilo and Stitch',
+  'Lilo & Stitch',
+  'Tango and Cash',
+  'Tango & Cash',
+  'Holmes and Watson',
+  'Pride and Prejudice',
+  'Sense and Sensibility',
+  'Bones and All',
+  'Dungeons and Dragons',
+  'Fast and Furious',
+  'Romeo and Juliet',
+  'Bonnie and Clyde',
+  'Butch Cassidy and the Sundance Kid',
+  'Rick and Morty',
+  'Phineas and Ferb',
+  'Wallace and Gromit',
+  'Bob and David',
+  'Mr. and Mrs. Smith',
+  'Mr and Mrs Smith',
+  'The Lion, the Witch and the Wardrobe',
+  'Monsters and Men',
+  'Fear and Loathing in Las Vegas',
+  'Everything Everywhere All at Once',
+];
+
 /**
  * Extracts individual reference titles from natural-language prompts.
- * Never passes an entire sentence like "Something similar to Reacher and Tracker" as a single lookup title.
+ * Preserves quoted titles, compound titles ("Thelma and Louise"), contrast clauses
+ * ("atmosphere of X but protagonist style of Y"), and multi-item lists ("I liked A, B, and C").
  */
 export function extractReferenceTitles(rawQuery: string): string[] {
   let cleaned = rawQuery.trim();
   if (!cleaned) return [];
 
-  // Remove qualifier clauses like ", but more mature" or "without romance"
-  cleaned = cleaned
-    .replace(/,?\s+\b(but|except|without|with less|more mature|darker|lighter|under \d+.*)\b.*$/i, '')
-    .trim();
+  // 1. Protect quoted titles before splitting
+  const protectedTitles = new Map<string, string>();
+  let pIndex = 0;
+  cleaned = cleaned.replace(/"([^"]{2,70})"|“([^”]{2,70})”|'([^']{2,70})'/g, (_full, a, b, c) => {
+    const inner = String(a || b || c || '').trim();
+    const token = `__REFTITLE_${pIndex++}__`;
+    protectedTitles.set(token, inner);
+    return token;
+  });
 
-  // Strip common lead-in phrases
+  // 2. Protect known compound titles containing "and" / "&" / ","
+  for (const compound of COMPOUND_CONJUNCTION_TITLES) {
+    const esc = compound.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const re = new RegExp(`\\b${esc}\\b`, 'gi');
+    cleaned = cleaned.replace(re, (match) => {
+      const token = `__REFTITLE_${pIndex++}__`;
+      protectedTitles.set(token, match.trim());
+      return token;
+    });
+  }
+
+  // 3. Remove trailing qualifier clauses like ", but more mature", "without romance", "only movies"
   cleaned = cleaned
     .replace(
-      /^(?:find\s+me\s+|show\s+me\s+|i\s+want\s+|looking\s+for\s+)?(?:something|anything|shows?|series|movies?|films?|anime|cartoons?|documentaries)?\s*(?:similar\s+to|like|in\s+the\s+vein\s+of|reminiscent\s+of|comparable\s+to)\s+/i,
+      /,?\s+\b(?:but\s+(?:more|less|darker|lighter|with|without|set|for)|except\b|without\b|with\s+less\b|under\s+\d+|only\s+(?:movies|films|tv|shows|series))\b.*$/i,
       '',
     )
+    .replace(/[.?!]+$/, '')
     .trim();
 
-  // Split on commas, semicolons, "+", "&", " and ", " or "
+  // 4. Handle multi-reference contrast patterns like "atmosphere of X but protagonist style of Y"
+  const aspectPattern =
+    /(?:atmosphere|vibes?|tone|mood|look|visuals?|world|mystery|pacing|protagonist(?:\s+style)?|characters?|writing(?:\s+style)?|humor|energy)\s+of\s+([A-Za-z0-9_'\-:.\s]{2,55}?)(?=\s+(?:but|and|with|meets|mixed\s+with)\b|$|,)/gi;
+  const aspectMatches: string[] = [];
+  let aspectMatch: RegExpExecArray | null;
+  while ((aspectMatch = aspectPattern.exec(cleaned)) !== null) {
+    const candidate = aspectMatch[1].trim().replace(/^(?:the\s+)?(?:show|series|movie|film)\s+/i, '');
+    if (candidate.length >= 2) {
+      aspectMatches.push(candidate);
+    }
+  }
+  if (aspectMatches.length >= 2) {
+    return [...new Set(aspectMatches.map((t) => restoreProtected(t, protectedTitles)))].slice(0, 5);
+  }
+
+  // 5. Strip common lead-in phrases
+  cleaned = cleaned
+    .replace(
+      /^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed|watched)|find\s+me\s+|show\s+me\s+|give\s+me\s+|i\s+want\s+|looking\s+for\s+)?(?:something|anything|recommendations?|shows?|tv\s+shows?|television\s+series|series|movies?|feature\s+films?|films?|anime|cartoons?|documentaries)?\s*(?:that\s+(?:are|is|feels?)\s+)?(?:similar\s+to|like|in\s+the\s+vein\s+of|reminiscent\s+of|comparable\s+to|a\s+cross\s+between|cross\s+between|if\s+i\s+liked)\s+/i,
+      '',
+    )
+    .replace(/^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed)\s+)/i, '')
+    .trim();
+
+  // 6. Split on commas, semicolons, "+", "&", " and ", " or ", " meets ", " vs "
   const parts = cleaned
-    .split(/\s*(?:,|;|&|\+|\band\b|\bor\b)\s*/i)
-    .map((p) => p.replace(/^["'“”]+|["'“”]+$/g, '').trim())
-    .filter((p) => p.length >= 2 && p.length <= 70);
+    .split(/\s*(?:,\s*(?:and\b|or\b)?|;|&|\+|\band\b|\bor\b|\bmeets\b)\s*/i)
+    .map((p) => restoreProtected(p, protectedTitles).replace(/^["'“”\s]+|["'“”.,;:\s]+$/g, '').trim())
+    .filter((p) => p.length >= 2 && p.length <= 70 && !/^(?:more mature|darker|lighter)$/i.test(p));
 
   return [...new Set(parts)].slice(0, 5);
+}
+
+function restoreProtected(value: string, map: Map<string, string>): string {
+  let out = value;
+  for (const [token, original] of map.entries()) {
+    out = out.replace(token, original);
+  }
+  return out;
 }
 
 function scoreReferenceMatch(candidate: RawCandidate, requestedTitle: string): number {
@@ -103,27 +200,54 @@ function scoreReferenceMatch(candidate: RawCandidate, requestedTitle: string): n
   const cand = candidate.title.toLowerCase().trim();
   const desc = (candidate.description || '').toLowerCase();
 
-  // Reject disambiguations, lists, and franchises as reference anchors
+  // Reject disambiguations, lists, franchises, episodes, person bios, and books-only hits
   if (
-    /\(disambiguation\)|^list of\b|^category:/i.test(candidate.title) ||
-    /\bdisambiguation\b|\bmedia franchise\b|\bmay refer to\b/i.test(desc)
+    /\(disambiguation\)|\(franchise\)|\(soundtrack|\((?:tv\s+)?episode\b|^list of\b|^category:/i.test(candidate.title) ||
+    /\bdisambiguation\b|\bmedia franchise\b|\bmay refer to\b|\btelevision episode\b|\bepisode of\b/i.test(desc) ||
+    /\b(?:is|was)\s+(?:an?\s+)?(?:[a-z,-]+\s+){0,4}(?:actor|actress|director|writer|novelist|author|musician|comedian)\b/i.test(
+      desc,
+    )
   ) {
     return -100;
   }
 
   let score = 0;
-  if (cand === req) score += 60;
-  else if (cand.startsWith(req) || req.startsWith(cand)) score += 30;
-  else if (cand.includes(req)) score += 15;
+  if (cand === req) score += 65;
+  else if (cand.startsWith(req) || req.startsWith(cand)) score += 32;
+  else if (cand.includes(req)) score += 16;
   else return -20;
 
-  if (candidate.categoryHint && candidate.categoryHint !== 'unknown') score += 15;
-  if (candidate.genres.length > 0) score += 10;
+  if (candidate.categoryHint && candidate.categoryHint !== 'unknown') score += 16;
+  if (candidate.genres.length > 0) score += 12;
   if (candidate.description.length > 40) score += 10;
   if (candidate.sources.some((s) => s.source === 'TVMaze' || s.source === 'TMDB' || s.source === 'Jikan (MAL)')) {
-    score += 12;
+    score += 14;
+  }
+  if (candidate.sources.length >= 2) {
+    score += 10;
   }
   return score;
+}
+
+function mergeCandidatesByNormalizedTitle(candidates: RawCandidate[]): RawCandidate[] {
+  const merged = mergeRawCandidates(candidates);
+  const out: RawCandidate[] = [];
+  const byTitle = new Map<string, number>();
+  for (const c of merged) {
+    const key = c.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const existingIdx = byTitle.get(key);
+    if (existingIdx !== undefined) {
+      const prev = out[existingIdx];
+      if (!prev.year || !c.year || prev.year === c.year) {
+        const year = prev.year ?? c.year ?? null;
+        out[existingIdx] = mergeRawCandidates([{...prev, year}, {...c, year}])[0];
+        continue;
+      }
+    }
+    byTitle.set(key, out.length);
+    out.push(c);
+  }
+  return out;
 }
 
 export async function resolveReferenceWorks(
@@ -145,7 +269,7 @@ export async function resolveReferenceWorks(
       ]);
       statuses.push(tvRes.status, wikiRes.status, wdRes.status, tmdbRes.status);
 
-      const pool = mergeRawCandidates([
+      const pool = mergeCandidatesByNormalizedTitle([
         ...tvRes.candidates,
         ...wikiRes.candidates,
         ...wdRes.candidates,
@@ -171,21 +295,45 @@ export async function resolveReferenceWorks(
           synopsis: '',
           sourceName: 'Unresolved',
           sourceUrl: '',
+          corroboratedBy: [],
           resolved: false,
+          unresolvedReason: `Could not verify "${title}" as a standalone watchable work in external catalogs.`,
         } satisfies ResolvedReferenceWork;
       }
 
-      // Enrich Wikipedia synopsis if description is short or mediaType is unknown
       let synopsis = best.description;
       let mediaType = classifyMediaType(best.title, best.description, best.categoryHint);
+      const corroborated = new Set(best.sources.map((s) => s.source));
+
       if ((synopsis.length < 140 || mediaType === 'unknown') && budget.canSpend(1)) {
         const wikiSrc = best.sources.find((s) => s.source === 'Wikipedia');
         const lookup = wikiSrc?.title || best.title;
         const summary = await adapters.investigateWikipediaPage(lookup, env, budget);
         if (summary?.extract) {
-          synopsis = summary.extract;
+          synopsis = summary.extract.length > synopsis.length ? summary.extract : synopsis;
           mediaType = classifyMediaType(best.title, summary.extract, mediaType);
+          corroborated.add('Wikipedia');
         }
+      }
+
+      // Guard: after full Wikipedia enrichment, make sure it didn't turn out to be a person bio or novel-only page
+      const checkVal = validateWatchableCandidate(
+        {...best, description: synopsis, categoryHint: mediaType},
+        {allowFranchises: false},
+      );
+      if (!checkVal.valid && !best.sources.some((s) => s.source === 'TVMaze' || s.source === 'TMDB')) {
+        return {
+          requestedTitle: title,
+          resolvedTitle: best.title,
+          mediaType: 'unknown',
+          genres: [],
+          synopsis: '',
+          sourceName: 'Unresolved',
+          sourceUrl: '',
+          corroboratedBy: [],
+          resolved: false,
+          unresolvedReason: checkVal.reason || 'Reference did not resolve to a standalone watchable screen work.',
+        } satisfies ResolvedReferenceWork;
       }
 
       return {
@@ -195,9 +343,10 @@ export async function resolveReferenceWorks(
         year: best.year ?? null,
         genres: best.genres,
         creators: best.creators ?? null,
-        synopsis: synopsis.slice(0, 600),
+        synopsis: synopsis.slice(0, 3500),
         sourceName: best.sources[0]?.source || 'Catalog',
         sourceUrl: best.sources[0]?.url || '',
+        corroboratedBy: Array.from(corroborated),
         resolved: true,
       } satisfies ResolvedReferenceWork;
     }),
@@ -207,81 +356,182 @@ export async function resolveReferenceWorks(
   return {references, statuses};
 }
 
-const PREMISE_CUES: Array<{pattern: RegExp; trait: string; archetype?: string; structure?: string; queryHint: string}> = [
+interface PremiseCue {
+  pattern: RegExp;
+  trait: string;
+  conceptPhrases: string[];
+  archetype?: string;
+  motivation?: string;
+  structure?: string;
+  tone?: string;
+  queryHint: string;
+}
+
+const PREMISE_CUES: PremiseCue[] = [
   {
-    pattern: /\b(drifter|wanderer|nomad|roaming|travels?\s+across|hitchhik|lone|former\s+military|ex-military|veteran|mercenary)\b/i,
-    trait: 'itinerant lone-wolf problem solver',
-    archetype: 'lone investigator veteran',
+    pattern: /\b(drifter|wanderer|nomad|roaming|travels?\s+(?:the\s+country|across)|hitchhik|lone|retired\s+military|former\s+military|ex-military|veteran|military\s+police|mercenary|airstream)\b/i,
+    trait: 'itinerant ex-military or lone-wolf problem solver',
+    conceptPhrases: ['former military', 'ex-military', 'drifter', 'nomad', 'veteran', 'lone wolf', 'roaming'],
+    archetype: 'lone-wolf ex-military investigator',
+    motivation: 'righting wrongs independently for civilians who cannot go to official channels',
     queryHint: 'ex-military investigator',
   },
   {
-    pattern: /\b(reward|bounty|missing\s+person|tracker|private\s+investigator|detective|investigat|solve|sleuth)\b/i,
-    trait: 'investigative tracking and deductive problem-solving',
-    archetype: 'private detective tracker',
-    structure: 'case-of-the-week mystery with serialized backdrop',
+    pattern: /\b(reward|bounty|missing\s+person|tracker|private\s+investigator|detective|investigat|sleuth|survivalist)\b/i,
+    trait: 'missing-persons tracking and independent investigation',
+    conceptPhrases: ['missing person', 'private investigator', 'bounty hunter', 'rewardist', 'survivalist', 'detective'],
+    archetype: 'resourceful private investigator / tracker',
+    motivation: 'locating missing people and solving cases outside traditional policing',
+    structure: 'case-of-the-week mysteries anchored by an ongoing backstory',
     queryHint: 'private investigator detective',
   },
   {
-    pattern: /\b(conspiracy|corrupt|small\s+town|cover-up|criminal\s+network|cartel)\b/i,
+    pattern: /\b(conspiracy|corrupt|small\s+town|cover-up|criminal\s+network|cartel|crooked)\b/i,
     trait: 'uncovering local corruption and larger conspiracies',
-    structure: 'serialized conspiracy arc',
+    conceptPhrases: ['local corruption', 'conspiracy', 'small town', 'cover-up', 'criminal network'],
+    structure: 'episodic investigations intersecting serialized conspiracy threads',
+    tone: 'tense',
     queryHint: 'crime conspiracy thriller',
   },
   {
-    pattern: /\b(action|combat|fight|survival|brutal|tactical|vigilante|justice)\b/i,
+    pattern: /\b(action|combat|fight|survival|brutal|tactical|vigilante|justice|marshal|gunslinger)\b/i,
     trait: 'grounded tactical action and vigilante justice',
+    conceptPhrases: ['vigilante justice', 'tactical action', 'hand-to-hand', 'marshal', 'vigilante'],
+    tone: 'gritty',
     queryHint: 'vigilante action thriller',
   },
   {
-    pattern: /\b(supernatural|cryptid|anomaly|paranormal|folklore|woods|cabin|mystery)\b/i,
-    trait: 'uncanny small-town mystery and hidden lore',
-    structure: 'episodic mystery clues building toward overarching mythos',
-    queryHint: 'small town mystery',
+    pattern: /\b(supernatural|cryptid|anomaly|paranormal|folklore|woods|cabin|mystery|monster|curse|occult)\b/i,
+    trait: 'uncanny small-town mystery and hidden folklore',
+    conceptPhrases: ['supernatural mystery', 'cryptid', 'folklore', 'paranormal', 'hidden lore', 'small town mystery'],
+    archetype: 'curious investigator confronting strange anomalies',
+    structure: 'episodic anomalies building toward overarching mythos',
+    tone: 'eerie',
+    queryHint: 'small town supernatural mystery',
   },
   {
-    pattern: /\b(sibling|partner|duo|found\s+family|ensemble|handlers)\b/i,
-    trait: 'tightly drawn partner or reluctant ally dynamic',
+    pattern: /\b(sibling|partner|duo|found\s+family|ensemble|handlers|handler)\b/i,
+    trait: 'tightly drawn partner or handler dynamic',
+    conceptPhrases: ['reluctant ally', 'partner dynamic', 'found family', 'handler'],
     queryHint: 'partner mystery thriller',
   },
 ];
+
+const KNOWN_GENRES = ['Action', 'Crime', 'Mystery', 'Thriller', 'Drama', 'Suspense', 'Adventure', 'Sci-Fi', 'Animation', 'Comedy', 'Horror', 'Fantasy', 'Western'];
+
+function collectReferenceGenres(ref: ResolvedReferenceWork): string[] {
+  const found = new Map<string, string>();
+  for (const g of ref.genres) {
+    const clean = g.trim();
+    if (clean) found.set(clean.toLowerCase(), clean);
+  }
+  const text = `${ref.resolvedTitle} ${ref.synopsis}`;
+  for (const g of KNOWN_GENRES) {
+    if (new RegExp(`\\b${g}\\b`, 'i').test(text) && !found.has(g.toLowerCase())) {
+      found.set(g.toLowerCase(), g);
+    }
+  }
+  return Array.from(found.values());
+}
 
 export function deterministicBuildSimilarityProfile(
   references: ResolvedReferenceWork[],
   query: string,
   filters: DiscoveryFilters,
 ): SimilarityProfile {
-  const combinedText = `${query} ${references.map((r) => `${r.resolvedTitle} ${r.genres.join(' ')} ${r.synopsis}`).join(' ')}`;
-  const sharedGenres = [
-    ...new Set(
-      references
-        .flatMap((r) => r.genres)
-        .map((g) => g.trim())
-        .filter(Boolean),
-    ),
-  ];
+  const resolvedRefs = references.filter((r) => r.resolved);
+  const workingRefs = resolvedRefs.length > 0 ? resolvedRefs : references;
 
-  // Infer genres from synopses if structured genres were sparse
-  const fallbackGenres = ['Action', 'Crime', 'Mystery', 'Thriller', 'Drama', 'Suspense', 'Adventure', 'Sci-Fi', 'Animation']
-    .filter((g) => new RegExp(`\\b${g}\\b`, 'i').test(combinedText));
-  const finalGenres = [...new Set([...sharedGenres, ...fallbackGenres])].slice(0, 6);
-
-  const premiseTraits: string[] = [];
-  const archetypes: string[] = [];
-  const structures: string[] = [];
-  const queryHints: string[] = [];
-
-  for (const cue of PREMISE_CUES) {
-    if (cue.pattern.test(combinedText)) {
-      premiseTraits.push(cue.trait);
-      if (cue.archetype) archetypes.push(cue.archetype);
-      if (cue.structure) structures.push(cue.structure);
-      queryHints.push(cue.queryHint);
+  // Compute per-reference genre sets & cue matches so we take TRUE INTERSECTION across multiple references
+  const perRefGenres = workingRefs.map((r) => collectReferenceGenres(r));
+  const genreCounts = new Map<string, {label: string; count: number}>();
+  for (const list of perRefGenres) {
+    const seenInRef = new Set<string>();
+    for (const g of list) {
+      const k = g.toLowerCase();
+      if (seenInRef.has(k)) continue;
+      seenInRef.add(k);
+      const prev = genreCounts.get(k);
+      genreCounts.set(k, {label: prev?.label || g, count: (prev?.count || 0) + 1});
     }
   }
 
-  if (premiseTraits.length === 0) {
-    premiseTraits.push(`${finalGenres.slice(0, 2).join(' / ') || 'character-driven'} storytelling`);
+  const refCount = workingRefs.length;
+  const sharedGenres: string[] = [];
+  const partiallySharedGenres: string[] = [];
+  for (const entry of genreCounts.values()) {
+    if (refCount <= 1 || entry.count === refCount) {
+      sharedGenres.push(entry.label);
+    } else if (entry.count >= 1) {
+      partiallySharedGenres.push(entry.label);
+    }
   }
+
+  const perRefCues = workingRefs.map((r) => {
+    const blob = `${r.resolvedTitle} ${r.genres.join(' ')} ${r.synopsis}`;
+    return PREMISE_CUES.filter((cue) => cue.pattern.test(blob));
+  });
+
+  const cueCounts = new Map<PremiseCue, number>();
+  for (const list of perRefCues) {
+    for (const cue of list) {
+      cueCounts.set(cue, (cueCounts.get(cue) || 0) + 1);
+    }
+  }
+
+  const sharedCues: PremiseCue[] = [];
+  const partialCues: PremiseCue[] = [];
+  for (const [cue, count] of cueCounts.entries()) {
+    if (refCount <= 1 || count === refCount) {
+      sharedCues.push(cue);
+    } else {
+      partialCues.push(cue);
+    }
+  }
+
+  // Track unique per-reference genres & traits
+  const sharedGenreSet = new Set(sharedGenres.map((g) => g.toLowerCase()));
+  const sharedCueTraits = new Set(sharedCues.map((c) => c.trait));
+  const uniqueReferenceTraits: UniqueReferenceTrait[] = workingRefs.map((r, idx) => ({
+    title: r.resolvedTitle,
+    distinctiveGenres: (perRefGenres[idx] || []).filter((g) => !sharedGenreSet.has(g.toLowerCase())),
+    distinctiveTraits: (perRefCues[idx] || []).filter((c) => !sharedCueTraits.has(c.trait)).map((c) => c.trait),
+  }));
+
+  // Respect explicit prompt qualifier shifts (e.g. "Gravity Falls, but more mature")
+  const wantsMatureShift = /\b(more\s+mature|darker|adult|grittier)\b/i.test(query);
+  const toneSet = new Set<string>(
+    sharedCues.map((c) => c.tone).filter((t): t is string => Boolean(t)),
+  );
+  if (wantsMatureShift) {
+    toneSet.add('mature');
+    toneSet.add('darker');
+  }
+  if (toneSet.size === 0) {
+    toneSet.add('grounded');
+    toneSet.add('tense');
+  }
+
+  const sharedPremiseTraits = sharedCues.length
+    ? sharedCues.map((c) => c.trait)
+    : partialCues.slice(0, 2).map((c) => c.trait);
+  const partiallySharedTraits = partialCues.map((c) => c.trait);
+
+  const finalSharedGenres =
+    sharedGenres.length > 0
+      ? sharedGenres.slice(0, 5)
+      : partiallySharedGenres.slice(0, 3);
+
+  const archetypes = [...new Set(sharedCues.map((c) => c.archetype).filter((a): a is string => Boolean(a)))];
+  if (archetypes.length === 0) {
+    archetypes.push(
+      ...new Set(partialCues.map((c) => c.archetype).filter((a): a is string => Boolean(a))),
+    );
+  }
+
+  const motivations = [...new Set([...sharedCues, ...partialCues].map((c) => c.motivation).filter((m): m is string => Boolean(m)))];
+  const structures = [...new Set([...sharedCues, ...partialCues].map((c) => c.structure).filter((s): s is string => Boolean(s)))];
+  const queryHints = [...new Set([...sharedCues, ...partialCues].map((c) => c.queryHint))];
 
   const targetSuffix =
     filters.category === 'movies'
@@ -292,24 +542,24 @@ export function deterministicBuildSimilarityProfile(
           ? filters.category.replace(/_/g, ' ')
           : '';
 
-  const refNames = references.map((r) => r.resolvedTitle).filter(Boolean);
-  const genrePhrase = finalGenres.slice(0, 2).join(' ');
+  const refNames = workingRefs.map((r) => r.resolvedTitle).filter(Boolean);
+  const genrePhrase = finalSharedGenres.slice(0, 2).join(' ');
 
   const searchAngles: SimilarityProfile['searchAngles'] = [
     {
       angle: 'premise',
       query: `${queryHints[0] || genrePhrase || 'crime mystery'} ${targetSuffix}`.trim(),
-      rationale: 'Targets shared central premise and investigative hook.',
+      rationale: 'Targets shared central premise and narrative hook.',
     },
     {
       angle: 'protagonist',
-      query: `${archetypes[0] || 'detective investigator'} ${targetSuffix}`.trim(),
-      rationale: 'Targets protagonists with comparable agency and competence.',
+      query: `${archetypes[0] || 'investigator'} ${targetSuffix}`.trim(),
+      rationale: 'Targets protagonists with comparable agency, skill set, and autonomy.',
     },
     {
       angle: 'genre',
       query: `${genrePhrase || 'action crime'} ${targetSuffix || 'thriller'}`.trim(),
-      rationale: 'Targets overlapping genre and subgenre alignment.',
+      rationale: 'Targets intersected core genres across all reference works.',
     },
     {
       angle: 'comparisons',
@@ -318,22 +568,36 @@ export function deterministicBuildSimilarityProfile(
     },
     {
       angle: 'obscure',
-      query: `${queryHints[1] || genrePhrase || 'crime mystery'} ${targetSuffix || 'series'}`.trim(),
+      query: `${queryHints[1] || genrePhrase || 'mystery'} ${wantsMatureShift ? 'adult dark' : ''} ${targetSuffix || 'series'}`.replace(/\s+/g, ' ').trim(),
       rationale: 'Surfaces overlooked international, indie, or under-seen titles.',
     },
   ];
 
   return {
     references,
-    sharedGenres: finalGenres,
-    sharedPremiseTraits: [...new Set(premiseTraits)],
-    protagonistArchetypes: [...new Set(archetypes)],
-    characterDynamics: ['competent protagonist navigating local resistance and reluctant allies'],
-    writingStyle: ['grounded procedural clarity', 'brisk investigative momentum'],
-    themes: finalGenres.map((g) => g.toLowerCase()),
-    atmosphere: ['tense', 'investigative', 'grounded'],
-    pacing: 'steady investigative build with decisive action beats',
-    storyStructure: structures.length ? [...new Set(structures)] : ['episodic cases linked by serialized character thread'],
+    sharedGenres: finalSharedGenres,
+    partiallySharedGenres: partiallySharedGenres.filter(
+      (g) => !finalSharedGenres.some((sg) => sg.toLowerCase() === g.toLowerCase()),
+    ),
+    sharedPremiseTraits: sharedPremiseTraits.length
+      ? sharedPremiseTraits
+      : [`${finalSharedGenres.slice(0, 2).join(' / ') || 'character-driven'} storytelling`],
+    partiallySharedTraits,
+    uniqueReferenceTraits,
+    incidentalTraits: [],
+    narrativeEngine: sharedPremiseTraits[0] || 'self-contained cases feeding a broader character arc',
+    protagonistArchetypes: archetypes.length ? archetypes : ['resourceful self-reliant protagonist'],
+    characterMotivations: motivations,
+    characterDynamics: ['competent outsider navigating local resistance and selective allies'],
+    episodicVsSerialized: structures[0] || 'case-of-the-week episodes with serialized character continuity',
+    stakes: wantsMatureShift ? 'heightened personal and moral stakes' : 'life-or-death danger for vulnerable bystanders',
+    tone: Array.from(toneSet),
+    distinctiveSignature: sharedPremiseTraits.slice(0, 2).join(' + ') || finalSharedGenres.join(' / '),
+    writingStyle: ['grounded procedural clarity', 'brisk momentum'],
+    themes: [...new Set([...sharedCues.flatMap((c) => c.conceptPhrases.slice(0, 2)), ...finalSharedGenres.map((g) => g.toLowerCase())])].slice(0, 8),
+    atmosphere: Array.from(toneSet),
+    pacing: 'steady investigative build with decisive turning points',
+    storyStructure: structures.length ? structures : ['episodic cases linked by serialized character thread'],
     visualStyle: ['naturalistic location framing'],
     searchAngles,
     analysisSource: 'deterministic_metadata_analysis',
@@ -341,8 +605,8 @@ export function deterministicBuildSimilarityProfile(
 }
 
 /**
- * Extracts quoted or Title-Cased watchable title mentions from comparison snippets
- * so web comparison results feed concrete candidate lookups rather than raw blog URLs.
+ * Extracts watchable title mentions from comparison snippets (numbered recommendations,
+ * quoted titles, bold/title-cased entries) while aggressively filtering actors, networks, and listicle prose.
  */
 export function extractCandidateMentionsFromSnippets(
   items: Array<{title: string; snippet: string}>,
@@ -351,50 +615,50 @@ export function extractCandidateMentionsFromSnippets(
   const excludedSet = new Set(excludeTitles.map((t) => t.toLowerCase().trim()));
   const mentions = new Set<string>();
   const stopTitles = new Set([
-    'Amazon Prime',
-    'Prime Video',
-    'Netflix',
-    'Hulu',
-    'CBS',
-    'HBO',
-    'YouTube',
-    'Wikipedia',
-    'Reddit',
-    'The Best',
-    'Top Ten',
-    'New York',
-    'United States',
-    'Lee Child',
-    'Alan Ritchson',
-    'Justin Hartley',
+    'amazon prime', 'prime video', 'netflix', 'hulu', 'cbs', 'nbc', 'abc', 'fox', 'hbo', 'hbo max',
+    'apple tv', 'disney plus', 'paramount plus', 'peacock', 'youtube', 'wikipedia', 'reddit', 'imdb',
+    'rotten tomatoes', 'letterboxd', 'the best', 'top ten', 'new york', 'united states', 'los angeles',
+    'lee child', 'alan ritchson', 'justin hartley', 'titus welliver', 'timothy olyphant', 'alex hirsch',
+    'season one', 'season two', 'watch now', 'read more', 'tv shows', 'best shows', 'action shows',
   ]);
+
+  const addCandidate = (raw: string) => {
+    const clean = raw
+      .replace(/^["“”'*•\-\d.)\s]+|["“”'*:;.,\s]+$/g, '')
+      .replace(/\s*\(\d{4}\)$/, '')
+      .trim();
+    const lower = clean.toLowerCase();
+    if (clean.length < 3 || clean.length > 44) return;
+    if (excludedSet.has(lower) || stopTitles.has(lower)) return;
+    if (/^(?:shows like|movies like|if you|best shows|watch next|television series|film series|season \d+|episode \d+)/i.test(clean)) {
+      return;
+    }
+    mentions.add(clean);
+  };
 
   for (const item of items) {
     const text = `${item.title}. ${item.snippet}`;
-    // Match capitalized multi-word titles or quoted titles
-    const quoted = text.match(/["“']([A-Z][A-Za-z0-9:'\-\s]{2,36})["”']/g) || [];
-    for (const q of quoted) {
-      const clean = q.replace(/["“”']/g, '').trim();
-      if (!excludedSet.has(clean.toLowerCase()) && !stopTitles.has(clean)) {
-        mentions.add(clean);
-      }
+
+    // Numbered list recommendations ("1. Bosch", "2) Justified:")
+    const numbered = text.match(/(?:^|\s)\d{1,2}[.)]\s+([A-Z][A-Za-z0-9:'\-&\s]{2,36})(?=\s*(?:[-–—:(.,]|$))/g) || [];
+    for (const n of numbered) {
+      addCandidate(n.replace(/^\s*\d{1,2}[.)]\s+/, ''));
     }
 
-    const titleCaseMatches = text.match(/\b([A-Z][a-zA-Z0-9']+(?:\s+(?:of|the|and|in|on|to|at|for|[A-Z][a-zA-Z0-9']+)){1,3})\b/g) || [];
+    // Quoted titles ("Bosch", "Person of Interest")
+    const quoted = text.match(/["“']([A-Z][A-Za-z0-9:'\-&\s]{2,36})["”']/g) || [];
+    for (const q of quoted) {
+      addCandidate(q);
+    }
+
+    // Capitalized 1-4 word title phrases
+    const titleCaseMatches =
+      text.match(/\b([A-Z][a-zA-Z0-9']+(?:\s+(?:of|the|and|in|on|to|at|for|&|[A-Z][a-zA-Z0-9']+)){1,3})\b/g) || [];
     for (const m of titleCaseMatches) {
-      const clean = m.trim();
-      if (
-        clean.length >= 4 &&
-        clean.length <= 40 &&
-        !excludedSet.has(clean.toLowerCase()) &&
-        !stopTitles.has(clean) &&
-        !/^(Shows Like|Movies Like|If You|Best Shows|Watch Next|Television Series|Film Series)/i.test(clean)
-      ) {
-        mentions.add(clean);
-      }
+      addCandidate(m);
     }
   }
-  return Array.from(mentions).slice(0, 6);
+  return Array.from(mentions).slice(0, 10);
 }
 
 function inferRequestedCategoryFromQuery(query: string, explicitCategory: string): string {
@@ -417,6 +681,45 @@ function inferRequestedCategoryFromQuery(query: string, explicitCategory: string
   return explicitCategory || 'everything';
 }
 
+function buildSimilarityCuesFromProfile(
+  profile: SimilarityProfile,
+  anchorTitleList: string[],
+): SimilarityScoringCues {
+  // Prefer crisp domain concepts & short phrases over generic single words
+  const cuePhrases = [
+    ...profile.sharedPremiseTraits,
+    ...profile.themes,
+    ...(profile.distinctiveSignature ? [profile.distinctiveSignature] : []),
+  ];
+  for (const cue of PREMISE_CUES) {
+    if (profile.sharedPremiseTraits.some((t) => t.toLowerCase().includes(cue.trait.slice(0, 14).toLowerCase()))) {
+      cuePhrases.push(...cue.conceptPhrases);
+    }
+  }
+
+  return {
+    premiseTerms: [...new Set(cuePhrases)],
+    genres: profile.sharedGenres,
+    partiallySharedGenres: profile.partiallySharedGenres || [],
+    narrativeTerms: [
+      ...profile.storyStructure,
+      ...(profile.episodicVsSerialized ? [profile.episodicVsSerialized] : []),
+      ...(profile.narrativeEngine ? [profile.narrativeEngine] : []),
+      ...profile.writingStyle,
+    ],
+    characterTerms: [
+      ...profile.protagonistArchetypes,
+      ...(profile.characterMotivations || []),
+      ...profile.characterDynamics,
+    ],
+    moodTerms: [
+      ...profile.atmosphere,
+      ...(profile.tone || []),
+    ],
+    anchorTitles: anchorTitleList,
+  };
+}
+
 export async function executeSimilarToDiscovery(
   env: WorkerEnv,
   workspaceId: string,
@@ -427,8 +730,9 @@ export async function executeSimilarToDiscovery(
   },
   adapters: SimilaritySourceAdapters = createDefaultSimilarityAdapters(),
 ): Promise<DiscoveryResponse> {
-  const budget = new RequestBudget(36, 4);
+  const budget = new RequestBudget(42, 4);
   const nim = new NimClient(env);
+  const runtimeCfg = resolveRuntimeConfig(env);
   const overrides = payload.overrides || {};
   const effectiveCategory = inferRequestedCategoryFromQuery(payload.query, payload.filters.category);
   const effectiveFilters: DiscoveryFilters =
@@ -445,16 +749,21 @@ export async function executeSimilarToDiscovery(
   const {references, statuses: refStatuses} = await resolveReferenceWorks(refTitles, env, budget, adapters);
   allStatuses.push(...refStatuses);
 
-  // 2. Build similarity profile (using Nemotron 3 Omni tool-calling agent when configured, else deterministic fallback)
+  // 2. Build similarity profile (NVIDIA NIM semantic + tool-augmented analysis, deterministic fallback on failure)
   let profile = deterministicBuildSimilarityProfile(references, payload.query, effectiveFilters);
+  let analysisStageSuccess = false;
+  let rankingStageSuccess = false;
+  let nimStatusCategory: ProviderStatusCategory = nim.isConfigured ? 'ok' : 'unconfigured';
+  let nimLatencyMs: number | undefined;
   let fallbackReason: string | undefined;
   let nimErrorType: string | undefined;
   let activeProvider = 'deterministic-metadata-fallback';
   let aiSuggestedTitles: Array<{title: string; reason: string; premiseFit?: string; characterFit?: string}> = [];
 
   if (!nim.isConfigured) {
-    fallbackReason = 'NVIDIA_NIM_API_KEY is not configured in Worker secrets.';
+    fallbackReason = 'NVIDIA_NIM_API_KEY is not configured in server runtime.';
     nimErrorType = 'unconfigured';
+    nimStatusCategory = 'unconfigured';
   } else {
     const tools: NimToolDefinition[] = [
       {
@@ -496,13 +805,22 @@ export async function executeSimilarToDiscovery(
     ];
 
     const systemPrompt = `You are Reelmark's Similar-To Intelligence Analyst powered by NVIDIA Nemotron.
-Given resolved metadata for one or more reference works, derive WHY a viewer likes them together and plan multi-angle searches across structured catalogs and web search.
-You have tools to verify titles and run comparison searches. Use tools if helpful, then return ONLY valid JSON:
+Given resolved metadata for one or more reference works, separate TRUE SHARED DNA from traits that belong to only ONE reference work, capture any user modifier (e.g., "but more mature"), and design multi-angle catalog/web search queries.
+Return ONLY valid JSON:
 {
   "sharedGenres": string[],
+  "partiallySharedGenres": string[],
   "sharedPremiseTraits": string[],
+  "uniqueReferenceTraits": [{ "title": string, "distinctiveGenres": string[], "distinctiveTraits": string[] }],
+  "incidentalTraits": string[],
+  "narrativeEngine": string,
   "protagonistArchetypes": string[],
+  "characterMotivations": string[],
   "characterDynamics": string[],
+  "episodicVsSerialized": string,
+  "stakes": string,
+  "tone": string[],
+  "distinctiveSignature": string,
   "writingStyle": string[],
   "themes": string[],
   "atmosphere": string[],
@@ -518,21 +836,31 @@ You have tools to verify titles and run comparison searches. Use tools if helpfu
 }
 CRITICAL RULES:
 - Target media category requested by user: "${effectiveFilters.category}" (if "movies", suggest and search for MOVIES even if references are TV series!).
-- NEVER suggest franchises, disambiguation pages, or the reference titles themselves.
-- Keep searchAngles concise (3–6 words per query) suitable for TVMaze, Wikipedia, and Web Search.`;
+- NEVER invent fake titles; only propose real watchable works in candidateSuggestions so Reelmark can verify them against external catalogs.
+- NEVER put franchises, disambiguation pages, or reference titles themselves in candidateSuggestions.
+- Keep searchAngles concise (3–6 words per query) for TVMaze, Wikipedia, and Web Search.`;
 
     const userPrompt = `User Query: ${payload.query}
 Requested Target Category: ${effectiveFilters.category}${effectiveFilters.customCategoryDetail ? ` (${effectiveFilters.customCategoryDetail})` : ''}
 Resolved Reference Works:
 ${JSON.stringify(references, null, 2)}
 Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}
-Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimension}:${s.value}`).join(', ') || 'none'}`;
+Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dimension}:${s.value}`).join(', ') || 'none'}`;
 
-    let nimRes = await nim.completeWithTools<{
+    type NimAnalysisPayload = {
       sharedGenres?: string[];
+      partiallySharedGenres?: string[];
       sharedPremiseTraits?: string[];
+      uniqueReferenceTraits?: UniqueReferenceTrait[];
+      incidentalTraits?: string[];
+      narrativeEngine?: string;
       protagonistArchetypes?: string[];
+      characterMotivations?: string[];
       characterDynamics?: string[];
+      episodicVsSerialized?: string;
+      stakes?: string;
+      tone?: string[];
+      distinctiveSignature?: string;
       writingStyle?: string[];
       themes?: string[];
       atmosphere?: string[];
@@ -541,7 +869,9 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
       visualStyle?: string[];
       searchAngles?: SimilarityProfile['searchAngles'];
       candidateSuggestions?: Array<{title: string; reason: string; premiseFit?: string; characterFit?: string}>;
-    }>(
+    };
+
+    let nimRes = await nim.completeWithTools<NimAnalysisPayload>(
       systemPrompt,
       userPrompt,
       tools,
@@ -549,54 +879,69 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
         const q = String(args.query || '').trim();
         if (!q) return {results: []};
         if (toolName === 'search_tv_catalog') {
-          const r = await adapters.searchTVMaze(q, env, budget, 5);
+          const r = await adapters.searchTVMaze(q, env, budget, 8);
           allStatuses.push(r.status);
-          return r.candidates.map((c) => ({title: c.title, year: c.year, category: c.categoryHint, genres: c.genres, desc: c.description.slice(0, 180)}));
+          return r.candidates.map((c) => ({title: c.title, year: c.year, category: c.categoryHint, genres: c.genres, desc: c.description.slice(0, 1500)}));
         }
         if (toolName === 'search_wikipedia_catalog') {
-          const r = await adapters.searchWikipedia(q, 'unknown', env, budget, 5);
+          const r = await adapters.searchWikipedia(q, 'unknown', env, budget, 8);
           allStatuses.push(r.status);
-          return r.candidates.map((c) => ({title: c.title, year: c.year, category: c.categoryHint, desc: c.description.slice(0, 180)}));
+          return r.candidates.map((c) => ({title: c.title, year: c.year, category: c.categoryHint, desc: c.description.slice(0, 1500)}));
         }
         if (toolName === 'search_web_comparisons') {
           const r = await adapters.webSearchRaw(q, env, budget);
           allStatuses.push(...r.statuses);
-          return r.items.slice(0, 5).map((i) => ({title: i.title, snippet: i.snippet.slice(0, 200), url: i.url}));
+          return r.items.slice(0, 10).map((i) => ({title: i.title, snippet: i.snippet.slice(0, 1000), url: i.url}));
         }
         return {error: 'Unknown tool'};
       },
       budget,
-      {maxRounds: 1, maxTokens: 2600, timeoutMs: 16000},
+      {maxRounds: 3, maxTokens: 12288, timeoutMs: 24000},
     );
 
-    // If tool-augmented reasoning timed out on the upstream NIM endpoint, fall back to direct structured JSON analysis
-    if (!nimRes.ok && nimRes.errorType === 'timeout' && budget.canSpend(1)) {
-      nimRes = await nim.completeJson(
-        systemPrompt.replace('You have tools to verify titles and run comparison searches. Use tools if helpful, then return ONLY valid JSON:', 'Return ONLY valid JSON:'),
+    if (!nimRes.ok && nimRes.errorType !== 'unconfigured' && nimRes.errorType !== 'unauthorized' && budget.canSpend(1)) {
+      nimRes = await nim.completeJson<NimAnalysisPayload>(
+        systemPrompt,
         userPrompt,
         budget,
-        {maxTokens: 2048, timeoutMs: 22000, temperature: 0.2},
+        {maxTokens: 12288, timeoutMs: 26000, temperature: 0.2},
       );
     }
 
     if (nimRes.toolsInvoked?.length) {
       toolsInvoked.push(...nimRes.toolsInvoked);
     }
+    nimLatencyMs = nimRes.latencyMs;
+    if (nimRes.statusCategory) {
+      nimStatusCategory = nimRes.statusCategory;
+    }
 
     if (nimRes.ok && nimRes.data) {
+      analysisStageSuccess = true;
       activeProvider = nimRes.providerLabel;
       profile = {
         references,
         sharedGenres: nimRes.data.sharedGenres?.length ? nimRes.data.sharedGenres : profile.sharedGenres,
+        partiallySharedGenres: nimRes.data.partiallySharedGenres || profile.partiallySharedGenres,
         sharedPremiseTraits: nimRes.data.sharedPremiseTraits?.length
           ? nimRes.data.sharedPremiseTraits
           : profile.sharedPremiseTraits,
+        uniqueReferenceTraits: nimRes.data.uniqueReferenceTraits?.length
+          ? nimRes.data.uniqueReferenceTraits
+          : profile.uniqueReferenceTraits,
+        incidentalTraits: nimRes.data.incidentalTraits || profile.incidentalTraits,
+        narrativeEngine: nimRes.data.narrativeEngine || profile.narrativeEngine,
         protagonistArchetypes: nimRes.data.protagonistArchetypes?.length
           ? nimRes.data.protagonistArchetypes
           : profile.protagonistArchetypes,
+        characterMotivations: nimRes.data.characterMotivations || profile.characterMotivations,
         characterDynamics: nimRes.data.characterDynamics?.length
           ? nimRes.data.characterDynamics
           : profile.characterDynamics,
+        episodicVsSerialized: nimRes.data.episodicVsSerialized || profile.episodicVsSerialized,
+        stakes: nimRes.data.stakes || profile.stakes,
+        tone: nimRes.data.tone || profile.tone,
+        distinctiveSignature: nimRes.data.distinctiveSignature || profile.distinctiveSignature,
         writingStyle: nimRes.data.writingStyle?.length ? nimRes.data.writingStyle : profile.writingStyle,
         themes: nimRes.data.themes?.length ? nimRes.data.themes : profile.themes,
         atmosphere: nimRes.data.atmosphere?.length ? nimRes.data.atmosphere : profile.atmosphere,
@@ -606,20 +951,20 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
         searchAngles: nimRes.data.searchAngles?.length ? nimRes.data.searchAngles.slice(0, 6) : profile.searchAngles,
         analysisSource: toolsInvoked.length > 0 ? 'nim_tool_agent' : 'nim_analysis',
       };
-      aiSuggestedTitles = (nimRes.data.candidateSuggestions || []).slice(0, 8);
+      aiSuggestedTitles = (nimRes.data.candidateSuggestions || []).slice(0, 10);
     } else {
       fallbackReason = nimRes.errorMessage || 'NVIDIA NIM analysis did not return valid structured output.';
       nimErrorType = nimRes.errorType || 'invalid_response';
     }
   }
 
-  // 3. Multi-angle candidate discovery across catalogs + mandatory WebSearchAdapter
+  // 3. Multi-angle candidate discovery across catalogs + real general WebSearchAdapter
   const anglePremise = profile.searchAngles.find((a) => a.angle === 'premise')?.query || profile.searchAngles[0]?.query || payload.query;
   const angleProtagonist = profile.searchAngles.find((a) => a.angle === 'protagonist')?.query || profile.searchAngles[1]?.query || anglePremise;
   const angleComparisons =
     profile.searchAngles.find((a) => a.angle === 'comparisons')?.query ||
     `${effectiveFilters.category === 'movies' ? 'movies' : 'shows'} similar to ${refTitles.join(' and ')}`;
-  const angleObscure = profile.searchAngles.find((a) => a.angle === 'obscure')?.query || `${profile.sharedGenres.slice(0, 2).join(' ')} obscure`;
+  const angleObscure = profile.searchAngles.find((a) => a.angle === 'obscure')?.query || `${profile.sharedGenres.slice(0, 2).join(' ')} hidden gem`;
 
   const allowTv =
     effectiveFilters.category === 'everything' ||
@@ -627,29 +972,60 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
     effectiveFilters.category === 'miniseries' ||
     effectiveFilters.category === 'animated_series';
 
-  const [wikiPremise, wikiProt, wdPremise, tvRes, tmdbRes, webRawRes] = await Promise.all([
+  const allowAnime =
+    effectiveFilters.category === 'anime' ||
+    effectiveFilters.category === 'animated_series' ||
+    effectiveFilters.category === 'cartoons' ||
+    references.some((r) => /animat|anime|cartoon/i.test(`${r.mediaType} ${r.genres.join(' ')}`));
+
+  const [wikiPremise, wikiProt, wdPremise, tvRes, jikanRes, tmdbRes, webComparisonsRes, webPremiseRes] = await Promise.all([
     adapters.searchWikipedia(anglePremise, effectiveFilters.category, env, budget, 6),
     angleProtagonist !== anglePremise
       ? adapters.searchWikipedia(angleProtagonist, effectiveFilters.category, env, budget, 5)
-      : Promise.resolve({candidates: [], status: {provider: 'Wikipedia', category: 'structured_catalog' as const, status: 'empty' as const, resultCount: 0}}),
+      : Promise.resolve({
+          candidates: [],
+          status: {provider: 'Wikipedia', category: 'structured_catalog' as const, status: 'empty' as const, statusCategory: 'zero_results' as const, resultCount: 0},
+        }),
     adapters.searchWikidata(anglePremise, effectiveFilters.category, env, budget, 5),
     allowTv
       ? adapters.searchTVMaze(anglePremise, env, budget, 6)
-      : Promise.resolve({candidates: [], status: {provider: 'TVMaze', category: 'structured_catalog' as const, status: 'empty' as const, resultCount: 0}}),
+      : Promise.resolve({
+          candidates: [],
+          status: {provider: 'TVMaze', category: 'structured_catalog' as const, status: 'empty' as const, statusCategory: 'zero_results' as const, resultCount: 0},
+        }),
+    allowAnime
+      ? adapters.searchJikan(anglePremise, env, budget, 5)
+      : Promise.resolve({
+          candidates: [],
+          status: {provider: 'Jikan (MAL)', category: 'structured_catalog' as const, status: 'empty' as const, statusCategory: 'zero_results' as const, resultCount: 0},
+        }),
     adapters.searchOptionalTmdb(anglePremise, env, budget, 5),
     adapters.webSearchRaw(angleComparisons, env, budget),
+    angleObscure !== angleComparisons && budget.canSpend(2)
+      ? adapters.webSearchRaw(angleObscure, env, budget)
+      : Promise.resolve({items: [], statuses: [] as SourceProviderStatus[]}),
   ]);
 
-  allStatuses.push(wikiPremise.status, wikiProt.status, wdPremise.status, tvRes.status, tmdbRes.status, ...webRawRes.statuses);
+  allStatuses.push(
+    wikiPremise.status,
+    wikiProt.status,
+    wdPremise.status,
+    tvRes.status,
+    jikanRes.status,
+    tmdbRes.status,
+    ...webComparisonsRes.statuses,
+    ...webPremiseRes.statuses,
+  );
 
-  // Extract concrete title mentions from WebSearchAdapter comparison snippets AND verify AI-suggested titles against catalogs
-  const webMentionedTitles = extractCandidateMentionsFromSnippets(webRawRes.items, refTitles);
+  // Extract concrete title mentions from WebSearchAdapter comparison snippets & verify against real catalogs
+  const webRawItems = [...webComparisonsRes.items, ...webPremiseRes.items];
+  const webMentionedTitles = extractCandidateMentionsFromSnippets(webRawItems, refTitles);
   const titlesToVerify = [
     ...aiSuggestedTitles.map((s) => s.title),
     ...webMentionedTitles,
   ]
     .filter((t, idx, arr) => t && arr.findIndex((x) => x.toLowerCase() === t.toLowerCase()) === idx)
-    .slice(0, 6);
+    .slice(0, 8);
 
   const verifiedLookupPool: RawCandidate[] = [];
   if (titlesToVerify.length > 0 && budget.canSpend(2)) {
@@ -660,6 +1036,11 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
           const tv = await adapters.searchTVMaze(t, env, budget, 2);
           allStatuses.push(tv.status);
           resList.push(...tv.candidates.filter((c) => c.title.toLowerCase().includes(t.toLowerCase()) || t.toLowerCase().includes(c.title.toLowerCase())));
+        }
+        if (allowAnime && budget.canSpend(1)) {
+          const jk = await adapters.searchJikan(t, env, budget, 2);
+          allStatuses.push(jk.status);
+          resList.push(...jk.candidates.filter((c) => c.title.toLowerCase().includes(t.toLowerCase()) || t.toLowerCase().includes(c.title.toLowerCase())));
         }
         if (budget.canSpend(1)) {
           const wk = await adapters.searchWikipedia(
@@ -680,13 +1061,13 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
     }
   }
 
-  // TVMaze searches by show title/keyword; run concise thematic keywords when phrase search yields few hits
+  // TVMaze keyword search fallback when phrase lookup yields sparse candidates
   if (allowTv && tvRes.candidates.length < 3 && budget.canSpend(2)) {
     const tvSeeds = [
-      ...profile.protagonistArchetypes.flatMap((a) => a.split(/\s+/)),
-      ...profile.sharedPremiseTraits.flatMap((t) => t.split(/\s+/)),
+      ...profile.protagonistArchetypes.flatMap((a) => a.split(/[^a-zA-Z]+/)),
+      ...profile.sharedPremiseTraits.flatMap((t) => t.split(/[^a-zA-Z]+/)),
     ]
-      .filter((w) => /^(detective|investigator|marshal|tracker|equalizer|vigilante|hunter|agent|bosch|justified)$/i.test(w))
+      .filter((w) => /^(detective|investigator|marshal|tracker|equalizer|vigilante|hunter|agent|mystery|thriller)$/i.test(w))
       .slice(0, 2);
     const seedWords = tvSeeds.length ? tvSeeds : ['detective', 'investigator'];
     const extraTv = await Promise.all(seedWords.map((w) => adapters.searchTVMaze(w, env, budget, 5)));
@@ -696,41 +1077,24 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
     }
   }
 
-  // Optional archival/obscure search only when appropriate & strictly validated
+  // Archival/obscure search when requested
   if (effectiveFilters.popularity === 'obscure_deep_cut' || /obscure|archival|classic|1970|1960/i.test(payload.query)) {
     const iaRes = await adapters.searchInternetArchive(angleObscure, effectiveFilters.category, env, budget, 4);
     allStatuses.push(iaRes.status);
     verifiedLookupPool.push(...iaRes.candidates);
   }
 
-  const rawMerged = mergeRawCandidates([
+  const titleDeduped = mergeCandidatesByNormalizedTitle([
     ...verifiedLookupPool,
     ...tvRes.candidates,
     ...wikiPremise.candidates,
     ...wikiProt.candidates,
     ...wdPremise.candidates,
+    ...jikanRes.candidates,
     ...tmdbRes.candidates,
   ]);
 
-  // Deduplicate exact-title entries where one record has a year and another has year=null
-  const titleDeduped: RawCandidate[] = [];
-  const seenBaseTitles = new Map<string, number>();
-  for (const cand of rawMerged) {
-    const baseKey = cand.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-    const existingIdx = seenBaseTitles.get(baseKey);
-    if (existingIdx !== undefined) {
-      const prev = titleDeduped[existingIdx];
-      if (!prev.year || !cand.year || prev.year === cand.year) {
-        const merged = mergeRawCandidates([{...prev, year: prev.year ?? cand.year}, {...cand, year: prev.year ?? cand.year}]);
-        titleDeduped[existingIdx] = merged[0];
-        continue;
-      }
-    }
-    seenBaseTitles.set(baseKey, titleDeduped.length);
-    titleDeduped.push(cand);
-  }
-
-  // Investigate top unknown-category or ambiguous-lead Wikipedia candidates so Movies vs TV Series vs Person bio is accurately resolved
+  // Investigate top ambiguous Wikipedia candidates so Movies vs TV Series vs Person bio is accurately resolved
   const enrichedPool: RawCandidate[] = [];
   for (const cand of titleDeduped) {
     let next = cand;
@@ -765,7 +1129,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
   const intent: InterpretedIntent = {
     ...deterministicInterpretPrompt(payload.query, effectiveFilters.category, effectiveFilters, overrides),
     genres: profile.sharedGenres,
-    themes: profile.sharedPremiseTraits.flatMap((t) => t.split(/\s+/)).filter((w) => w.length > 3),
+    themes: profile.themes.slice(0, 5),
     narrativeStyle: profile.storyStructure,
     characterArchetypes: profile.protagonistArchetypes,
     moods: profile.atmosphere,
@@ -799,38 +1163,32 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
     return true;
   });
 
-  // 5. Compute transparent evidence scores & optionally enrich rationales with Nemotron
-  const similarityCues = {
-    premiseTerms: profile.sharedPremiseTraits.flatMap((s) => s.split(/[^a-zA-Z0-9]+/)).filter((w) => w.length >= 3),
-    genres: profile.sharedGenres,
-    narrativeTerms: profile.storyStructure.flatMap((s) => s.split(/[^a-zA-Z0-9]+/)).filter((w) => w.length >= 3),
-    characterTerms: profile.protagonistArchetypes.flatMap((s) => s.split(/[^a-zA-Z0-9]+/)).filter((w) => w.length >= 3),
-    moodTerms: profile.atmosphere,
-    anchorTitles: anchorTitleList,
-  };
+  // 5. Compute transparent calibrated evidence scores & evaluate via NIM when configured
+  const similarityCues = buildSimilarityCuesFromProfile(profile, [...new Set(anchorTitleList)]);
 
-  let results: DiscoveredTitle[] = deterministicScoreAndFormat(
+  const deterministicResults = deterministicScoreAndFormat(
     validCandidates,
     payload.query,
     intent,
     ctx,
     effectiveFilters,
     'balanced',
-    8,
+    12,
     similarityCues,
   );
+  let results: DiscoveredTitle[] = deterministicResults.slice(0, 16);
 
-  // Merge AI semantic evaluation when NIM succeeded & budget allows
   const suggestionMap = new Map(aiSuggestedTitles.map((s) => [s.title.toLowerCase(), s]));
-  if (nim.isConfigured && !fallbackReason && validCandidates.length > 0 && budget.canSpend(1)) {
-    const compact = validCandidates.slice(0, 8).map((c, idx) => ({
+  if (nim.isConfigured && validCandidates.length > 0 && budget.canSpend(1)) {
+    const rankPool = validCandidates.slice(0, 30);
+    const compact = rankPool.map((c, idx) => ({
       index: idx,
       title: c.title,
       year: c.year,
       category: classifyMediaType(c.title, c.description, c.categoryHint),
       genres: c.genres,
       sources: c.sources.map((s) => s.source),
-      description: c.description.slice(0, 180),
+      description: c.description.slice(0, 1500),
     }));
 
     const rankRes = await nim.completeJson<{
@@ -847,12 +1205,14 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 6).map((s) => `${s.dimen
       }>;
     }>(
       `Evaluate ONLY the provided verified candidates against the Similarity Profile for "${refTitles.join(' & ')}".
-NEVER invent titles or URLs. Score each dimension honestly based ONLY on evidence in the candidate description:
+NEVER invent titles or URLs. Score each dimension honestly based ONLY on evidence in the candidate description & metadata:
 - premiseSimilarity (0..25)
 - genreAlignment (0..20)
 - narrativeSimilarity (0..20)
 - characterSimilarity (0..15)
 - moodAtmosphere (0..15)
+Provide a comprehensive rationale and exhaustive fitFactors highlighting deep thematic and protagonist parallels.
+If a candidate only shares a superficial genre or keyword without premise/archetype depth, give it low scores (<=28 total).
 Return ONLY valid JSON:
 {
   "editorialNote": string,
@@ -871,16 +1231,26 @@ Return ONLY valid JSON:
 }`,
       `Similarity Profile: ${JSON.stringify({
         sharedGenres: profile.sharedGenres,
+        partiallySharedGenres: profile.partiallySharedGenres,
         sharedPremiseTraits: profile.sharedPremiseTraits,
         protagonistArchetypes: profile.protagonistArchetypes,
         pacing: profile.pacing,
         storyStructure: profile.storyStructure,
+        tone: profile.tone,
       })}
+User Request: ${payload.query}
 Target Category: ${effectiveFilters.category}
 Candidates: ${JSON.stringify(compact)}`,
       budget,
-      {temperature: 0.25, maxTokens: 4096, timeoutMs: 32000},
+      {temperature: 0.25, maxTokens: 12288, timeoutMs: 28000},
     );
+
+    if (rankRes.latencyMs !== undefined) {
+      nimLatencyMs = (nimLatencyMs || 0) + rankRes.latencyMs;
+    }
+    if (rankRes.statusCategory) {
+      nimStatusCategory = rankRes.statusCategory;
+    }
 
     if (rankRes.ok && rankRes.data?.picks?.length) {
       const seen = new Set<number>();
@@ -890,7 +1260,7 @@ Candidates: ${JSON.stringify(compact)}`,
           continue;
         }
         seen.add(pick.index);
-        const raw = validCandidates[pick.index];
+        const raw = rankPool[pick.index];
         const cat = classifyMediaType(raw.title, raw.description, raw.categoryHint);
         const detBreak = computeEvidenceScore(raw, payload.query, intent, ctx, effectiveFilters, 'balanced', similarityCues);
 
@@ -899,14 +1269,34 @@ Candidates: ${JSON.stringify(compact)}`,
         const narrativeSimilarity = Math.max(0, Math.min(20, Math.round(pick.narrativeSimilarity ?? detBreak.narrativeSimilarity)));
         const characterSimilarity = Math.max(0, Math.min(15, Math.round(pick.characterSimilarity ?? detBreak.characterSimilarity)));
         const moodAtmosphere = Math.max(0, Math.min(15, Math.round(pick.moodAtmosphere ?? detBreak.moodAtmosphere)));
-        const total = Math.max(
-          0,
-          Math.min(98, premiseSimilarity + genreAlignment + narrativeSimilarity + characterSimilarity + moodAtmosphere + detBreak.userPreferences),
-        );
-        const evCount = [premiseSimilarity > 0, genreAlignment > 0, narrativeSimilarity > 0, characterSimilarity > 0, moodAtmosphere > 0].filter(Boolean).length;
+
+        const breakdown = {
+          premiseSimilarity,
+          genreAlignment,
+          narrativeSimilarity,
+          characterSimilarity,
+          moodAtmosphere,
+          userPreferences: detBreak.userPreferences,
+          confidence: 'insufficient' as DiscoveredTitle['confidence'] & string,
+          evidenceCount: [
+            premiseSimilarity > 0,
+            genreAlignment > 0,
+            narrativeSimilarity > 0,
+            characterSimilarity > 0,
+            moodAtmosphere > 0,
+          ].filter(Boolean).length,
+        };
+        const total = sumMatchScoreBreakdown(breakdown);
         const confidence: DiscoveredTitle['confidence'] =
-          total >= 60 && evCount >= 3 ? 'high' : total >= 34 && evCount >= 2 ? 'medium' : total >= 18 ? 'low' : 'insufficient';
+          total >= 58 && breakdown.evidenceCount >= 3
+            ? 'high'
+            : total >= 34 && breakdown.evidenceCount >= 2
+              ? 'medium'
+              : total >= 14 && breakdown.evidenceCount >= 1
+                ? 'low'
+                : 'insufficient';
         if (confidence === 'insufficient') continue;
+        breakdown.confidence = confidence;
 
         aiResults.push({
           itemKey: normalizeTitleKey(raw.title, raw.year),
@@ -929,31 +1319,30 @@ Candidates: ${JSON.stringify(compact)}`,
           sources: raw.sources,
           matchScore: total,
           confidence,
-          scoreBreakdown: {
-            premiseSimilarity,
-            genreAlignment,
-            narrativeSimilarity,
-            characterSimilarity,
-            moodAtmosphere,
-            userPreferences: detBreak.userPreferences,
-            confidence,
-            evidenceCount: evCount,
-          },
-          verifiedBySources: true,
+          scoreBreakdown: breakdown,
+          verifiedBySources: isCrediblyVerifiedBySources(raw.sources),
         });
       }
       if (aiResults.length > 0) {
+        rankingStageSuccess = true;
+        activeProvider = rankRes.providerLabel;
+        // Merge any surviving deterministic results not already returned by NIM when NIM returned fewer than 8
+        const aiKeys = new Set(aiResults.map((r) => r.itemKey));
+        for (const extra of deterministicResults) {
+          if (aiResults.length >= 16) break;
+          if (!aiKeys.has(extra.itemKey)) {
+            aiResults.push(extra);
+          }
+        }
         aiResults.sort((a, b) => b.matchScore - a.matchScore);
-        results = aiResults.slice(0, 8);
+        results = aiResults.slice(0, 16);
       } else {
-        fallbackReason = 'NIM ranking returned no verifiable candidates above minimum evidence threshold.';
-        nimErrorType = 'invalid_response';
-        activeProvider = 'deterministic-metadata-fallback';
+        fallbackReason = fallbackReason || 'NIM ranking returned no verifiable candidates above minimum evidence threshold.';
+        nimErrorType = nimErrorType || 'invalid_response';
       }
     } else if (!rankRes.ok) {
-      fallbackReason = rankRes.errorMessage || 'NIM ranking failed; used deterministic evidence scoring.';
-      nimErrorType = rankRes.errorType || 'invalid_response';
-      activeProvider = 'deterministic-metadata-fallback';
+      fallbackReason = fallbackReason || rankRes.errorMessage || 'NIM ranking failed; used deterministic evidence scoring.';
+      nimErrorType = nimErrorType || rankRes.errorType || 'invalid_response';
     }
   } else if (results.length > 0 && aiSuggestedTitles.length > 0) {
     results = results.map((r) => {
@@ -962,11 +1351,27 @@ Candidates: ${JSON.stringify(compact)}`,
     });
   }
 
-  const fallbackUsed = Boolean(fallbackReason);
+  // Clear stale error/fallback flags if both NIM stages succeeded
+  if (analysisStageSuccess && rankingStageSuccess) {
+    fallbackReason = undefined;
+    nimErrorType = undefined;
+    nimStatusCategory = 'ok';
+  }
+  const fallbackUsed = !nim.isConfigured || (!analysisStageSuccess && !rankingStageSuccess) || Boolean(fallbackReason && !rankingStageSuccess);
+
+  const serperStatus = allStatuses.find((s) => s.provider === 'Serper Web Search');
   const diagnostics: AiDiagnostics = {
     configuredModel: nim.modelName,
     activeProvider,
     nimConfigured: nim.isConfigured,
+    nimStatusCategory,
+    nimLatencyMs,
+    serperConfigured: runtimeCfg.serper.configured,
+    serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'ok' : 'unconfigured'),
+    serperLatencyMs: serperStatus?.latencyMs,
+    analysisStageSuccess,
+    rankingStageSuccess,
+    configSource: runtimeCfg.nim.source,
     fallbackUsed,
     fallbackReason,
     nimErrorType,
@@ -984,9 +1389,9 @@ Candidates: ${JSON.stringify(compact)}`,
         ? `Resolved ${refSummary}. Shared traits: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}. Ranked via deterministic evidence scoring (${fallbackReason}).`
         : `Analyzed ${refSummary} via ${nim.modelName}. Shared DNA: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.`;
 
-  // Deduplicate status entries cleanly
+  // Deduplicate status entries cleanly while retaining the richest record per provider
   const uniqueStatuses = Array.from(
-    new Map(allStatuses.map((s) => [`${s.provider}:${s.status}`, s])).values(),
+    new Map(allStatuses.map((s) => [`${s.provider}:${s.statusCategory || s.status}`, s])).values(),
   );
 
   return {

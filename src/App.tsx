@@ -512,6 +512,13 @@ export default function App() {
                       </span>
                       <span className="font-mono-tabular">
                         {discoveryResponse.diagnostics?.activeProvider || discoveryResponse.aiProviderUsed}
+                        {discoveryResponse.diagnostics?.nimLatencyMs
+                          ? ` · ${discoveryResponse.diagnostics.nimLatencyMs}ms`
+                          : ''}
+                        {discoveryResponse.diagnostics?.serperStatusCategory &&
+                        discoveryResponse.diagnostics.serperStatusCategory !== 'unconfigured'
+                          ? ` · Serper: ${discoveryResponse.diagnostics.serperStatusCategory}`
+                          : ''}
                         {discoveryResponse.diagnostics?.toolsInvoked?.length
                           ? ` · Tools: ${discoveryResponse.diagnostics.toolsInvoked.join(', ')}`
                           : ''}
@@ -520,7 +527,11 @@ export default function App() {
 
                     {discoveryResponse.fallbackUsed && (
                       <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-                        <strong>Deterministic Fallback Active:</strong>{' '}
+                        <strong>
+                          {discoveryResponse.diagnostics?.analysisStageSuccess || discoveryResponse.diagnostics?.rankingStageSuccess
+                            ? 'Partial AI Fallback:'
+                            : 'Deterministic Fallback Active:'}
+                        </strong>{' '}
                         {discoveryResponse.fallbackReason ||
                           discoveryResponse.diagnostics?.fallbackReason ||
                           'NVIDIA NIM semantic evaluation was unavailable; scores reflect deterministic multi-source evidence.'}
@@ -548,17 +559,21 @@ export default function App() {
                                   {ref.year ? ` (${ref.year})` : ''}
                                 </span>
                                 <span className="font-mono-tabular text-[11px] capitalize text-[#9C9890]">
-                                  {ref.mediaType.replace(/_/g, ' ')} · {ref.sourceName}
+                                  {ref.resolved
+                                    ? `${ref.mediaType.replace(/_/g, ' ')} · ${ref.corroboratedBy?.length ? ref.corroboratedBy.join(' + ') : ref.sourceName}`
+                                    : 'Unresolved'}
                                 </span>
                               </div>
                               {ref.genres.length > 0 && (
                                 <div className="text-[11px] text-[#9C9890]">{ref.genres.join(' · ')}</div>
                               )}
-                              {ref.synopsis && (
+                              {ref.synopsis ? (
                                 <p className="line-clamp-2 text-[11px] leading-relaxed text-[#D7D4CC]">
                                   {ref.synopsis}
                                 </p>
-                              )}
+                              ) : ref.unresolvedReason ? (
+                                <p className="text-[11px] text-amber-300/80">{ref.unresolvedReason}</p>
+                              ) : null}
                             </div>
                           ))}
                         </div>
@@ -569,12 +584,34 @@ export default function App() {
                               {discoveryResponse.similarityProfile.sharedGenres.join(' · ')}
                             </p>
                           )}
+                          {discoveryResponse.similarityProfile.partiallySharedGenres &&
+                            discoveryResponse.similarityProfile.partiallySharedGenres.length > 0 && (
+                              <p>
+                                <span className="text-[#D7D4CC]">Partially shared genres:</span>{' '}
+                                {discoveryResponse.similarityProfile.partiallySharedGenres.join(' · ')}
+                              </p>
+                            )}
                           {discoveryResponse.similarityProfile.sharedPremiseTraits.length > 0 && (
                             <p>
                               <span className="text-[#D7D4CC]">Shared premise &amp; narrative DNA:</span>{' '}
                               {discoveryResponse.similarityProfile.sharedPremiseTraits.join(' · ')}
                             </p>
                           )}
+                          {discoveryResponse.similarityProfile.uniqueReferenceTraits &&
+                            discoveryResponse.similarityProfile.uniqueReferenceTraits.some(
+                              (u) => u.distinctiveTraits.length > 0 || u.distinctiveGenres.length > 0,
+                            ) && (
+                              <p>
+                                <span className="text-[#D7D4CC]">Distinctive per reference:</span>{' '}
+                                {discoveryResponse.similarityProfile.uniqueReferenceTraits
+                                  .filter((u) => u.distinctiveTraits.length > 0 || u.distinctiveGenres.length > 0)
+                                  .map(
+                                    (u) =>
+                                      `${u.title}: ${[...u.distinctiveGenres, ...u.distinctiveTraits].slice(0, 3).join(', ')}`,
+                                  )
+                                  .join(' | ')}
+                              </p>
+                            )}
                           {discoveryResponse.similarityProfile.protagonistArchetypes.length > 0 && (
                             <p>
                               <span className="text-[#D7D4CC]">Protagonist archetypes:</span>{' '}
@@ -597,7 +634,11 @@ export default function App() {
                       <span>Sources checked:</span>
                       {discoveryResponse.sourcesConsulted.map((s, idx) => (
                         <span key={`${s.provider}-${idx}`}>
-                          {s.provider} ({s.status === 'ok' ? `${s.resultCount} hits` : s.status})
+                          {s.provider} (
+                          {s.status === 'ok'
+                            ? `${s.resultCount} hits${s.latencyMs ? `, ${s.latencyMs}ms` : ''}`
+                            : s.statusCategory || s.status}
+                          )
                         </span>
                       ))}
                     </div>

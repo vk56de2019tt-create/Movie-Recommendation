@@ -1,7 +1,9 @@
 import type {
+  AiDiagnostics,
   DiscoveredTitle,
   DiscoveryFilters,
   InterpretedIntent,
+  ProviderStatusCategory,
   ResearchCandidateView,
   ResearchSessionView,
   ResearchStatus,
@@ -10,6 +12,7 @@ import type {
   SourceProviderStatus,
   TemporaryOverrides,
 } from '../../shared/types';
+import {resolveRuntimeConfig} from '../config';
 import {RequestBudget, type WorkerEnv} from '../env';
 import {NimClient} from '../nim';
 import {
@@ -22,7 +25,12 @@ import {
   searchWikidata,
   searchWikipedia,
 } from '../sources/catalogSources';
-import {classifyMediaType, validateWatchableCandidate} from '../sources/candidateValidator';
+import {
+  classifyMediaType,
+  isCrediblyVerifiedBySources,
+  matchesRequestedCategory,
+  validateWatchableCandidate,
+} from '../sources/candidateValidator';
 import {mergeRawCandidates, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
@@ -31,6 +39,7 @@ import {
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
   loadWorkspaceDiscoveryContext,
+  sumMatchScoreBreakdown,
 } from './contextBuilder';
 
 const STAGE_LABELS: Record<number, string> = {
@@ -323,6 +332,13 @@ export async function stepDeepResearch(
     ].filter(Boolean);
     let expandedConcepts = [...new Set([...baseIntent.themes, ...baseIntent.moods, 'independent', 'cult'])];
 
+    let stage1NimOk = false;
+    let stage1NimErrorType: string | undefined = !nim.isConfigured ? 'unconfigured' : undefined;
+    let stage1NimErrorMessage: string | undefined = !nim.isConfigured
+      ? 'NVIDIA_NIM_API_KEY is not configured in server runtime.'
+      : undefined;
+    let stage1LatencyMs: number | undefined;
+
     if (nim.isConfigured) {
       const nimRes = await nim.completeJson<{
         intent?: Partial<InterpretedIntent>;
@@ -349,35 +365,44 @@ Return ONLY valid JSON:
   "strategies": string[],
   "expandedConcepts": string[]
 }
-Generate 4 distinct, non-repetitive search strategies spanning mainstream catalogs, archival/independent films, animation, and web creator works. Never invent recommendations yet.`,
+Generate up to 8 distinct, non-repetitive search strategies spanning mainstream catalogs, archival/independent films, animation, and web creator works. Never invent recommendations yet.`,
         `Request: ${row.query}
 Category: ${row.category}${row.custom_category_detail ? ` (${row.custom_category_detail})` : ''}
 Filters: ${JSON.stringify(filters)}
-Taste profile signals: ${ctx.positiveSignals.slice(0, 8).map((s) => `${s.dimension}:${s.value}`).join(', ') || 'none'}
+Taste profile signals: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dimension}:${s.value}`).join(', ') || 'none'}
 Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         budget,
-        {temperature: 0.3, maxTokens: 850, timeoutMs: 11000},
+        {temperature: 0.3, maxTokens: 4096, timeoutMs: 16000},
       );
 
+      stage1LatencyMs = nimRes.latencyMs;
       if (nimRes.ok && nimRes.data) {
+        stage1NimOk = true;
         intent = {
           ...baseIntent,
           ...(nimRes.data.intent || {}),
           avoid: [...new Set([...(nimRes.data.intent?.avoid || []), ...baseIntent.avoid])],
         };
         if (nimRes.data.strategies?.length) {
-          strategies = nimRes.data.strategies.slice(0, 5);
+          strategies = nimRes.data.strategies.slice(0, 8);
         }
         if (nimRes.data.expandedConcepts?.length) {
-          expandedConcepts = nimRes.data.expandedConcepts.slice(0, 8);
+          expandedConcepts = nimRes.data.expandedConcepts.slice(0, 15);
         }
+      } else {
+        stage1NimErrorType = nimRes.errorType;
+        stage1NimErrorMessage = nimRes.errorMessage;
       }
     }
 
     const searchPlan = {
-      strategies: [...new Set(strategies)].slice(0, 4),
+      strategies: [...new Set(strategies)].slice(0, 8),
       expandedConcepts,
       anchorTitles: intent.anchorTitles || [],
+      nimAnalysisOk: stage1NimOk,
+      nimErrorType: stage1NimErrorType,
+      nimErrorMessage: stage1NimErrorMessage,
+      nimLatencyMs: stage1LatencyMs,
     };
 
     await env.DB.batch([
@@ -454,7 +479,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       ...tmdb.candidates,
       ...yt.candidates,
       ...web.candidates,
-    ]).slice(0, 28);
+    ]).slice(0, 60);
 
     const candidateStmts = merged.map((c) =>
       env.DB.prepare(
@@ -509,7 +534,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     const candidateRows = await env.DB.prepare(
       `SELECT id, title, description, sources_json FROM research_candidates
        WHERE session_id = ? AND workspace_id = ? AND investigated = 0
-       LIMIT 8`,
+       LIMIT 16`,
     )
       .bind(sessionId, workspaceId)
       .all<{id: string; title: string; description: string | null; sources_json: string}>();
@@ -530,14 +555,14 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       const nextSources = [...sources];
       if (summaryData) {
         if (summaryData.extract.length > nextDesc.length) {
-          nextDesc = summaryData.extract.slice(0, 680);
+          nextDesc = summaryData.extract.slice(0, 3500);
         }
         if (!nextSources.some((s) => s.url === summaryData.url)) {
           nextSources.push({
             source: 'Wikipedia Summary',
             url: summaryData.url,
             title: c.title,
-            snippet: summaryData.extract.slice(0, 180),
+            snippet: summaryData.extract.slice(0, 1000),
             verified: true,
           });
         }
@@ -628,10 +653,15 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         anchorTitles: intent.anchorTitles,
         queryTerms,
       });
+      const categoryFail =
+        val.valid && !matchesRequestedCategory(val.classifiedCategory, filters.category)
+          ? `Media type (${val.classifiedCategory}) does not match requested category (${filters.category})`
+          : null;
       const exclusionReason =
         checkCandidateExcluded(rawLike, ctx, filters, intent.avoid) ||
-        (!val.valid ? val.reason || 'Failed candidate validation' : null);
-      const isVerified = sources.some((s) => s.verified) && Boolean((c.description || '').length >= 20);
+        (!val.valid ? val.reason || 'Failed candidate validation' : null) ||
+        categoryFail;
+      const isVerified = isCrediblyVerifiedBySources(sources) && Boolean((c.description || '').length >= 20);
       if (exclusionReason) {
         excludedCount += 1;
       } else if (isVerified) {
@@ -716,6 +746,16 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       sources: safeJsonParse<SourceLink[]>(c.sources_json, []),
     }));
 
+    const runtimeCfg = resolveRuntimeConfig(env);
+    const savedStatuses = safeJsonParse<SourceProviderStatus[]>(row.sources_status_json, []);
+    const serperStatus = savedStatuses.find((s) => s.provider === 'Serper Web Search');
+    const savedPlan = safeJsonParse<{
+      nimAnalysisOk?: boolean;
+      nimErrorType?: string;
+      nimErrorMessage?: string;
+      nimLatencyMs?: number;
+    }>(row.search_plan_json, {});
+
     const deterministic = deterministicScoreAndFormat(pool, row.query, intent, ctx, filters, 'obscurity', 10);
     let finalResults: DiscoveredTitle[] = deterministic;
     let executiveSummary =
@@ -728,22 +768,26 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     ];
     let aiProviderUsed = 'deterministic-metadata-fallback';
     let fallbackUsed = true;
+    let rankingStageSuccess = false;
+    let nimStatusCategory: ProviderStatusCategory = nim.isConfigured ? 'ok' : 'unconfigured';
+    let nimLatencyMs: number | undefined = savedPlan.nimLatencyMs;
     let fallbackReason: string | undefined = !nim.isConfigured
-      ? 'NVIDIA_NIM_API_KEY is not configured in Worker secrets.'
+      ? 'NVIDIA_NIM_API_KEY is not configured in server runtime.'
       : pool.length === 0
         ? 'No verified candidates survived validation.'
-        : undefined;
-    let nimErrorType: string | undefined = !nim.isConfigured ? 'unconfigured' : undefined;
+        : savedPlan.nimErrorMessage;
+    let nimErrorType: string | undefined = !nim.isConfigured ? 'unconfigured' : savedPlan.nimErrorType;
 
     if (nim.isConfigured && pool.length > 0) {
-      const compact = pool.slice(0, 16).map((c, idx) => ({
+      const rankPool = pool.slice(0, 36);
+      const compact = rankPool.map((c, idx) => ({
         index: idx,
         title: c.title,
         year: c.year,
         category: classifyMediaType(c.title, c.description, c.categoryHint),
         creators: c.creators,
         sources: c.sources.map((s) => s.source),
-        description: c.description.slice(0, 320),
+        description: c.description.slice(0, 1500),
       }));
 
       const nimRes = await nim.completeJson<{
@@ -751,13 +795,24 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         crossCheckNotes?: string[];
         ranked?: Array<{
           index: number;
-          matchScore?: number;
+          premiseSimilarity?: number;
+          genreAlignment?: number;
+          narrativeSimilarity?: number;
+          characterSimilarity?: number;
+          moodAtmosphere?: number;
           rationale?: string;
           fitFactors?: string[];
         }>;
       }>(
         `You are Reelmark's Deep Research lead analyst. Compare ONLY the verified candidates below and rank the best matches.
 NEVER invent titles, years, facts, or URLs not grounded in the candidate descriptions.
+Score each dimension honestly based ONLY on evidence in the candidate record:
+- premiseSimilarity (0..25)
+- genreAlignment (0..20)
+- narrativeSimilarity (0..20)
+- characterSimilarity (0..15)
+- moodAtmosphere (0..15)
+Provide a comprehensive, exhaustive executiveSummary, rich crossCheckNotes, and specific fitFactors highlighting thematic and narrative depth.
 Return ONLY valid JSON:
 {
   "executiveSummary": string,
@@ -765,7 +820,11 @@ Return ONLY valid JSON:
   "ranked": [
     {
       "index": number,
-      "matchScore": number,
+      "premiseSimilarity": number,
+      "genreAlignment": number,
+      "narrativeSimilarity": number,
+      "characterSimilarity": number,
+      "moodAtmosphere": number,
       "rationale": string,
       "fitFactors": string[]
     }
@@ -776,8 +835,15 @@ Category: ${row.category}${row.custom_category_detail ? ` (${row.custom_category
 Interpreted Intent: ${JSON.stringify(intent)}
 Candidates: ${JSON.stringify(compact)}`,
         budget,
-        {temperature: 0.3, maxTokens: 1600, timeoutMs: 14000},
+        {temperature: 0.25, maxTokens: 12288, timeoutMs: 28000},
       );
+
+      if (nimRes.latencyMs !== undefined) {
+        nimLatencyMs = (nimLatencyMs || 0) + nimRes.latencyMs;
+      }
+      if (nimRes.statusCategory) {
+        nimStatusCategory = nimRes.statusCategory;
+      }
 
       if (nimRes.ok && nimRes.data?.ranked?.length) {
         const seen = new Set<number>();
@@ -787,11 +853,44 @@ Candidates: ${JSON.stringify(compact)}`,
             continue;
           }
           seen.add(item.index);
-          const raw = pool[item.index];
+          const raw = rankPool[item.index];
           const detBreak = computeEvidenceScore(raw, row.query, intent, ctx, filters, 'obscurity');
-          const rawScore = Math.max(0, Math.min(98, Math.round(item.matchScore ?? 75)));
+
+          const premiseSimilarity = Math.max(0, Math.min(25, Math.round(item.premiseSimilarity ?? detBreak.premiseSimilarity)));
+          const genreAlignment = Math.max(0, Math.min(20, Math.round(item.genreAlignment ?? detBreak.genreAlignment)));
+          const narrativeSimilarity = Math.max(0, Math.min(20, Math.round(item.narrativeSimilarity ?? detBreak.narrativeSimilarity)));
+          const characterSimilarity = Math.max(0, Math.min(15, Math.round(item.characterSimilarity ?? detBreak.characterSimilarity)));
+          const moodAtmosphere = Math.max(0, Math.min(15, Math.round(item.moodAtmosphere ?? detBreak.moodAtmosphere)));
+          const evidenceCount = [
+            premiseSimilarity > 0,
+            genreAlignment > 0,
+            narrativeSimilarity > 0,
+            characterSimilarity > 0,
+            moodAtmosphere > 0,
+          ].filter(Boolean).length;
+
+          const breakdown = {
+            premiseSimilarity,
+            genreAlignment,
+            narrativeSimilarity,
+            characterSimilarity,
+            moodAtmosphere,
+            userPreferences: detBreak.userPreferences,
+            confidence: 'insufficient' as DiscoveredTitle['confidence'] & string,
+            evidenceCount,
+          };
+          const rawScore = sumMatchScoreBreakdown(breakdown);
           const confidence: DiscoveredTitle['confidence'] =
-            rawScore >= 65 && detBreak.evidenceCount >= 2 ? 'high' : rawScore >= 38 ? 'medium' : 'low';
+            rawScore >= 58 && evidenceCount >= 3
+              ? 'high'
+              : rawScore >= 34 && evidenceCount >= 2
+                ? 'medium'
+                : rawScore >= 14 && evidenceCount >= 1
+                  ? 'low'
+                  : 'insufficient';
+          if (confidence === 'insufficient') continue;
+          breakdown.confidence = confidence;
+
           nimRanked.push({
             itemKey: raw.normalizedKey,
             title: raw.title,
@@ -803,27 +902,29 @@ Candidates: ${JSON.stringify(compact)}`,
             creators: raw.creators ?? null,
             format: raw.format || 'unknown',
             genres: raw.genres,
-            moods: intent.moods.slice(0, 3),
+            moods: intent.moods.slice(0, 6),
             themes: raw.themes,
             summary: raw.description,
-            rationale: item.rationale || `Strong multi-source match for your query.`,
-            fitFactors: item.fitFactors?.slice(0, 4) || ['Multi-source verified'],
+            rationale: item.rationale || 'Strong multi-source match for your query.',
+            fitFactors: item.fitFactors?.slice(0, 8) || ['Multi-source verified'],
             obscurityLabel: 'Deep Cut',
             posterUrl: raw.posterUrl ?? null,
             sources: raw.sources,
             matchScore: rawScore,
             confidence,
-            scoreBreakdown: {...detBreak, confidence},
-            verifiedBySources: true,
+            scoreBreakdown: breakdown,
+            verifiedBySources: isCrediblyVerifiedBySources(raw.sources),
           });
         }
         if (nimRanked.length > 0) {
+          nimRanked.sort((a, b) => b.matchScore - a.matchScore);
           finalResults = nimRanked;
           executiveSummary = nimRes.data.executiveSummary || executiveSummary;
           if (nimRes.data.crossCheckNotes?.length) {
             crossCheckNotes = nimRes.data.crossCheckNotes;
           }
           aiProviderUsed = nimRes.providerLabel;
+          rankingStageSuccess = true;
           fallbackUsed = false;
           fallbackReason = undefined;
           nimErrorType = undefined;
@@ -848,20 +949,30 @@ Candidates: ${JSON.stringify(compact)}`,
       ).bind(res.matchScore, res.rationale, JSON.stringify(res.fitFactors), idx + 1, candidateId, workspaceId);
     }).filter((s): s is NonNullable<typeof s> => s !== null);
 
+    const diagnostics: AiDiagnostics = {
+      configuredModel: nim.modelName,
+      activeProvider: aiProviderUsed,
+      nimConfigured: nim.isConfigured,
+      nimStatusCategory,
+      nimLatencyMs,
+      serperConfigured: runtimeCfg.serper.configured,
+      serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'ok' : 'unconfigured'),
+      serperLatencyMs: serperStatus?.latencyMs,
+      analysisStageSuccess: Boolean(savedPlan.nimAnalysisOk),
+      rankingStageSuccess,
+      configSource: runtimeCfg.nim.source,
+      fallbackUsed,
+      fallbackReason,
+      nimErrorType,
+      toolsInvoked: [],
+    };
+
     const synthesis = {
       executiveSummary,
       aiProviderUsed,
       fallbackUsed,
       fallbackReason,
-      diagnostics: {
-        configuredModel: nim.modelName,
-        activeProvider: aiProviderUsed,
-        nimConfigured: nim.isConfigured,
-        fallbackUsed,
-        fallbackReason,
-        nimErrorType,
-        toolsInvoked: [],
-      },
+      diagnostics,
       crossCheckNotes,
     };
 

@@ -1,4 +1,13 @@
+import type {ProviderStatusCategory} from '../shared/types';
+import {
+  DEFAULT_NIM_MODEL,
+  resolveRuntimeConfig,
+  sanitizeDiagnosticDetail,
+  type ConfigSourceLayer,
+} from './config';
 import type {RequestBudget, WorkerEnv} from './env';
+
+export {DEFAULT_NIM_MODEL};
 
 export interface NimConfig {
   apiKey: string;
@@ -7,10 +16,12 @@ export interface NimConfig {
   timeoutMs: number;
   temperature: number;
   maxTokens: number;
+  source: ConfigSourceLayer;
 }
 
 export type NimErrorType =
   | 'unconfigured'
+  | 'unauthorized'
   | 'budget_exhausted'
   | 'rate_limited'
   | 'timeout'
@@ -22,7 +33,10 @@ export interface NimCallResult<T> {
   data: T | null;
   providerLabel: string;
   errorType?: NimErrorType;
+  statusCategory?: ProviderStatusCategory;
   errorMessage?: string;
+  httpStatus?: number;
+  latencyMs?: number;
   toolsInvoked?: string[];
 }
 
@@ -37,23 +51,39 @@ export interface NimToolDefinition {
 
 export type NimToolExecutor = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 
-export const DEFAULT_NIM_MODEL = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
-
-export function getNimConfig(env: WorkerEnv): NimConfig | null {
-  const apiKey = (env.NVIDIA_NIM_API_KEY || '').trim();
-  if (!apiKey || apiKey === 'MY_NVIDIA_NIM_API_KEY') {
+export function getNimConfig(env: Partial<WorkerEnv> | undefined): NimConfig | null {
+  const cfg = resolveRuntimeConfig(env);
+  if (!cfg.nim.configured) {
     return null;
   }
-  const baseUrl = (env.NVIDIA_NIM_BASE_URL || 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, '');
-  const model = (env.NVIDIA_NIM_MODEL || DEFAULT_NIM_MODEL).trim();
   return {
-    apiKey,
-    baseUrl,
-    model,
+    apiKey: cfg.nim.apiKey,
+    baseUrl: cfg.nim.baseUrl,
+    model: cfg.nim.model,
     timeoutMs: 28000,
     temperature: 0.25,
-    maxTokens: 4096,
+    maxTokens: 16384,
+    source: cfg.nim.source,
   };
+}
+
+function errorTypeToStatusCategory(errType: NimErrorType): ProviderStatusCategory {
+  switch (errType) {
+    case 'unconfigured':
+      return 'unconfigured';
+    case 'unauthorized':
+      return 'unauthorized';
+    case 'rate_limited':
+      return 'rate_limited';
+    case 'timeout':
+      return 'timeout';
+    case 'budget_exhausted':
+      return 'budget_skipped';
+    case 'invalid_response':
+      return 'invalid_response';
+    default:
+      return 'unreachable';
+  }
 }
 
 function extractJsonObject(rawText: string): string | null {
@@ -88,8 +118,10 @@ interface ChatCompletionPayload {
 
 export class NimClient {
   private readonly config: NimConfig | null;
+  private readonly rawEnv: Partial<WorkerEnv> | undefined;
 
-  constructor(env: WorkerEnv) {
+  constructor(env: Partial<WorkerEnv> | undefined) {
+    this.rawEnv = env;
     this.config = getNimConfig(env);
   }
 
@@ -98,19 +130,35 @@ export class NimClient {
   }
 
   get modelName(): string {
-    return this.config?.model || DEFAULT_NIM_MODEL;
+    return this.config?.model || resolveRuntimeConfig(this.rawEnv).nim.model;
+  }
+
+  get configSource(): ConfigSourceLayer {
+    return this.config?.source || 'unset';
   }
 
   private async postCompletion(
     bodyObj: Record<string, unknown>,
     budget: RequestBudget,
     timeoutMs: number,
-  ): Promise<{ok: true; payload: ChatCompletionPayload} | {ok: false; errorType: NimErrorType; errorMessage: string}> {
+  ): Promise<
+    | {ok: true; payload: ChatCompletionPayload; latencyMs: number; httpStatus: number}
+    | {
+        ok: false;
+        errorType: NimErrorType;
+        statusCategory: ProviderStatusCategory;
+        errorMessage: string;
+        httpStatus?: number;
+        latencyMs: number;
+      }
+  > {
     if (!this.config) {
       return {
         ok: false,
         errorType: 'unconfigured',
-        errorMessage: 'NVIDIA_NIM_API_KEY is not configured in Worker secrets.',
+        statusCategory: 'unconfigured',
+        errorMessage: 'NVIDIA_NIM_API_KEY is not visible to the server runtime.',
+        latencyMs: 0,
       };
     }
 
@@ -123,10 +171,13 @@ export class NimClient {
         return {
           ok: false,
           errorType: 'budget_exhausted',
+          statusCategory: 'budget_skipped',
           errorMessage: 'Worker subrequest budget exhausted before NIM call.',
+          latencyMs: 0,
         };
       }
 
+      const started = Date.now();
       const response = await budget.runFetch(
         endpoint,
         {
@@ -139,12 +190,26 @@ export class NimClient {
         },
         timeoutMs,
       );
+      const latencyMs = Date.now() - started;
 
       if (!response) {
         return {
           ok: false,
           errorType: 'timeout',
+          statusCategory: 'timeout',
           errorMessage: 'NVIDIA NIM request timed out or failed network fetch.',
+          latencyMs,
+        };
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        return {
+          ok: false,
+          errorType: 'unauthorized',
+          statusCategory: 'unauthorized',
+          errorMessage: `NVIDIA NIM rejected API credentials (HTTP ${response.status}).`,
+          httpStatus: response.status,
+          latencyMs,
         };
       }
 
@@ -156,7 +221,10 @@ export class NimClient {
         return {
           ok: false,
           errorType: 'rate_limited',
+          statusCategory: 'rate_limited',
           errorMessage: 'NVIDIA NIM rate limit reached (HTTP 429).',
+          httpStatus: 429,
+          latencyMs,
         };
       }
 
@@ -168,7 +236,10 @@ export class NimClient {
         return {
           ok: false,
           errorType: 'unavailable',
+          statusCategory: 'server_error',
           errorMessage: `NVIDIA NIM server error (HTTP ${response.status}).`,
+          httpStatus: response.status,
+          latencyMs,
         };
       }
 
@@ -176,25 +247,33 @@ export class NimClient {
         let detail = `HTTP ${response.status}`;
         try {
           const errText = await response.text();
-          if (errText) detail = `${detail}: ${errText.slice(0, 140)}`;
+          if (errText) {
+            detail = `${detail}: ${sanitizeDiagnosticDetail(errText, this.rawEnv).slice(0, 140)}`;
+          }
         } catch {
           // ignore
         }
         return {
           ok: false,
           errorType: 'unavailable',
-          errorMessage: `NVIDIA NIM unavailable (${detail}).`,
+          statusCategory: 'unreachable',
+          errorMessage: `NVIDIA NIM request failed (${detail}).`,
+          httpStatus: response.status,
+          latencyMs,
         };
       }
 
       try {
         const payload = (await response.json()) as ChatCompletionPayload;
-        return {ok: true, payload};
+        return {ok: true, payload, latencyMs, httpStatus: response.status};
       } catch {
         return {
           ok: false,
           errorType: 'invalid_response',
+          statusCategory: 'invalid_response',
           errorMessage: 'NVIDIA NIM returned malformed JSON payload.',
+          httpStatus: response.status,
+          latencyMs,
         };
       }
     }
@@ -202,7 +281,9 @@ export class NimClient {
     return {
       ok: false,
       errorType: 'unavailable',
+      statusCategory: 'unreachable',
       errorMessage: 'NVIDIA NIM request failed after retries.',
+      latencyMs: 0,
     };
   }
 
@@ -218,7 +299,8 @@ export class NimClient {
         data: null,
         providerLabel: 'deterministic-metadata-fallback',
         errorType: 'unconfigured',
-        errorMessage: 'NVIDIA_NIM_API_KEY is not configured in Worker secrets.',
+        statusCategory: 'unconfigured',
+        errorMessage: 'NVIDIA_NIM_API_KEY is not visible to the server runtime.',
       };
     }
 
@@ -246,7 +328,10 @@ export class NimClient {
         data: null,
         providerLabel: 'deterministic-metadata-fallback',
         errorType: res.errorType,
+        statusCategory: res.statusCategory,
         errorMessage: res.errorMessage,
+        httpStatus: res.httpStatus,
+        latencyMs: res.latencyMs,
       };
     }
 
@@ -258,7 +343,10 @@ export class NimClient {
         data: null,
         providerLabel: 'deterministic-metadata-fallback',
         errorType: 'invalid_response',
+        statusCategory: 'invalid_response',
         errorMessage: 'NIM returned empty message content.',
+        httpStatus: res.httpStatus,
+        latencyMs: res.latencyMs,
       };
     }
 
@@ -269,7 +357,10 @@ export class NimClient {
         data: null,
         providerLabel: 'deterministic-metadata-fallback',
         errorType: 'invalid_response',
+        statusCategory: 'invalid_response',
         errorMessage: 'NIM output did not contain a valid JSON object.',
+        httpStatus: res.httpStatus,
+        latencyMs: res.latencyMs,
       };
     }
 
@@ -279,6 +370,9 @@ export class NimClient {
         ok: true,
         data: parsed,
         providerLabel: `nvidia-nim:${this.config.model}`,
+        statusCategory: 'ok',
+        httpStatus: res.httpStatus,
+        latencyMs: res.latencyMs,
       };
     } catch {
       return {
@@ -286,13 +380,16 @@ export class NimClient {
         data: null,
         providerLabel: 'deterministic-metadata-fallback',
         errorType: 'invalid_response',
+        statusCategory: 'invalid_response',
         errorMessage: 'NIM JSON output could not be parsed.',
+        httpStatus: res.httpStatus,
+        latencyMs: res.latencyMs,
       };
     }
   }
 
   /**
-   * Executes a bounded OpenAI-compatible tool-calling loop with Nemotron 3 Omni.
+   * Executes a bounded OpenAI-compatible tool-calling loop with Nemotron.
    * Respects Cloudflare Worker subrequest budgets and returns all invoked tool names.
    */
   async completeWithTools<T>(
@@ -309,7 +406,8 @@ export class NimClient {
         data: null,
         providerLabel: 'deterministic-metadata-fallback',
         errorType: 'unconfigured',
-        errorMessage: 'NVIDIA_NIM_API_KEY is not configured in Worker secrets.',
+        statusCategory: 'unconfigured',
+        errorMessage: 'NVIDIA_NIM_API_KEY is not visible to the server runtime.',
         toolsInvoked: [],
       };
     }
@@ -319,7 +417,8 @@ export class NimClient {
       {role: 'user', content: userPrompt},
     ];
     const toolsInvoked: string[] = [];
-    const maxRounds = options.maxRounds ?? 1;
+    const maxRounds = options.maxRounds ?? 3;
+    let totalLatencyMs = 0;
 
     for (let round = 0; round <= maxRounds; round += 1) {
       const includeTools = round < maxRounds && tools.length > 0;
@@ -341,13 +440,18 @@ export class NimClient {
       }
 
       const res = await this.postCompletion(body, budget, options.timeoutMs ?? this.config.timeoutMs);
+      totalLatencyMs += res.latencyMs;
+
       if (!res.ok) {
         return {
           ok: false,
           data: null,
           providerLabel: 'deterministic-metadata-fallback',
           errorType: res.errorType,
+          statusCategory: errorTypeToStatusCategory(res.errorType),
           errorMessage: res.errorMessage,
+          httpStatus: res.httpStatus,
+          latencyMs: totalLatencyMs,
           toolsInvoked,
         };
       }
@@ -362,7 +466,7 @@ export class NimClient {
           tool_calls: toolCalls,
         });
 
-        for (const call of toolCalls.slice(0, 6)) {
+        for (const call of toolCalls.slice(0, 8)) {
           const toolName = call.function.name;
           let parsedArgs: Record<string, unknown> = {};
           try {
@@ -381,7 +485,7 @@ export class NimClient {
             role: 'tool',
             tool_call_id: call.id,
             name: toolName,
-            content: JSON.stringify(toolResult).slice(0, 3500),
+            content: JSON.stringify(toolResult).slice(0, 32000),
           });
         }
         continue;
@@ -395,7 +499,10 @@ export class NimClient {
           data: null,
           providerLabel: 'deterministic-metadata-fallback',
           errorType: 'invalid_response',
+          statusCategory: 'invalid_response',
           errorMessage: 'NIM tool-agent final reply did not contain valid JSON.',
+          httpStatus: res.httpStatus,
+          latencyMs: totalLatencyMs,
           toolsInvoked,
         };
       }
@@ -406,6 +513,9 @@ export class NimClient {
           ok: true,
           data: parsed,
           providerLabel: `nvidia-nim:${this.config.model}`,
+          statusCategory: 'ok',
+          httpStatus: res.httpStatus,
+          latencyMs: totalLatencyMs,
           toolsInvoked,
         };
       } catch {
@@ -414,7 +524,10 @@ export class NimClient {
           data: null,
           providerLabel: 'deterministic-metadata-fallback',
           errorType: 'invalid_response',
+          statusCategory: 'invalid_response',
           errorMessage: 'NIM tool-agent returned unparseable JSON.',
+          httpStatus: res.httpStatus,
+          latencyMs: totalLatencyMs,
           toolsInvoked,
         };
       }
@@ -425,7 +538,9 @@ export class NimClient {
       data: null,
       providerLabel: 'deterministic-metadata-fallback',
       errorType: 'invalid_response',
+      statusCategory: 'invalid_response',
       errorMessage: 'NIM tool loop completed without returning final JSON.',
+      latencyMs: totalLatencyMs,
       toolsInvoked,
     };
   }

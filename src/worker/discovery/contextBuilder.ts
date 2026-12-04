@@ -3,8 +3,10 @@ import type {
   DiscoveredTitle,
   DiscoveryFilters,
   InterpretedIntent,
+  MatchScoreBreakdown,
   TemporaryOverrides,
 } from '../../shared/types';
+import {isCrediblyVerifiedBySources, validateWatchableCandidate} from '../sources/candidateValidator';
 import type {RawCandidate} from '../sources/types';
 
 export interface WorkspaceDiscoveryContext {
@@ -28,7 +30,7 @@ export async function loadWorkspaceDiscoveryContext(
       .prepare(
         `SELECT dimension, value, weight FROM taste_signals
          WHERE workspace_id = ? AND forgotten = 0
-         ORDER BY ABS(weight) DESC LIMIT 40`,
+         ORDER BY ABS(weight) DESC LIMIT 100`,
       )
       .bind(workspaceId)
       .all<{dimension: string; value: string; weight: number}>(),
@@ -39,7 +41,7 @@ export async function loadWorkspaceDiscoveryContext(
     db
       .prepare(
         `SELECT item_key, title, watched, sentiment, is_hidden, is_favorite, rating
-         FROM library_items WHERE workspace_id = ? LIMIT 250`,
+         FROM library_items WHERE workspace_id = ? LIMIT 500`,
       )
       .bind(workspaceId)
       .all<{
@@ -102,7 +104,7 @@ export async function loadWorkspaceDiscoveryContext(
     hiddenItemKeys,
     watchedItemKeys,
     dislikedTitles,
-    likedTitles: likedTitles.slice(0, 12),
+    likedTitles: likedTitles.slice(0, 40),
   };
 }
 
@@ -215,6 +217,7 @@ export function deterministicInterpretPrompt(
     'i', 'want', 'something', 'find', 'me', 'a', 'an', 'the', 'with', 'and', 'or', 'that', 'will',
     'to', 'like', 'similar', 'about', 'for', 'show', 'really', 'very', 'more', 'without', 'being',
     'main', 'plot', 'have', 'probably', 'never', 'heard', 'of', 'watch', 'worth', 'watching', 'anything',
+    'but', 'style', 'atmosphere', 'vibe', 'vibes', 'movies', 'shows', 'series', 'films', 'movie', 'film',
   ]);
 
   const avoid: string[] = [];
@@ -229,6 +232,7 @@ export function deterministicInterpretPrompt(
   const moodTokens = [
     'dark', 'funny', 'clever', 'eerie', 'mystery', 'cozy', 'bleak', 'surreal', 'unsettling',
     'whimsical', 'tense', 'melancholic', 'absurd', 'contemplative', 'satirical', 'warm', 'gritty',
+    'mature', 'grounded', 'noir',
   ].filter((t) => lower.includes(t) || (overrides.temporaryMood || '').toLowerCase().includes(t));
 
   const obscurityTarget =
@@ -239,7 +243,7 @@ export function deterministicInterpretPrompt(
       : 'any');
 
   const keywords = lower
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 2 && !stopWords.has(w))
     .slice(0, 7);
@@ -275,8 +279,113 @@ export function deterministicInterpretPrompt(
   };
 }
 
-import type {MatchScoreBreakdown} from '../../shared/types';
-import {validateWatchableCandidate} from '../sources/candidateValidator';
+export interface SimilarityScoringCues {
+  premiseTerms?: string[];
+  genres?: string[];
+  partiallySharedGenres?: string[];
+  narrativeTerms?: string[];
+  characterTerms?: string[];
+  moodTerms?: string[];
+  anchorTitles?: string[];
+}
+
+const GENERIC_WEAK_TOKENS = new Set([
+  'lone', 'star', 'story', 'stories', 'series', 'film', 'films', 'movie', 'movies', 'show', 'shows',
+  'television', 'local', 'larger', 'drawn', 'tightly', 'shared', 'narrative', 'character', 'characters',
+  'person', 'people', 'solver', 'problem', 'world', 'life', 'time', 'great', 'good', 'best', 'young',
+  'human', 'driven', 'based', 'style', 'elements', 'threads', 'thread', 'between', 'through', 'against',
+  'around', 'into', 'with', 'from', 'that', 'this', 'more', 'mature', 'classic', 'modern', 'something',
+]);
+
+const BROAD_GENRE_TOKENS = new Set([
+  'action', 'crime', 'drama', 'mystery', 'thriller', 'suspense', 'adventure', 'comedy', 'horror',
+  'sci-fi', 'science fiction', 'fantasy', 'animation', 'animated', 'documentary', 'romance',
+  'western', 'police', 'detective',
+]);
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildAnchorTokenSet(anchorTitles: string[]): Set<string> {
+  const tokens = new Set<string>();
+  for (const title of anchorTitles) {
+    for (const part of title.toLowerCase().split(/[^a-z0-9]+/)) {
+      if (part.length >= 3) {
+        tokens.add(part);
+      }
+    }
+  }
+  return tokens;
+}
+
+function phraseMatchesText(phrase: string, textBlob: string, anchorTokens: Set<string>): 'exact' | 'concept' | 'none' {
+  const clean = phrase.trim().toLowerCase();
+  if (clean.length < 3) return 'none';
+
+  // Exact multi-word or hyphenated phrase match (with word boundaries)
+  const boundaryRe = new RegExp(`\\b${escapeRegExp(clean).replace(/\s+/g, '[\\s-]+')}\\b`, 'i');
+  if (boundaryRe.test(textBlob)) {
+    // Reject single generic tokens or anchor title words when passed as standalone terms
+    if (!clean.includes(' ') && !clean.includes('-')) {
+      if (anchorTokens.has(clean) || GENERIC_WEAK_TOKENS.has(clean)) {
+        return 'none';
+      }
+    }
+    return 'exact';
+  }
+
+  // Multi-word phrase: require at least 2 meaningful domain tokens to co-occur in the text
+  const subTokens = clean
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4 && !GENERIC_WEAK_TOKENS.has(w) && !anchorTokens.has(w));
+  if (subTokens.length >= 2) {
+    let matched = 0;
+    for (const tok of subTokens) {
+      if (new RegExp(`\\b${escapeRegExp(tok)}`, 'i').test(textBlob)) {
+        matched += 1;
+      }
+    }
+    const threshold = subTokens.length === 2 ? 2 : Math.max(2, Math.ceil(subTokens.length * 0.6));
+    if (matched >= threshold) {
+      return 'concept';
+    }
+  }
+
+  return 'none';
+}
+
+function scoreConceptPool(
+  terms: string[],
+  textBlob: string,
+  anchorTokens: Set<string>,
+  options: {exactWeight: number; conceptWeight: number; maxScore: number; ignoreBroadGenres?: boolean},
+): {score: number; hits: number} {
+  const seen = new Set<string>();
+  let total = 0;
+  let hits = 0;
+
+  for (const rawTerm of terms) {
+    const clean = rawTerm.trim().toLowerCase();
+    if (!clean || clean.length < 3 || seen.has(clean)) continue;
+    seen.add(clean);
+
+    if (options.ignoreBroadGenres && BROAD_GENRE_TOKENS.has(clean)) {
+      continue;
+    }
+
+    const match = phraseMatchesText(clean, textBlob, anchorTokens);
+    if (match === 'exact') {
+      total += options.exactWeight;
+      hits += 1;
+    } else if (match === 'concept') {
+      total += options.conceptWeight;
+      hits += 1;
+    }
+  }
+
+  return {score: Math.min(options.maxScore, total), hits};
+}
 
 export function computeEvidenceScore(
   c: RawCandidate,
@@ -285,86 +394,122 @@ export function computeEvidenceScore(
   ctx: WorkspaceDiscoveryContext,
   filters: DiscoveryFilters,
   modeBoost: 'balanced' | 'obscurity' | 'mood' | 'serendipity' = 'balanced',
-  similarityCues: {
-    premiseTerms?: string[];
-    genres?: string[];
-    narrativeTerms?: string[];
-    characterTerms?: string[];
-    moodTerms?: string[];
-  } = {},
+  similarityCues: SimilarityScoringCues = {},
+  overrides?: TemporaryOverrides,
 ): MatchScoreBreakdown {
   const titleLower = c.title.toLowerCase();
   const descLower = (c.description || '').toLowerCase();
   const genreBlob = c.genres.join(' ').toLowerCase();
   const themeBlob = c.themes.join(' ').toLowerCase();
-  const fullBlob = `${titleLower} ${descLower} ${genreBlob} ${themeBlob} ${(c.creators || '').toLowerCase()}`;
+  const moodBlob = c.moods.join(' ').toLowerCase();
+  const creatorLower = (c.creators || '').toLowerCase();
+  const fullBlob = `${titleLower} ${descLower} ${genreBlob} ${themeBlob} ${moodBlob} ${creatorLower}`;
 
-  const stopWords = new Set(['and', 'the', 'for', 'with', 'similar', 'like', 'movies', 'shows', 'series', 'something']);
-  const baseQueryTerms = query
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 3 && !stopWords.has(t));
+  const anchorList = [...(similarityCues.anchorTitles || []), ...(intent.anchorTitles || [])];
+  const anchorTokens = buildAnchorTokenSet(anchorList);
 
-  // 1. Premise Similarity (0..25)
-  const premisePool = [...new Set([...(similarityCues.premiseTerms || []), ...intent.themes, ...baseQueryTerms])];
-  let premiseHits = 0;
-  for (const term of premisePool) {
-    if (term.length >= 3 && fullBlob.includes(term.toLowerCase())) {
-      premiseHits += 1;
-    }
-  }
-  const premiseSimilarity = Math.min(25, premiseHits * 6);
+  const hasExplicitSimilarityCues = Boolean(
+    (similarityCues.premiseTerms && similarityCues.premiseTerms.length > 0) ||
+      (similarityCues.characterTerms && similarityCues.characterTerms.length > 0) ||
+      (similarityCues.narrativeTerms && similarityCues.narrativeTerms.length > 0),
+  );
+
+  // Only include free-form query tokens in general non-Similar-To modes (never leak reference titles)
+  const stopWords = new Set([
+    'and', 'the', 'for', 'with', 'similar', 'like', 'movies', 'shows', 'series', 'something',
+    'find', 'want', 'more', 'mature', 'less', 'about', 'from', 'that', 'this', 'film', 'films',
+  ]);
+  const nonAnchorQueryTerms = hasExplicitSimilarityCues
+    ? []
+    : query
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 4 && !stopWords.has(t) && !anchorTokens.has(t) && !GENERIC_WEAK_TOKENS.has(t));
+
+  // 1. Premise Similarity (0..25) — phrase & concept based, ignoring broad genres so genres aren't double-counted
+  const premisePool = [...new Set([...(similarityCues.premiseTerms || []), ...intent.themes, ...nonAnchorQueryTerms])];
+  const premiseEval = scoreConceptPool(premisePool, `${descLower} ${themeBlob}`, anchorTokens, {
+    exactWeight: 7,
+    conceptWeight: 5,
+    maxScore: 25,
+    ignoreBroadGenres: true,
+  });
+  // Allow title-only cue hits at half strength when description is short
+  const titlePremiseEval =
+    premiseEval.score === 0 && descLower.length < 40
+      ? scoreConceptPool(premisePool, titleLower, anchorTokens, {
+          exactWeight: 4,
+          conceptWeight: 3,
+          maxScore: 10,
+          ignoreBroadGenres: true,
+        })
+      : {score: 0, hits: 0};
+  const premiseSimilarity = Math.min(25, premiseEval.score + titlePremiseEval.score);
 
   // 2. Genre Alignment (0..20)
-  const targetGenres = [...new Set([...(similarityCues.genres || []), ...intent.genres, ...(filters.genre ? [filters.genre] : [])])];
-  let genreHits = 0;
-  for (const g of targetGenres) {
+  // Core shared genres count full; partially shared genres count half
+  const coreGenres = [...new Set([...(similarityCues.genres || []), ...intent.genres, ...(filters.genre ? [filters.genre] : [])])];
+  const partialGenres = (similarityCues.partiallySharedGenres || []).filter(
+    (g) => !coreGenres.some((cg) => cg.toLowerCase() === g.toLowerCase()),
+  );
+  let genreScore = 0;
+  for (const g of coreGenres) {
     const clean = g.trim().toLowerCase();
-    if (clean.length >= 3 && (genreBlob.includes(clean) || fullBlob.includes(clean))) {
-      genreHits += 1;
+    if (clean.length >= 3 && new RegExp(`\\b${escapeRegExp(clean)}\\b`, 'i').test(`${genreBlob} ${descLower}`)) {
+      genreScore += 7;
     }
   }
-  const genreAlignment = Math.min(20, genreHits * 8);
+  for (const g of partialGenres) {
+    const clean = g.trim().toLowerCase();
+    if (clean.length >= 3 && new RegExp(`\\b${escapeRegExp(clean)}\\b`, 'i').test(`${genreBlob} ${descLower}`)) {
+      genreScore += 3;
+    }
+  }
+  const genreAlignment = Math.min(20, genreScore);
 
-  // 3. Narrative & Format Similarity (0..20)
+  // 3. Narrative & Format Similarity (0..20) — zero free bonus just for category matching
   const narrativePool = [...new Set([...(similarityCues.narrativeTerms || []), ...intent.narrativeStyle])];
-  let narrativeHits = 0;
-  for (const n of narrativePool) {
-    if (n.length >= 3 && fullBlob.includes(n.toLowerCase())) {
-      narrativeHits += 1;
-    }
-  }
-  let narrativeSimilarity = Math.min(16, narrativeHits * 6);
-  if (filters.category !== 'everything' && filters.category !== 'other' && c.categoryHint === filters.category) {
-    narrativeSimilarity = Math.min(20, narrativeSimilarity + 6);
-  } else if (c.categoryHint !== 'unknown') {
-    narrativeSimilarity = Math.min(20, narrativeSimilarity + 2);
-  }
+  const narrativeEval = scoreConceptPool(narrativePool, `${descLower} ${themeBlob}`, anchorTokens, {
+    exactWeight: 7,
+    conceptWeight: 5,
+    maxScore: 20,
+    ignoreBroadGenres: true,
+  });
+  const narrativeSimilarity = narrativeEval.score;
 
   // 4. Character Archetypes & Dynamics (0..15)
   const charPool = [...new Set([...(similarityCues.characterTerms || []), ...intent.characterArchetypes])];
-  let charHits = 0;
-  for (const ch of charPool) {
-    if (ch.length >= 3 && fullBlob.includes(ch.toLowerCase())) {
-      charHits += 1;
-    }
-  }
-  const characterSimilarity = Math.min(15, charHits * 6);
+  const charEval = scoreConceptPool(charPool, `${descLower} ${themeBlob}`, anchorTokens, {
+    exactWeight: 7,
+    conceptWeight: 5,
+    maxScore: 15,
+    ignoreBroadGenres: true,
+  });
+  const characterSimilarity = charEval.score;
 
   // 5. Mood & Atmosphere (0..15)
-  const moodPool = [...new Set([...(similarityCues.moodTerms || []), ...intent.moods, ...(filters.mood ? [filters.mood] : [])])];
-  let moodHits = 0;
-  for (const m of moodPool) {
-    if (m.length >= 3 && fullBlob.includes(m.toLowerCase())) {
-      moodHits += 1;
-    }
-  }
-  let moodAtmosphere = Math.min(15, moodHits * 6);
-  if (modeBoost === 'obscurity' && c.popularityHint === 'obscure_deep_cut') {
-    moodAtmosphere = Math.min(15, moodAtmosphere + 5);
+  const moodPool = [
+    ...new Set([
+      ...(similarityCues.moodTerms || []),
+      ...intent.moods,
+      ...(filters.mood ? [filters.mood] : []),
+      ...(overrides?.temporaryMood ? [overrides.temporaryMood] : []),
+    ]),
+  ];
+  const moodEval = scoreConceptPool(moodPool, `${descLower} ${moodBlob} ${themeBlob}`, anchorTokens, {
+    exactWeight: 6,
+    conceptWeight: 4,
+    maxScore: 15,
+    ignoreBroadGenres: true,
+  });
+  let moodAtmosphere = moodEval.score;
+  if (modeBoost === 'obscurity' && c.popularityHint === 'obscure_deep_cut' && (premiseSimilarity > 0 || genreAlignment > 0)) {
+    moodAtmosphere = Math.min(15, moodAtmosphere + 3);
+  } else if (modeBoost === 'mood' && c.moods.some((m) => moodPool.some((mp) => mp.toLowerCase() === m.toLowerCase()))) {
+    moodAtmosphere = Math.min(15, moodAtmosphere + 3);
   }
 
-  // 6. User Preferences (-15..+10)
+  // 6. User Preferences (-15..+10) — excluded from semantic evidenceDimensions!
   let userPreferences = 0;
   for (const sig of ctx.positiveSignals) {
     if (fullBlob.includes(sig.value.toLowerCase())) {
@@ -381,43 +526,78 @@ export function computeEvidenceScore(
   }
   userPreferences = Math.max(-15, Math.min(10, Math.round(userPreferences)));
 
+  // Safeguard: superficial genre-only or single-dimension matches must stay low-confidence (< 34)
+  let cappedPremise = premiseSimilarity;
+  let cappedGenre = genreAlignment;
+  let cappedMood = moodAtmosphere;
+  let cappedNarrative = narrativeSimilarity;
+  let cappedChar = characterSimilarity;
+  let cappedUserPref = userPreferences;
+
   const evidenceDimensions = [
-    premiseSimilarity > 0,
-    genreAlignment > 0,
-    narrativeSimilarity > 4,
-    characterSimilarity > 0,
-    moodAtmosphere > 0,
+    cappedPremise > 0,
+    cappedGenre > 0,
+    cappedNarrative > 0,
+    cappedChar > 0,
+    cappedMood > 0,
   ].filter(Boolean).length;
+
+  if (evidenceDimensions <= 1) {
+    cappedPremise = Math.min(cappedPremise, 20);
+    cappedGenre = Math.min(cappedGenre, 18);
+    cappedNarrative = Math.min(cappedNarrative, 18);
+    cappedUserPref = cappedUserPref > 0 ? Math.min(cappedUserPref, 6) : cappedUserPref;
+  } else if (cappedPremise === 0 && cappedChar === 0 && cappedNarrative === 0) {
+    // Genre + mood only without premise, character, or structure alignment
+    cappedGenre = Math.min(cappedGenre, 16);
+    cappedMood = Math.min(cappedMood, 12);
+    cappedUserPref = cappedUserPref > 0 ? Math.min(cappedUserPref, 5) : cappedUserPref;
+  }
 
   const rawTotal = Math.max(
     0,
     Math.min(
       98,
-      Math.round(
-        premiseSimilarity + genreAlignment + narrativeSimilarity + characterSimilarity + moodAtmosphere + userPreferences,
-      ),
+      Math.round(cappedPremise + cappedGenre + cappedNarrative + cappedChar + cappedMood + cappedUserPref),
     ),
   );
 
   let confidence: MatchScoreBreakdown['confidence'] = 'insufficient';
-  if (rawTotal >= 60 && evidenceDimensions >= 3) {
+  if (rawTotal >= 58 && evidenceDimensions >= 3) {
     confidence = 'high';
   } else if (rawTotal >= 34 && evidenceDimensions >= 2) {
     confidence = 'medium';
-  } else if (rawTotal >= 18 && evidenceDimensions >= 1) {
+  } else if (rawTotal >= 14 && evidenceDimensions >= 1) {
     confidence = 'low';
   }
 
   return {
-    premiseSimilarity,
-    genreAlignment,
-    narrativeSimilarity,
-    characterSimilarity,
-    moodAtmosphere,
-    userPreferences,
+    premiseSimilarity: cappedPremise,
+    genreAlignment: cappedGenre,
+    narrativeSimilarity: cappedNarrative,
+    characterSimilarity: cappedChar,
+    moodAtmosphere: cappedMood,
+    userPreferences: cappedUserPref,
     confidence,
     evidenceCount: evidenceDimensions,
   };
+}
+
+export function sumMatchScoreBreakdown(b: MatchScoreBreakdown): number {
+  return Math.max(
+    0,
+    Math.min(
+      98,
+      Math.round(
+        b.premiseSimilarity +
+          b.genreAlignment +
+          b.narrativeSimilarity +
+          b.characterSimilarity +
+          b.moodAtmosphere +
+          b.userPreferences,
+      ),
+    ),
+  );
 }
 
 export function deterministicScoreAndFormat(
@@ -428,14 +608,7 @@ export function deterministicScoreAndFormat(
   filters: DiscoveryFilters,
   modeBoost: 'balanced' | 'obscurity' | 'mood' | 'serendipity' = 'balanced',
   limit = 8,
-  similarityCues: {
-    premiseTerms?: string[];
-    genres?: string[];
-    narrativeTerms?: string[];
-    characterTerms?: string[];
-    moodTerms?: string[];
-    anchorTitles?: string[];
-  } = {},
+  similarityCues: SimilarityScoringCues = {},
 ): DiscoveredTitle[] {
   const allowFranchises = /\b(franchise|cinematic universe|series of films)\b/i.test(query);
   const queryTerms = [
@@ -462,30 +635,18 @@ export function deterministicScoreAndFormat(
     };
 
     const breakdown = computeEvidenceScore(normalizedCandidate, query, intent, ctx, filters, modeBoost, similarityCues);
-    const total = Math.max(
-      0,
-      Math.min(
-        98,
-        breakdown.premiseSimilarity +
-          breakdown.genreAlignment +
-          breakdown.narrativeSimilarity +
-          breakdown.characterSimilarity +
-          breakdown.moodAtmosphere +
-          breakdown.userPreferences,
-      ),
-    );
+    const total = sumMatchScoreBreakdown(breakdown);
 
-    // Never return zero-evidence junk with inflated confidence
-    if (breakdown.confidence === 'insufficient' || total < 18) {
+    if (breakdown.confidence === 'insufficient' || total < 14) {
       continue;
     }
 
     const fitFactors: string[] = [];
     if (breakdown.premiseSimilarity >= 6) fitFactors.push(`Premise alignment (+${breakdown.premiseSimilarity})`);
-    if (breakdown.genreAlignment >= 8) fitFactors.push(`Genre match (+${breakdown.genreAlignment})`);
-    if (breakdown.narrativeSimilarity >= 6) fitFactors.push(`Narrative & format (+${breakdown.narrativeSimilarity})`);
-    if (breakdown.characterSimilarity >= 6) fitFactors.push(`Character archetype (+${breakdown.characterSimilarity})`);
-    if (breakdown.moodAtmosphere >= 6) fitFactors.push(`Mood & atmosphere (+${breakdown.moodAtmosphere})`);
+    if (breakdown.genreAlignment >= 6) fitFactors.push(`Genre alignment (+${breakdown.genreAlignment})`);
+    if (breakdown.narrativeSimilarity >= 5) fitFactors.push(`Narrative & format (+${breakdown.narrativeSimilarity})`);
+    if (breakdown.characterSimilarity >= 5) fitFactors.push(`Character archetype (+${breakdown.characterSimilarity})`);
+    if (breakdown.moodAtmosphere >= 5) fitFactors.push(`Mood & atmosphere (+${breakdown.moodAtmosphere})`);
     if (normalizedCandidate.sources.length >= 2) {
       fitFactors.push(`Corroborated across ${normalizedCandidate.sources.length} sources`);
     }
@@ -510,12 +671,12 @@ export function deterministicScoreAndFormat(
       creators: normalizedCandidate.creators ?? null,
       format: normalizedCandidate.format || 'unknown',
       genres: normalizedCandidate.genres,
-      moods: normalizedCandidate.moods.length ? normalizedCandidate.moods : intent.moods.slice(0, 3),
+      moods: normalizedCandidate.moods.length ? normalizedCandidate.moods : intent.moods.slice(0, 6),
       themes: normalizedCandidate.themes,
       summary: normalizedCandidate.description || 'Verified entry retrieved from external entertainment records.',
       rationale:
         fitFactors.length > 0
-          ? `Evidence-scored match (${breakdown.confidence} confidence): ${fitFactors.slice(0, 3).join(', ')}.`
+          ? `Evidence-scored match (${breakdown.confidence} confidence): ${fitFactors.slice(0, 6).join(', ')}.`
           : `Matched via ${normalizedCandidate.sources.map((s) => s.source).join(' & ')}.`,
       fitFactors,
       obscurityLabel,
@@ -526,7 +687,7 @@ export function deterministicScoreAndFormat(
       matchScore: total,
       confidence: breakdown.confidence,
       scoreBreakdown: breakdown,
-      verifiedBySources: normalizedCandidate.sources.some((s) => s.verified),
+      verifiedBySources: isCrediblyVerifiedBySources(normalizedCandidate.sources),
     });
   }
 

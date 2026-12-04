@@ -1,6 +1,6 @@
 {
   "name": "Reelmark",
-  "description": "AI-powered entertainment discovery and multi-stage research platform for finding anything worth watching.",
+  "description": "AI-powered entertainment discovery and multi-stage research platform powered by NVIDIA NIM, Serper, and multi-catalog verification.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }
