@@ -805,7 +805,8 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
           fitFactors?: string[];
         }>;
       }>(
-        `You are Reelmark's Deep Research lead analyst. Compare ONLY the verified candidates below and rank the best matches.
+        `You are Reelmark's Deep Research lead analyst. Compare only the candidate records below and rank the best matches.
+Some records may be unverified discovery leads. Prefer candidates with independently verified source evidence, but never describe a lead as verified or invent corroboration.
 NEVER invent titles, years, facts, or URLs not grounded in the candidate descriptions.
 Score each dimension honestly based ONLY on evidence in the candidate record:
 - premiseSimilarity (0..25)
@@ -855,6 +856,7 @@ Candidates: ${JSON.stringify(compact)}`,
           }
           seen.add(item.index);
           const raw = rankPool[item.index];
+          const candidateVerified = isCrediblyVerifiedBySources(raw.sources);
           const detBreak = computeEvidenceScore(raw, row.query, intent, ctx, filters, 'obscurity');
 
           const breakdown = constrainModelScoresToEvidence(
@@ -885,15 +887,20 @@ Candidates: ${JSON.stringify(compact)}`,
             moods: intent.moods.slice(0, 6),
             themes: raw.themes,
             summary: raw.description,
-            rationale: item.rationale || 'Strong multi-source match for your query.',
-            fitFactors: item.fitFactors?.slice(0, 8) || ['Multi-source verified'],
+            rationale:
+              item.rationale ||
+              (candidateVerified
+                ? 'Strong multi-source match for your query.'
+                : 'Discovery lead requiring independent source corroboration.'),
+            fitFactors: item.fitFactors?.slice(0, 8) ||
+              (candidateVerified ? ['Multi-source verified'] : ['Independent catalog corroboration still needed']),
             obscurityLabel: 'Deep Cut',
             posterUrl: raw.posterUrl ?? null,
             sources: raw.sources,
             matchScore: rawScore,
             confidence,
             scoreBreakdown: breakdown,
-            verifiedBySources: isCrediblyVerifiedBySources(raw.sources),
+            verifiedBySources: candidateVerified,
           });
         }
         if (nimRanked.length > 0) {
