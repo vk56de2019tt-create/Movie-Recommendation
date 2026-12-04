@@ -1,0 +1,735 @@
+import {ArrowRight, Loader2, Search, Sparkles} from 'lucide-react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {api} from './api/client';
+import {AccountSyncModal} from './components/AccountSyncModal';
+import {DeepResearchPanel} from './components/DeepResearchPanel';
+import {ExploreView} from './components/ExploreView';
+import {LibraryView, libraryItemToDiscovered} from './components/LibraryView';
+import {OptionalFiltersDrawer} from './components/OptionalFiltersDrawer';
+import {ResultCard} from './components/ResultCard';
+import {TasteAndSetupView} from './components/TasteAndSetupView';
+import {TopNav, type ActiveTab} from './components/TopNav';
+import {DEFAULT_CATEGORIES, DISCOVERY_MODE_META, EXAMPLE_PROMPTS} from './shared/categories';
+import type {
+  CategoryDefinition,
+  CustomCollection,
+  DiscoveredTitle,
+  DiscoveryFilters,
+  DiscoveryMode,
+  DiscoveryResponse,
+  DiscoveryRunSummary,
+  ExclusionRule,
+  LibraryItem,
+  ResearchSessionView,
+  TasteSignal,
+  TemporaryOverrides,
+  WorkspaceSessionInfo,
+} from './shared/types';
+
+const HERO_IMAGE = '/src/assets/images/hero_screening_room_1796412407998.jpg';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('discover');
+  const [workspace, setWorkspace] = useState<WorkspaceSessionInfo | null>(null);
+  const [categories, setCategories] = useState<CategoryDefinition[]>(DEFAULT_CATEGORIES);
+
+  // Discovery controls
+  const [mode, setMode] = useState<DiscoveryMode>('quick_picks');
+  const [query, setQuery] = useState('');
+  const [filters, setFilters] = useState<DiscoveryFilters>({category: 'everything'});
+  const [overrides, setOverrides] = useState<TemporaryOverrides>({});
+  const [filtersOpen, setFiltersOpen] = useState(false);
+
+  // Discovery outputs
+  const [loadingDiscovery, setLoadingDiscovery] = useState(false);
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+  const [discoveryResponse, setDiscoveryResponse] = useState<DiscoveryResponse | null>(null);
+
+  // Deep Research live state
+  const [researchSession, setResearchSession] = useState<ResearchSessionView | null>(null);
+  const [researchStepping, setResearchStepping] = useState(false);
+  const stopLoopRef = useRef(false);
+
+  // Personal library & taste profile state
+  const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
+  const [collections, setCollections] = useState<CustomCollection[]>([]);
+  const [history, setHistory] = useState<DiscoveryRunSummary[]>([]);
+  const [researchSessionsList, setResearchSessionsList] = useState<
+    Array<{
+      id: string;
+      status: string;
+      current_stage: number;
+      stage_label: string;
+      query: string;
+      category: string;
+      created_at: string;
+      updated_at: string;
+    }>
+  >([]);
+  const [tasteSignals, setTasteSignals] = useState<TasteSignal[]>([]);
+  const [forgottenCount, setForgottenCount] = useState(0);
+  const [exclusions, setExclusions] = useState<ExclusionRule[]>([]);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+
+  const refreshWorkspaceData = useCallback(async () => {
+    const [libRes, tasteRes] = await Promise.all([api.getLibrary(), api.getTasteProfile()]);
+    setLibraryItems(libRes.items);
+    setCollections(libRes.collections);
+    setHistory(libRes.history);
+    setResearchSessionsList(libRes.researchSessions);
+    setTasteSignals(tasteRes.signals);
+    setForgottenCount(tasteRes.forgottenCount);
+    setExclusions(tasteRes.exclusions);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [ws, catRes] = await Promise.all([api.initWorkspace(), api.getCategories()]);
+        if (cancelled) return;
+        setWorkspace(ws);
+        if (catRes.categories?.length) {
+          setCategories(catRes.categories);
+        }
+        await refreshWorkspaceData();
+      } catch (err) {
+        if (!cancelled) {
+          setDiscoveryError(err instanceof Error ? err.message : 'Unable to initialize workspace.');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshWorkspaceData]);
+
+  const libraryByKey = useMemo(() => {
+    const map = new Map<string, LibraryItem>();
+    for (const item of libraryItems) {
+      map.set(item.itemKey, item);
+    }
+    return map;
+  }, [libraryItems]);
+
+  const driveResearchToCompletion = useCallback(
+    async (initialSession: ResearchSessionView) => {
+      stopLoopRef.current = false;
+      setResearchSession(initialSession);
+      setResearchStepping(true);
+
+      let current = initialSession;
+      try {
+        while (current.status === 'in_progress' && current.currentStage < current.totalStages && !stopLoopRef.current) {
+          const next = await api.stepResearch(current.id);
+          if (stopLoopRef.current) {
+            setResearchSession(next);
+            break;
+          }
+          current = next;
+          setResearchSession(next);
+        }
+        await refreshWorkspaceData();
+      } catch (err) {
+        setDiscoveryError(err instanceof Error ? err.message : 'Deep Research encountered an error.');
+      } finally {
+        setResearchStepping(false);
+      }
+    },
+    [refreshWorkspaceData],
+  );
+
+  const handleRunDiscovery = async (
+    overrideMode?: DiscoveryMode,
+    overrideQuery?: string,
+    overrideCategory?: string,
+  ) => {
+    const activeMode = overrideMode || mode;
+    const activeQuery = overrideQuery !== undefined ? overrideQuery : query;
+    const activeFilters: DiscoveryFilters = overrideCategory
+      ? {...filters, category: overrideCategory}
+      : filters;
+
+    if (activeMode === 'explore') {
+      setActiveTab('explore');
+      return;
+    }
+
+    if (activeMode !== 'surprise_me' && !activeQuery.trim()) {
+      setDiscoveryError('Tell Reelmark what you are looking for in the search box above.');
+      return;
+    }
+
+    setDiscoveryError(null);
+    if (activeMode === 'deep_research') {
+      setDiscoveryResponse(null);
+      setLoadingDiscovery(true);
+      try {
+        const started = await api.startResearch({
+          query: activeQuery.trim(),
+          filters: activeFilters,
+          overrides,
+        });
+        setLoadingDiscovery(false);
+        await driveResearchToCompletion(started);
+      } catch (err) {
+        setLoadingDiscovery(false);
+        setDiscoveryError(err instanceof Error ? err.message : 'Unable to start Deep Research.');
+      }
+      return;
+    }
+
+    setResearchSession(null);
+    setLoadingDiscovery(true);
+    try {
+      const res = await api.discover({
+        mode: activeMode,
+        query: activeQuery.trim(),
+        filters: activeFilters,
+        overrides,
+      });
+      setDiscoveryResponse(res);
+      await refreshWorkspaceData();
+    } catch (err) {
+      setDiscoveryError(err instanceof Error ? err.message : 'Discovery failed.');
+    } finally {
+      setLoadingDiscovery(false);
+    }
+  };
+
+  const handleSaveUpdate = async (
+    item: DiscoveredTitle,
+    patch: {
+      inWatchlist?: boolean;
+      watched?: boolean;
+      isFavorite?: boolean;
+      sentiment?: 'like' | 'dislike' | null;
+      rating?: number | null;
+      notes?: string | null;
+      isHidden?: boolean;
+    },
+  ) => {
+    await api.saveLibraryItem({
+      itemKey: item.itemKey,
+      title: item.title,
+      category: item.category,
+      year: item.year,
+      runtimeMinutes: item.runtimeMinutes,
+      country: item.country,
+      language: item.language,
+      creators: item.creators,
+      summary: item.summary,
+      sourceUrl: item.sources[0]?.url || null,
+      sourceName: item.sources[0]?.source || null,
+      posterUrl: item.posterUrl,
+      metadata: {
+        genres: item.genres,
+        moods: item.moods,
+        themes: item.themes,
+        sources: item.sources,
+      },
+      ...patch,
+    });
+    await refreshWorkspaceData();
+  };
+
+  const handleToggleCollection = async (collectionId: string, item: DiscoveredTitle, isMember: boolean) => {
+    let libItem = libraryByKey.get(item.itemKey);
+    if (!libItem) {
+      await handleSaveUpdate(item, {inWatchlist: true});
+      const freshLib = await api.getLibrary();
+      setLibraryItems(freshLib.items);
+      setCollections(freshLib.collections);
+      libItem = freshLib.items.find((i) => i.itemKey === item.itemKey);
+    }
+    if (!libItem) return;
+    await api.toggleCollectionItem(collectionId, libItem.id, isMember ? 'remove' : 'add');
+    await refreshWorkspaceData();
+  };
+
+  const handleExcludeTitle = async (title: string) => {
+    await api.addExclusion('title', title, 'Hidden from recommendations');
+    await refreshWorkspaceData();
+  };
+
+  const handleExploreSimilar = (title: string) => {
+    setActiveTab('discover');
+    setMode('similar_to');
+    setQuery(title);
+    void handleRunDiscovery('similar_to', title);
+  };
+
+  const placeholderByMode: Record<DiscoveryMode, string> = {
+    quick_picks: 'Describe what you want to watch (mood, style, length, obscurity, or things to avoid)...',
+    deep_research: 'Ask for an exhaustive multi-source search (obscure web series, unusual docs, forgotten cartoons)...',
+    surprise_me: 'Optional twist (or leave blank for pure cross-category serendipity)...',
+    similar_to: 'Name 1–3 titles you loved and what you want kept or changed (e.g. "Gravity Falls, but more mature")...',
+    mood_finder: 'Describe the atmosphere, pacing, or emotional tone you want tonight...',
+    hidden_gems: 'Describe what kind of overlooked, indie, archival, or international gem you want to uncover...',
+    explore: 'Switch to Explore to browse curated threads without typing a query.',
+  };
+
+  const activeCategoryObj = categories.find((c) => c.slug === filters.category);
+
+  return (
+    <div className="min-h-screen bg-[#0E0F12] text-[#F3F1EC] flex flex-col">
+      <TopNav
+        activeTab={activeTab}
+        onSelectTab={(t) => setActiveTab(t)}
+        onOpenAccountModal={() => setAccountModalOpen(true)}
+        accountLabel={workspace?.user ? workspace.user.name : 'Account & Sync'}
+      />
+
+      <main className="flex-1">
+        {activeTab === 'discover' && (
+          <>
+            {/* Hero Screening Room Input Canvas */}
+            <section className="relative border-b border-white/10">
+              <div className="pointer-events-none absolute inset-0 overflow-hidden opacity-25">
+                <img
+                  src={HERO_IMAGE}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  className="h-full w-full object-cover"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                />
+                <div className="absolute inset-0 bg-gradient-to-b from-[#0E0F12]/55 via-[#0E0F12]/90 to-[#0E0F12]" />
+              </div>
+
+              <div className="relative mx-auto max-w-5xl px-6 py-12 space-y-7">
+                <div className="space-y-3 max-w-3xl">
+                  <h1 className="font-display text-3xl sm:text-5xl font-medium tracking-tight text-[#F3F1EC] text-balance leading-[1.12]">
+                    Find something worth watching, even when you don’t know what you’re looking for.
+                  </h1>
+                  <p className="text-sm sm:text-base text-[#9C9890] max-w-2xl leading-relaxed">
+                    Multi-source discovery across cinema, television, forgotten cartoons, unusual documentaries,
+                    independent shorts, and online creator series—verified against real records.
+                  </p>
+                </div>
+
+                {/* 7 Distinct Discovery Modes */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-white/10 bg-[#16181D]/90 p-1.5 backdrop-blur-sm">
+                    {DISCOVERY_MODE_META.map((m) => {
+                      const isActive = mode === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            if (m.id === 'explore') {
+                              setActiveTab('explore');
+                              return;
+                            }
+                            setMode(m.id);
+                          }}
+                          className={`rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            isActive
+                              ? 'bg-[#E5A93C] text-[#0E0F12] font-semibold'
+                              : 'text-[#9C9890] hover:text-[#F3F1EC]'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs text-[#9C9890]">
+                    {DISCOVERY_MODE_META.find((m) => m.id === mode)?.shortDesc}
+                  </p>
+                </div>
+
+                {/* Primary Natural-Language Input + Category Dropdown */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleRunDiscovery();
+                  }}
+                  className="rounded-xl border border-white/15 bg-[#16181D]/95 p-4 space-y-3"
+                >
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                    <div className="sm:w-64 shrink-0">
+                      <label htmlFor="category-select" className="sr-only">
+                        Content Category
+                      </label>
+                      <select
+                        id="category-select"
+                        value={filters.category}
+                        onChange={(e) => setFilters({...filters, category: e.target.value})}
+                        className="w-full rounded-lg border border-white/10 bg-[#0E0F12] px-3 py-2.5 text-xs font-medium text-[#F3F1EC] focus:border-[#E5A93C] focus:outline-none"
+                      >
+                        {categories.map((cat) => (
+                          <option key={cat.slug} value={cat.slug}>
+                            {cat.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {activeCategoryObj?.isCustom && (
+                      <input
+                        type="text"
+                        value={filters.customCategoryDetail || ''}
+                        onChange={(e) => setFilters({...filters, customCategoryDetail: e.target.value})}
+                        placeholder="Describe your custom format (e.g. Polish claymation, 90s VHS oddities)..."
+                        className="flex-1 rounded-lg border border-[#E5A93C]/40 bg-[#0E0F12] px-3 py-2.5 text-xs text-[#F3F1EC] placeholder:text-[#6B6860] focus:border-[#E5A93C] focus:outline-none"
+                      />
+                    )}
+                  </div>
+
+                  <div className="flex flex-col gap-3 sm:flex-row">
+                    <div className="relative flex-1">
+                      <Search className="pointer-events-none absolute top-3.5 left-3.5 h-4 w-4 text-[#9C9890]" />
+                      <textarea
+                        rows={2}
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            void handleRunDiscovery();
+                          }
+                        }}
+                        placeholder={placeholderByMode[mode]}
+                        className="w-full resize-none rounded-lg border border-white/10 bg-[#0E0F12] py-2.5 pr-4 pl-10 text-sm text-[#F3F1EC] placeholder:text-[#6B6860] focus:border-[#E5A93C] focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={loadingDiscovery || researchStepping}
+                      className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#E5A93C] px-6 py-3 text-sm font-semibold text-[#0E0F12] transition-colors hover:bg-[#ebb754] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {loadingDiscovery || researchStepping ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <ArrowRight className="h-4 w-4" />
+                      )}
+                      <span>
+                        {mode === 'deep_research'
+                          ? 'Start Deep Research'
+                          : mode === 'surprise_me'
+                            ? 'Surprise Me'
+                            : 'Discover'}
+                      </span>
+                    </button>
+                  </div>
+
+                  <OptionalFiltersDrawer
+                    open={filtersOpen}
+                    onToggleOpen={() => setFiltersOpen((v) => !v)}
+                    categories={categories}
+                    filters={filters}
+                    onChangeFilters={setFilters}
+                    overrides={overrides}
+                    onChangeOverrides={setOverrides}
+                  />
+                </form>
+
+                {/* Example Natural-Language Prompts */}
+                <div className="space-y-2">
+                  <div className="text-xs text-[#9C9890]">Try a nuanced request:</div>
+                  <div className="flex flex-wrap gap-2">
+                    {EXAMPLE_PROMPTS.map((ex, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => {
+                          setMode(ex.mode);
+                          setFilters((prev) => ({...prev, category: ex.category}));
+                          setQuery(ex.prompt);
+                          void handleRunDiscovery(ex.mode, ex.prompt, ex.category);
+                        }}
+                        className="rounded-lg border border-white/10 bg-[#16181D]/80 px-3 py-1.5 text-left text-xs text-[#D7D4CC] transition-colors hover:border-[#E5A93C]/50 hover:text-[#F3F1EC] cursor-pointer"
+                      >
+                        “{ex.prompt}”
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Results & Deep Research Canvas */}
+            <div className="mx-auto max-w-5xl px-6 py-10 space-y-8">
+              {discoveryError && (
+                <div className="rounded-xl border border-red-400/30 bg-red-500/10 p-4 text-sm text-red-200">
+                  {discoveryError}
+                </div>
+              )}
+
+              {loadingDiscovery && (
+                <div className="space-y-4">
+                  <div className="flex items-center gap-2.5 text-sm text-[#D7D4CC]">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#E5A93C]" />
+                    <span>Querying independent sources and verifying candidates...</span>
+                  </div>
+                  {[1, 2, 3].map((n) => (
+                    <div
+                      key={n}
+                      className="h-36 animate-pulse rounded-xl border border-white/10 bg-[#16181D]/60"
+                    />
+                  ))}
+                </div>
+              )}
+
+              {researchSession && (
+                <DeepResearchPanel
+                  session={researchSession}
+                  running={researchStepping}
+                  libraryByKey={libraryByKey}
+                  collections={collections}
+                  onPause={async () => {
+                    stopLoopRef.current = true;
+                    const updated = await api.pauseResearch(researchSession.id);
+                    setResearchSession(updated);
+                    await refreshWorkspaceData();
+                  }}
+                  onResume={async () => {
+                    const resumed = await api.resumeResearch(researchSession.id);
+                    await driveResearchToCompletion(resumed);
+                  }}
+                  onCancel={async () => {
+                    stopLoopRef.current = true;
+                    const cancelled = await api.cancelResearch(researchSession.id);
+                    setResearchSession(cancelled);
+                    await refreshWorkspaceData();
+                  }}
+                  onSaveUpdate={handleSaveUpdate}
+                  onToggleCollection={handleToggleCollection}
+                  onExcludeTitle={handleExcludeTitle}
+                  onExploreSimilar={handleExploreSimilar}
+                />
+              )}
+
+              {!loadingDiscovery && discoveryResponse && (
+                <section className="space-y-6">
+                  <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9C9890]">
+                      <span className="capitalize">
+                        {discoveryResponse.mode.replace(/_/g, ' ')} · {discoveryResponse.results.length} verified picks
+                      </span>
+                      <span className="font-mono-tabular">{discoveryResponse.aiProviderUsed}</span>
+                    </div>
+                    {discoveryResponse.editorialNote && (
+                      <p className="text-sm text-[#F3F1EC]">{discoveryResponse.editorialNote}</p>
+                    )}
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#9C9890]">
+                      <span>Sources checked:</span>
+                      {discoveryResponse.sourcesConsulted.map((s, idx) => (
+                        <span key={`${s.provider}-${idx}`}>
+                          {s.provider} ({s.status === 'ok' ? `${s.resultCount} hits` : s.status})
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  {discoveryResponse.results.length === 0 ? (
+                    <div className="rounded-xl border border-white/10 bg-[#16181D] p-8 text-center space-y-2">
+                      <p className="text-sm text-[#F3F1EC]">No verified candidates matched your active filters.</p>
+                      <p className="text-xs text-[#9C9890]">
+                        Try loosening runtime, country, or exclusion constraints—or run Deep Research to search more
+                        broadly.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      {discoveryResponse.results.map((item) => (
+                        <ResultCard
+                          key={item.itemKey}
+                          item={item}
+                          libraryEntry={libraryByKey.get(item.itemKey)}
+                          collections={collections}
+                          onSaveUpdate={handleSaveUpdate}
+                          onToggleCollection={handleToggleCollection}
+                          onExcludeTitle={handleExcludeTitle}
+                          onExploreSimilar={handleExploreSimilar}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {!loadingDiscovery && !discoveryResponse && !researchSession && (
+                <section className="grid grid-cols-1 gap-6 md:grid-cols-3 pt-2">
+                  <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-2">
+                    <div className="flex items-center gap-2 text-xs font-medium text-[#E5A93C]">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>7 Distinct Modes</span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-[#9C9890]">
+                      Switch between Quick Picks, multi-stage Deep Research, anti-mainstream Surprise Me, anchor-based
+                      Similar To, Mood Finder, Hidden Gems, and faceted Explore.
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-2">
+                    <div className="text-xs font-medium text-[#E5A93C]">Grounded &amp; Verifiable</div>
+                    <p className="text-xs leading-relaxed text-[#9C9890]">
+                      Every recommendation comes from real retrieved metadata across Wikipedia, Wikidata, TVMaze, Jikan,
+                      Internet Archive, and web search—never invented titles.
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-2">
+                    <div className="text-xs font-medium text-[#E5A93C]">Transparent Personalization</div>
+                    <p className="text-xs leading-relaxed text-[#9C9890]">
+                      Likes and ratings refine your editable taste profile in D1, with separate Forget, Exclude, and
+                      Temporary Override controls.
+                    </p>
+                  </div>
+                </section>
+              )}
+            </div>
+          </>
+        )}
+
+        {activeTab === 'explore' && (
+          <ExploreView
+            loading={loadingDiscovery}
+            response={discoveryResponse}
+            libraryByKey={libraryByKey}
+            collections={collections}
+            onRunExplore={async (presetId, category, label) => {
+              setLoadingDiscovery(true);
+              setDiscoveryError(null);
+              try {
+                const res = await api.discover({
+                  mode: 'explore',
+                  query: label,
+                  filters: {...filters, category},
+                  overrides,
+                  explorePreset: presetId,
+                });
+                setDiscoveryResponse(res);
+                await refreshWorkspaceData();
+              } catch (err) {
+                setDiscoveryError(err instanceof Error ? err.message : 'Explore failed.');
+              } finally {
+                setLoadingDiscovery(false);
+              }
+            }}
+            onSaveUpdate={handleSaveUpdate}
+            onToggleCollection={handleToggleCollection}
+            onExcludeTitle={handleExcludeTitle}
+            onExploreSimilar={handleExploreSimilar}
+          />
+        )}
+
+        {activeTab === 'library' && (
+          <LibraryView
+            items={libraryItems}
+            collections={collections}
+            history={history}
+            researchSessions={researchSessionsList}
+            onUpdateItem={async (item, patch) => {
+              await handleSaveUpdate(libraryItemToDiscovered(item), patch);
+            }}
+            onDeleteItem={async (itemKey) => {
+              await api.deleteLibraryItem(itemKey);
+              await refreshWorkspaceData();
+            }}
+            onCreateCollection={async (name, description) => {
+              await api.createCollection(name, description);
+              await refreshWorkspaceData();
+            }}
+            onDeleteCollection={async (id) => {
+              await api.deleteCollection(id);
+              await refreshWorkspaceData();
+            }}
+            onToggleCollectionItem={async (collectionId, libraryItemId, action) => {
+              await api.toggleCollectionItem(collectionId, libraryItemId, action);
+              await refreshWorkspaceData();
+            }}
+            onOpenResearchSession={async (sessionId) => {
+              setActiveTab('discover');
+              setMode('deep_research');
+              setDiscoveryResponse(null);
+              const existing = await api.getResearch(sessionId);
+              if (existing.status === 'paused') {
+                const resumed = await api.resumeResearch(sessionId);
+                await driveResearchToCompletion(resumed);
+              } else if (existing.status === 'in_progress') {
+                await driveResearchToCompletion(existing);
+              } else {
+                setResearchSession(existing);
+              }
+            }}
+            onReopenDiscoveryRun={(run) => {
+              setActiveTab('discover');
+              setMode(run.mode);
+              setQuery(run.query);
+              setResearchSession(null);
+              setDiscoveryResponse({
+                runId: run.id,
+                mode: run.mode,
+                query: run.query,
+                interpretedIntent: {
+                  moods: [],
+                  genres: [],
+                  themes: [],
+                  narrativeStyle: [],
+                  characterArchetypes: [],
+                  obscurityTarget: 'any',
+                  avoid: [],
+                  anchorTitles: [],
+                  searchQueries: [],
+                },
+                aiProviderUsed: run.aiProviderUsed,
+                fallbackUsed: run.aiProviderUsed.includes('fallback'),
+                sourcesConsulted: [],
+                results: run.results,
+                editorialNote: run.summary || undefined,
+                createdAt: run.createdAt,
+              });
+            }}
+          />
+        )}
+
+        {activeTab === 'taste' && (
+          <TasteAndSetupView
+            signals={tasteSignals}
+            forgottenCount={forgottenCount}
+            exclusions={exclusions}
+            workspace={workspace}
+            onUpsertSignal={async (dim, val, w) => {
+              await api.upsertTasteSignal(dim, val, w);
+              await refreshWorkspaceData();
+            }}
+            onForgetSignal={async (payload) => {
+              await api.forgetTaste(payload);
+              await refreshWorkspaceData();
+            }}
+            onAddExclusion={async (kind, value, reason) => {
+              await api.addExclusion(kind, value, reason);
+              await refreshWorkspaceData();
+            }}
+            onRemoveExclusion={async (id) => {
+              await api.removeExclusion(id);
+              await refreshWorkspaceData();
+            }}
+          />
+        )}
+      </main>
+
+      <footer className="border-t border-white/10 bg-[#0E0F12] px-6 py-6 text-xs text-[#9C9890]">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4">
+          <span>Reelmark · Built for Cloudflare Workers, D1, KV &amp; NVIDIA NIM</span>
+          <span className="font-mono-tabular">
+            Workspace: {workspace?.workspaceId ? workspace.workspaceId.slice(0, 8) : 'initializing'}
+          </span>
+        </div>
+      </footer>
+
+      <AccountSyncModal
+        open={accountModalOpen}
+        onClose={() => setAccountModalOpen(false)}
+        workspace={workspace}
+        onWorkspaceUpdated={async (next) => {
+          setWorkspace(next);
+          await refreshWorkspaceData();
+        }}
+      />
+    </div>
+  );
+}

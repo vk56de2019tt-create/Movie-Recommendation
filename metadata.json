@@ -1,0 +1,6 @@
+{
+  "name": "Reelmark",
+  "description": "AI-powered entertainment discovery and multi-stage research platform for finding anything worth watching.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

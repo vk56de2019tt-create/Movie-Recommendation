@@ -1,0 +1,727 @@
+import type {SourceProviderStatus} from '../../shared/types';
+import {kvGetJson, kvPutJson, sha256Hex} from '../db';
+import type {RequestBudget, WorkerEnv} from '../env';
+import {
+  extractYearFromText,
+  normalizeTitleKey,
+  sanitizeHttpUrl,
+  stripHtml,
+  type RawCandidate,
+} from './types';
+
+function inferCategoryFromText(text: string, fallback = 'movies'): string {
+  const lower = text.toLowerCase();
+  if (lower.includes('web series') || lower.includes('webseries')) return 'web_series';
+  if (lower.includes('youtube') || lower.includes('video essay')) return 'youtube_videos';
+  if (lower.includes('miniseries') || lower.includes('limited series')) return 'miniseries';
+  if (lower.includes('anime')) return 'anime';
+  if (lower.includes('cartoon')) return 'cartoons';
+  if (lower.includes('animated series') || lower.includes('animated television')) return 'animated_series';
+  if (lower.includes('documentary')) return 'documentaries';
+  if (lower.includes('short film') || lower.includes('animated short')) return 'short_films';
+  if (lower.includes('independent film') || lower.includes('indie film')) return 'independent_films';
+  if (lower.includes('television series') || lower.includes('tv series')) return 'television_series';
+  if (lower.includes('special') || lower.includes('concert film')) return 'specials_and_performances';
+  return fallback;
+}
+
+export async function searchWikipedia(
+  query: string,
+  categoryHint: string,
+  env: WorkerEnv,
+  budget: RequestBudget,
+  limit = 7,
+): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const cacheKey = `cache:wiki:${await sha256Hex(`${query}|${limit}`)}`;
+  const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
+  if (cached) {
+    return {
+      candidates: cached,
+      status: {provider: 'Wikipedia', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+    };
+  }
+  if (!budget.canSpend(1)) {
+    return {
+      candidates: [],
+      status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+    };
+  }
+
+  const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=${limit}&format=json&origin=*`;
+  const resp = await budget.runFetch(url);
+  if (!resp || !resp.ok) {
+    return {
+      candidates: [],
+      status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+
+  try {
+    const json = (await resp.json()) as {
+      query?: {search?: Array<{title: string; snippet: string; pageid: number}>};
+    };
+    const rows = json.query?.search || [];
+    const candidates: RawCandidate[] = rows
+      .filter((r) => !/^(List of |Category:|Template:|Portal:)/i.test(r.title))
+      .map((r) => {
+        const cleanSnippet = stripHtml(r.snippet);
+        const cleanTitle = r.title
+          .replace(/\s*\((?:\d{4}\s+)?(?:film|TV series|television series|miniseries|animated series|anime|web series|documentary|short film)\)\s*$/i, '')
+          .trim();
+        const year = extractYearFromText(`${r.title} ${cleanSnippet}`);
+        const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(r.title.replace(/ /g, '_'))}`;
+        const inferredCat = inferCategoryFromText(`${r.title} ${cleanSnippet}`, categoryHint === 'everything' ? 'movies' : categoryHint);
+        const isAnim = /animat|cartoon|anime|stop-motion|cel/i.test(`${r.title} ${cleanSnippet}`);
+        return {
+          normalizedKey: normalizeTitleKey(cleanTitle, year),
+          title: cleanTitle,
+          categoryHint: inferredCat,
+          year,
+          format: isAnim ? 'animation' : 'unknown',
+          genres: [],
+          moods: [],
+          themes: [],
+          description: cleanSnippet,
+          popularityHint: 'unknown',
+          sources: [
+            {
+              source: 'Wikipedia',
+              url: pageUrl,
+              title: r.title,
+              snippet: cleanSnippet,
+              verified: true,
+            },
+          ],
+        };
+      });
+
+    await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
+    return {
+      candidates,
+      status: {
+        provider: 'Wikipedia',
+        category: 'structured_catalog',
+        status: candidates.length ? 'ok' : 'empty',
+        resultCount: candidates.length,
+      },
+    };
+  } catch {
+    return {
+      candidates: [],
+      status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+}
+
+export async function investigateWikipediaPage(
+  pageTitle: string,
+  env: WorkerEnv,
+  budget: RequestBudget,
+): Promise<{extract: string; image?: string | null; url: string} | null> {
+  const cleanSegment = encodeURIComponent(pageTitle.replace(/ /g, '_'));
+  const cacheKey = `cache:wikisum:${await sha256Hex(cleanSegment)}`;
+  const cached = await kvGetJson<{extract: string; image?: string | null; url: string}>(env.CACHE_KV, cacheKey);
+  if (cached) {
+    return cached;
+  }
+  if (!budget.canSpend(1)) {
+    return null;
+  }
+  const resp = await budget.runFetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${cleanSegment}`);
+  if (!resp || !resp.ok) {
+    return null;
+  }
+  try {
+    const data = (await resp.json()) as {
+      extract?: string;
+      thumbnail?: {source?: string};
+      content_urls?: {desktop?: {page?: string}};
+    };
+    if (!data.extract) {
+      return null;
+    }
+    const result = {
+      extract: data.extract,
+      image: sanitizeHttpUrl(data.thumbnail?.source),
+      url: sanitizeHttpUrl(data.content_urls?.desktop?.page) || `https://en.wikipedia.org/wiki/${cleanSegment}`,
+    };
+    await kvPutJson(env.CACHE_KV, cacheKey, result, 3600);
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+export async function searchWikidata(
+  query: string,
+  categoryHint: string,
+  env: WorkerEnv,
+  budget: RequestBudget,
+  limit = 6,
+): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const cacheKey = `cache:wd:${await sha256Hex(`${query}|${limit}`)}`;
+  const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
+  if (cached) {
+    return {
+      candidates: cached,
+      status: {provider: 'Wikidata', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+    };
+  }
+  if (!budget.canSpend(1)) {
+    return {
+      candidates: [],
+      status: {provider: 'Wikidata', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+    };
+  }
+
+  const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(query)}&language=en&type=item&limit=${limit}&format=json&origin=*`;
+  const resp = await budget.runFetch(url);
+  if (!resp || !resp.ok) {
+    return {
+      candidates: [],
+      status: {provider: 'Wikidata', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+
+  try {
+    const json = (await resp.json()) as {
+      search?: Array<{id: string; label: string; description?: string; concepturi?: string}>;
+    };
+    const watchableRe = /film|movie|series|anime|cartoon|documentary|animation|short|television|video|special|comedy/i;
+    const rows = (json.search || []).filter((item) => watchableRe.test(item.description || ''));
+    const candidates: RawCandidate[] = rows.map((item) => {
+      const desc = item.description || '';
+      const year = extractYearFromText(desc);
+      const inferred = inferCategoryFromText(desc, categoryHint === 'everything' ? 'movies' : categoryHint);
+      return {
+        normalizedKey: normalizeTitleKey(item.label, year),
+        title: item.label,
+        categoryHint: inferred,
+        year,
+        format: /animat|cartoon|anime/i.test(desc) ? 'animation' : 'unknown',
+        genres: [],
+        moods: [],
+        themes: [],
+        description: desc,
+        popularityHint: 'unknown',
+        sources: [
+          {
+            source: 'Wikidata',
+            url: sanitizeHttpUrl(item.concepturi) || `https://www.wikidata.org/wiki/${item.id}`,
+            title: item.label,
+            snippet: desc,
+            verified: true,
+          },
+        ],
+      };
+    });
+
+    await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
+    return {
+      candidates,
+      status: {
+        provider: 'Wikidata',
+        category: 'structured_catalog',
+        status: candidates.length ? 'ok' : 'empty',
+        resultCount: candidates.length,
+      },
+    };
+  } catch {
+    return {
+      candidates: [],
+      status: {provider: 'Wikidata', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+}
+
+export async function searchTVMaze(
+  query: string,
+  env: WorkerEnv,
+  budget: RequestBudget,
+  limit = 6,
+): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const cacheKey = `cache:tvmaze:${await sha256Hex(`${query}|${limit}`)}`;
+  const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
+  if (cached) {
+    return {
+      candidates: cached,
+      status: {provider: 'TVMaze', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+    };
+  }
+  if (!budget.canSpend(1)) {
+    return {
+      candidates: [],
+      status: {provider: 'TVMaze', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+    };
+  }
+
+  const resp = await budget.runFetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`);
+  if (!resp || !resp.ok) {
+    return {
+      candidates: [],
+      status: {provider: 'TVMaze', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+
+  try {
+    const rows = (await resp.json()) as Array<{
+      show: {
+        name: string;
+        type?: string;
+        language?: string;
+        genres?: string[];
+        averageRuntime?: number;
+        premiered?: string;
+        url?: string;
+        officialSite?: string;
+        network?: {country?: {name?: string}};
+        webChannel?: {name?: string; country?: {name?: string}};
+        image?: {medium?: string};
+        summary?: string;
+      };
+    }>;
+
+    const candidates: RawCandidate[] = rows.slice(0, limit).map(({show}) => {
+      const year = extractYearFromText(show.premiered);
+      const summary = stripHtml(show.summary);
+      const isAnim = (show.type || '').toLowerCase() === 'animation' || (show.genres || []).some((g) => /anime|animation/i.test(g));
+      const cat =
+        show.type === 'Animation'
+          ? 'animated_series'
+          : show.type === 'Documentary'
+            ? 'documentaries'
+            : show.webChannel
+              ? 'web_series'
+              : 'television_series';
+      return {
+        normalizedKey: normalizeTitleKey(show.name, year),
+        title: show.name,
+        categoryHint: cat,
+        year,
+        runtimeMinutes: show.averageRuntime ?? null,
+        country: show.network?.country?.name || show.webChannel?.country?.name || null,
+        language: show.language || null,
+        format: isAnim ? 'animation' : 'live_action',
+        genres: show.genres || [],
+        moods: [],
+        themes: [],
+        description: summary || `${show.type || 'Series'} (${show.language || 'Unknown language'})`,
+        posterUrl: sanitizeHttpUrl(show.image?.medium),
+        popularityHint: 'unknown',
+        sources: [
+          {
+            source: 'TVMaze',
+            url: sanitizeHttpUrl(show.url) || 'https://www.tvmaze.com',
+            title: show.name,
+            snippet: summary.slice(0, 180),
+            verified: true,
+          },
+        ],
+      };
+    });
+
+    await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
+    return {
+      candidates,
+      status: {
+        provider: 'TVMaze',
+        category: 'structured_catalog',
+        status: candidates.length ? 'ok' : 'empty',
+        resultCount: candidates.length,
+      },
+    };
+  } catch {
+    return {
+      candidates: [],
+      status: {provider: 'TVMaze', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+}
+
+export async function searchJikan(
+  query: string,
+  env: WorkerEnv,
+  budget: RequestBudget,
+  limit = 6,
+): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const cacheKey = `cache:jikan:${await sha256Hex(`${query}|${limit}`)}`;
+  const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
+  if (cached) {
+    return {
+      candidates: cached,
+      status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+    };
+  }
+  if (!budget.canSpend(1)) {
+    return {
+      candidates: [],
+      status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+    };
+  }
+
+  const resp = await budget.runFetch(
+    `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=${limit}&sfw=true`,
+  );
+  if (!resp || !resp.ok) {
+    return {
+      candidates: [],
+      status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+
+  try {
+    const json = (await resp.json()) as {
+      data?: Array<{
+        mal_id: number;
+        url: string;
+        title: string;
+        title_english?: string;
+        type?: string;
+        episodes?: number;
+        duration?: string;
+        year?: number;
+        aired?: {from?: string};
+        members?: number;
+        synopsis?: string;
+        studios?: Array<{name: string}>;
+        genres?: Array<{name: string}>;
+        themes?: Array<{name: string}>;
+        images?: {jpg?: {image_url?: string}};
+      }>;
+    };
+    const candidates: RawCandidate[] = (json.data || []).map((a) => {
+      const displayTitle = a.title_english || a.title;
+      const year = a.year || extractYearFromText(a.aired?.from);
+      const durMatch = a.duration?.match(/(\d+)\s*min/);
+      const runtime = durMatch ? parseInt(durMatch[1], 10) : null;
+      const members = a.members || 0;
+      const obscurity = members > 300000 ? 'mainstream' : members > 40000 ? 'cult_indie' : 'obscure_deep_cut';
+      return {
+        normalizedKey: normalizeTitleKey(displayTitle, year),
+        title: displayTitle,
+        categoryHint: a.type === 'Movie' ? 'movies' : 'anime',
+        year,
+        runtimeMinutes: runtime,
+        country: 'Japan',
+        language: 'Japanese',
+        creators: a.studios?.map((s) => s.name).join(', ') || null,
+        format: 'animation',
+        genres: (a.genres || []).map((g) => g.name),
+        moods: [],
+        themes: (a.themes || []).map((t) => t.name),
+        description: (a.synopsis || '').replace(/\[Written by MAL Rewrite\]/gi, '').trim(),
+        posterUrl: sanitizeHttpUrl(a.images?.jpg?.image_url),
+        popularityHint: obscurity,
+        sources: [
+          {
+            source: 'Jikan / MyAnimeList',
+            url: sanitizeHttpUrl(a.url) || `https://myanimelist.net/anime/${a.mal_id}`,
+            title: displayTitle,
+            snippet: (a.synopsis || '').slice(0, 180),
+            verified: true,
+          },
+        ],
+      };
+    });
+
+    await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
+    return {
+      candidates,
+      status: {
+        provider: 'Jikan (MAL)',
+        category: 'structured_catalog',
+        status: candidates.length ? 'ok' : 'empty',
+        resultCount: candidates.length,
+      },
+    };
+  } catch {
+    return {
+      candidates: [],
+      status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+}
+
+export async function searchInternetArchive(
+  query: string,
+  categoryHint: string,
+  env: WorkerEnv,
+  budget: RequestBudget,
+  limit = 6,
+): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const cacheKey = `cache:ia:${await sha256Hex(`${query}|${limit}`)}`;
+  const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
+  if (cached) {
+    return {
+      candidates: cached,
+      status: {provider: 'Internet Archive', category: 'structured_catalog', status: cached.length ? 'ok' : 'empty', resultCount: cached.length},
+    };
+  }
+  if (!budget.canSpend(1)) {
+    return {
+      candidates: [],
+      status: {provider: 'Internet Archive', category: 'structured_catalog', status: 'budget_skipped', resultCount: 0},
+    };
+  }
+
+  const lucene = `(${query.replace(/["()]/g, ' ')}) AND mediatype:movies`;
+  const url =
+    `https://archive.org/advancedsearch.php?q=${encodeURIComponent(lucene)}` +
+    `&fl[]=identifier&fl[]=title&fl[]=description&fl[]=year&fl[]=creator&fl[]=subject&rows=${limit}&page=1&output=json`;
+
+  const resp = await budget.runFetch(url);
+  if (!resp || !resp.ok) {
+    return {
+      candidates: [],
+      status: {provider: 'Internet Archive', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+
+  try {
+    const json = (await resp.json()) as {
+      response?: {
+        docs?: Array<{
+          identifier: string;
+          title?: string;
+          description?: string | string[];
+          year?: string | number;
+          creator?: string | string[];
+          subject?: string | string[];
+        }>;
+      };
+    };
+    const docs = json.response?.docs || [];
+    const candidates: RawCandidate[] = docs
+      .filter((d) => Boolean(d.title))
+      .map((d) => {
+        const title = String(d.title).trim();
+        const desc = Array.isArray(d.description) ? d.description.join(' ') : String(d.description || '');
+        const cleanDesc = stripHtml(desc).slice(0, 420);
+        const yearNum = d.year ? parseInt(String(d.year), 10) : extractYearFromText(cleanDesc);
+        const year = yearNum && yearNum > 1890 && yearNum <= 2030 ? yearNum : null;
+        const subjects = Array.isArray(d.subject) ? d.subject : d.subject ? [d.subject] : [];
+        const creators = Array.isArray(d.creator) ? d.creator.join(', ') : d.creator || null;
+        const textBlob = `${title} ${cleanDesc} ${subjects.join(' ')}`;
+        const inferred = inferCategoryFromText(textBlob, categoryHint === 'everything' ? 'short_films' : categoryHint);
+        return {
+          normalizedKey: normalizeTitleKey(title, year),
+          title,
+          categoryHint: inferred,
+          year,
+          creators,
+          format: /cartoon|animat/i.test(textBlob) ? 'animation' : 'unknown',
+          genres: subjects.slice(0, 4),
+          moods: [],
+          themes: [],
+          description: cleanDesc || 'Archival moving-image title preserved on Internet Archive.',
+          popularityHint: 'obscure_deep_cut',
+          sources: [
+            {
+              source: 'Internet Archive',
+              url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
+              title,
+              snippet: cleanDesc.slice(0, 180),
+              verified: true,
+            },
+          ],
+        };
+      });
+
+    await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
+    return {
+      candidates,
+      status: {
+        provider: 'Internet Archive',
+        category: 'structured_catalog',
+        status: candidates.length ? 'ok' : 'empty',
+        resultCount: candidates.length,
+      },
+    };
+  } catch {
+    return {
+      candidates: [],
+      status: {provider: 'Internet Archive', category: 'structured_catalog', status: 'unavailable', resultCount: 0},
+    };
+  }
+}
+
+export async function searchOptionalTmdb(
+  query: string,
+  env: WorkerEnv,
+  budget: RequestBudget,
+  limit = 6,
+): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const apiKey = (env.TMDB_API_KEY || '').trim();
+  if (!apiKey) {
+    return {
+      candidates: [],
+      status: {provider: 'TMDB (Optional)', category: 'optional_api', status: 'unconfigured', resultCount: 0},
+    };
+  }
+  if (!budget.canSpend(1)) {
+    return {
+      candidates: [],
+      status: {provider: 'TMDB (Optional)', category: 'optional_api', status: 'budget_skipped', resultCount: 0},
+    };
+  }
+
+  const resp = await budget.runFetch(
+    `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(apiKey)}&query=${encodeURIComponent(query)}&include_adult=false`,
+  );
+  if (!resp || !resp.ok) {
+    return {
+      candidates: [],
+      status: {provider: 'TMDB (Optional)', category: 'optional_api', status: 'unavailable', resultCount: 0},
+    };
+  }
+
+  try {
+    const json = (await resp.json()) as {
+      results?: Array<{
+        id: number;
+        media_type: 'movie' | 'tv' | 'person';
+        title?: string;
+        name?: string;
+        overview?: string;
+        release_date?: string;
+        first_air_date?: string;
+        poster_path?: string;
+        original_language?: string;
+        popularity?: number;
+      }>;
+    };
+    const rows = (json.results || []).filter((r) => r.media_type === 'movie' || r.media_type === 'tv').slice(0, limit);
+    const candidates: RawCandidate[] = rows.map((r) => {
+      const title = r.title || r.name || 'Untitled';
+      const year = extractYearFromText(r.release_date || r.first_air_date);
+      const pop = r.popularity || 0;
+      return {
+        normalizedKey: normalizeTitleKey(title, year),
+        title,
+        categoryHint: r.media_type === 'tv' ? 'television_series' : 'movies',
+        year,
+        language: r.original_language || null,
+        format: 'unknown',
+        genres: [],
+        moods: [],
+        themes: [],
+        description: r.overview || '',
+        posterUrl: r.poster_path ? `https://image.tmdb.org/t/p/w342${r.poster_path}` : null,
+        popularityHint: pop > 40 ? 'mainstream' : pop > 10 ? 'cult_indie' : 'obscure_deep_cut',
+        sources: [
+          {
+            source: 'TMDB',
+            url: `https://www.themoviedb.org/${r.media_type}/${r.id}`,
+            title,
+            snippet: (r.overview || '').slice(0, 180),
+            verified: true,
+          },
+        ],
+      };
+    });
+    return {
+      candidates,
+      status: {
+        provider: 'TMDB (Optional)',
+        category: 'optional_api',
+        status: candidates.length ? 'ok' : 'empty',
+        resultCount: candidates.length,
+      },
+    };
+  } catch {
+    return {
+      candidates: [],
+      status: {provider: 'TMDB (Optional)', category: 'optional_api', status: 'unavailable', resultCount: 0},
+    };
+  }
+}
+
+export async function searchOptionalYouTube(
+  query: string,
+  env: WorkerEnv,
+  budget: RequestBudget,
+  limit = 6,
+): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const apiKey = (env.YOUTUBE_API_KEY || '').trim();
+  if (!apiKey) {
+    return {
+      candidates: [],
+      status: {provider: 'YouTube Data API (Optional)', category: 'optional_api', status: 'unconfigured', resultCount: 0},
+    };
+  }
+  if (!budget.canSpend(1)) {
+    return {
+      candidates: [],
+      status: {provider: 'YouTube Data API (Optional)', category: 'optional_api', status: 'budget_skipped', resultCount: 0},
+    };
+  }
+
+  const resp = await budget.runFetch(
+    `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=${limit}&q=${encodeURIComponent(query)}&key=${encodeURIComponent(apiKey)}`,
+  );
+  if (!resp || !resp.ok) {
+    return {
+      candidates: [],
+      status: {provider: 'YouTube Data API (Optional)', category: 'optional_api', status: 'unavailable', resultCount: 0},
+    };
+  }
+
+  try {
+    const json = (await resp.json()) as {
+      items?: Array<{
+        id?: {videoId?: string};
+        snippet?: {
+          title?: string;
+          description?: string;
+          channelTitle?: string;
+          publishedAt?: string;
+          thumbnails?: {medium?: {url?: string}};
+        };
+      }>;
+    };
+    const candidates: RawCandidate[] = (json.items || [])
+      .filter((item) => item.id?.videoId && item.snippet?.title)
+      .map((item) => {
+        const title = item.snippet!.title!;
+        const year = extractYearFromText(item.snippet?.publishedAt);
+        const videoUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(item.id!.videoId!)}`;
+        return {
+          normalizedKey: normalizeTitleKey(title, year),
+          title,
+          categoryHint: 'youtube_videos',
+          year,
+          creators: item.snippet?.channelTitle || null,
+          format: 'unknown',
+          genres: [],
+          moods: [],
+          themes: [],
+          description: item.snippet?.description || '',
+          posterUrl: sanitizeHttpUrl(item.snippet?.thumbnails?.medium?.url),
+          popularityHint: 'unknown',
+          sources: [
+            {
+              source: 'YouTube',
+              url: videoUrl,
+              title,
+              snippet: (item.snippet?.description || '').slice(0, 180),
+              verified: true,
+            },
+          ],
+        };
+      });
+    return {
+      candidates,
+      status: {
+        provider: 'YouTube Data API (Optional)',
+        category: 'optional_api',
+        status: candidates.length ? 'ok' : 'empty',
+        resultCount: candidates.length,
+      },
+    };
+  } catch {
+    return {
+      candidates: [],
+      status: {provider: 'YouTube Data API (Optional)', category: 'optional_api', status: 'unavailable', resultCount: 0},
+    };
+  }
+}

@@ -1,0 +1,289 @@
+export type DiscoveryMode =
+  | 'quick_picks'
+  | 'deep_research'
+  | 'surprise_me'
+  | 'similar_to'
+  | 'mood_finder'
+  | 'hidden_gems'
+  | 'explore';
+
+export type MediaFamily = 'watchable' | 'playable';
+
+export interface CategoryDefinition {
+  slug: string;
+  label: string;
+  description: string;
+  mediaFamily: MediaFamily;
+  isCustom?: boolean;
+  sortOrder: number;
+  enabled: boolean;
+}
+
+export interface DiscoveryFilters {
+  category: string;
+  customCategoryDetail?: string;
+  genre?: string;
+  mood?: string;
+  runtime?: 'any' | 'short_under_30' | 'under_90' | 'under_120' | 'feature_120_plus' | 'series_compact' | 'series_long';
+  releasePeriod?: string;
+  country?: string;
+  language?: string;
+  animationStyle?: 'any' | 'animation' | 'live_action' | 'hybrid';
+  contentRating?: string;
+  popularity?: 'any' | 'mainstream' | 'cult_indie' | 'obscure_deep_cut';
+  streamingService?: string;
+  excludedFranchises?: string[];
+  excludedTopics?: string[];
+}
+
+export interface TemporaryOverrides {
+  ignoreTasteProfile?: boolean;
+  ignoreWatchedHistory?: boolean;
+  suspendedDimensions?: string[];
+  temporaryMood?: string;
+  temporaryObscurity?: 'any' | 'mainstream' | 'cult_indie' | 'obscure_deep_cut';
+}
+
+export interface SourceLink {
+  source: string;
+  url: string;
+  title?: string;
+  snippet?: string;
+  verified: boolean;
+}
+
+export interface DiscoveredTitle {
+  itemKey: string;
+  title: string;
+  category: string;
+  year?: number | null;
+  runtimeMinutes?: number | null;
+  country?: string | null;
+  language?: string | null;
+  creators?: string | null;
+  format?: 'animation' | 'live_action' | 'hybrid' | 'unknown';
+  genres: string[];
+  moods: string[];
+  themes: string[];
+  summary: string;
+  rationale: string;
+  fitFactors: string[];
+  obscurityLabel?: 'Mainstream' | 'Cult / Indie' | 'Deep Cut' | 'Archival / Niche';
+  availabilityHint?: string | null;
+  posterUrl?: string | null;
+  sources: SourceLink[];
+  matchScore: number;
+  verifiedBySources: boolean;
+}
+
+export interface DiscoveryResponse {
+  runId: string;
+  mode: DiscoveryMode;
+  query: string;
+  interpretedIntent: InterpretedIntent;
+  aiProviderUsed: string;
+  fallbackUsed: boolean;
+  sourcesConsulted: SourceProviderStatus[];
+  results: DiscoveredTitle[];
+  editorialNote?: string;
+  createdAt: string;
+}
+
+export interface InterpretedIntent {
+  moods: string[];
+  genres: string[];
+  themes: string[];
+  narrativeStyle: string[];
+  pacing?: string;
+  atmosphere?: string;
+  animationStyle?: string;
+  setting?: string;
+  characterArchetypes: string[];
+  preferredLength?: string;
+  releasePeriod?: string;
+  language?: string;
+  obscurityTarget: 'any' | 'mainstream' | 'cult_indie' | 'obscure_deep_cut';
+  avoid: string[];
+  anchorTitles: string[];
+  searchQueries: string[];
+}
+
+export interface SourceProviderStatus {
+  provider: string;
+  category: 'structured_catalog' | 'web_search' | 'optional_api';
+  status: 'ok' | 'empty' | 'unavailable' | 'unconfigured' | 'budget_skipped';
+  resultCount: number;
+  detail?: string;
+}
+
+export type ResearchStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'paused'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface ResearchStepLog {
+  id: string;
+  stageNumber: number;
+  stageName: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'failed';
+  detail: string;
+  metrics?: Record<string, string | number>;
+  createdAt: string;
+}
+
+export interface ResearchCandidateView {
+  id: string;
+  normalizedKey: string;
+  title: string;
+  category: string;
+  year?: number | null;
+  runtimeMinutes?: number | null;
+  country?: string | null;
+  language?: string | null;
+  creators?: string | null;
+  description?: string | null;
+  sources: SourceLink[];
+  investigated: boolean;
+  verified: boolean;
+  excludedReason?: string | null;
+  matchScore: number;
+  matchRationale?: string | null;
+  fitFactors: string[];
+  rankOrder?: number | null;
+}
+
+export interface ResearchSessionView {
+  id: string;
+  status: ResearchStatus;
+  currentStage: number;
+  totalStages: number;
+  stageLabel: string;
+  query: string;
+  category: string;
+  customCategoryDetail?: string | null;
+  interpretedIntent?: InterpretedIntent | null;
+  searchPlan?: {
+    strategies: string[];
+    expandedConcepts: string[];
+    anchorTitles: string[];
+  } | null;
+  sourcesStatus: SourceProviderStatus[];
+  finalSynthesis?: {
+    executiveSummary: string;
+    aiProviderUsed: string;
+    fallbackUsed: boolean;
+    crossCheckNotes: string[];
+  } | null;
+  steps: ResearchStepLog[];
+  candidates: ResearchCandidateView[];
+  subrequestsUsed: number;
+  errorMessage?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LibraryItem {
+  id: string;
+  itemKey: string;
+  title: string;
+  category: string;
+  year?: number | null;
+  runtimeMinutes?: number | null;
+  country?: string | null;
+  language?: string | null;
+  creators?: string | null;
+  summary?: string | null;
+  sourceUrl?: string | null;
+  sourceName?: string | null;
+  posterUrl?: string | null;
+  metadata?: {
+    genres?: string[];
+    moods?: string[];
+    themes?: string[];
+    sources?: SourceLink[];
+  };
+  inWatchlist: boolean;
+  watched: boolean;
+  watchedAt?: string | null;
+  isFavorite: boolean;
+  sentiment: 'like' | 'dislike' | null;
+  rating: number | null;
+  notes: string | null;
+  isHidden: boolean;
+  collectionIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomCollection {
+  id: string;
+  name: string;
+  description?: string | null;
+  itemCount: number;
+  createdAt: string;
+}
+
+export interface TasteSignal {
+  id: string;
+  dimension:
+    | 'genre'
+    | 'mood'
+    | 'theme'
+    | 'style'
+    | 'era'
+    | 'language'
+    | 'obscurity'
+    | 'runtime'
+    | 'creator';
+  value: string;
+  weight: number;
+  source: 'learned' | 'manual';
+  sourceItemKey?: string | null;
+  forgotten: boolean;
+  updatedAt: string;
+}
+
+export interface ExclusionRule {
+  id: string;
+  kind: 'title' | 'genre' | 'franchise' | 'creator' | 'topic';
+  value: string;
+  reason?: string | null;
+  createdAt: string;
+}
+
+export interface DiscoveryRunSummary {
+  id: string;
+  mode: DiscoveryMode;
+  query: string;
+  category: string;
+  customCategoryDetail?: string | null;
+  summary?: string | null;
+  aiProviderUsed: string;
+  results: DiscoveredTitle[];
+  createdAt: string;
+}
+
+export interface WorkspaceSessionInfo {
+  workspaceId: string;
+  label: string;
+  recoveryKey?: string;
+  user?: {
+    id: string;
+    name: string;
+    email: string;
+  } | null;
+  authEnabled: boolean;
+  nimConfigured: boolean;
+  nimModel: string;
+  optionalSources: {
+    tmdb: boolean;
+    youtube: boolean;
+    braveSearch: boolean;
+    tavily: boolean;
+    serper: boolean;
+    searxng: boolean;
+  };
+}

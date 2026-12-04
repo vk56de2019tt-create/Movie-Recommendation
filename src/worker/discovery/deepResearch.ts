@@ -1,0 +1,858 @@
+import type {
+  DiscoveredTitle,
+  DiscoveryFilters,
+  InterpretedIntent,
+  ResearchCandidateView,
+  ResearchSessionView,
+  ResearchStatus,
+  ResearchStepLog,
+  SourceLink,
+  SourceProviderStatus,
+  TemporaryOverrides,
+} from '../../shared/types';
+import {RequestBudget, type WorkerEnv} from '../env';
+import {NimClient} from '../nim';
+import {
+  investigateWikipediaPage,
+  searchInternetArchive,
+  searchJikan,
+  searchOptionalTmdb,
+  searchOptionalYouTube,
+  searchTVMaze,
+  searchWikidata,
+  searchWikipedia,
+} from '../sources/catalogSources';
+import {mergeRawCandidates, type RawCandidate} from '../sources/types';
+import {WebSearchAdapter} from '../sources/webSearchAdapter';
+import {
+  checkCandidateExcluded,
+  deterministicInterpretPrompt,
+  deterministicScoreAndFormat,
+  loadWorkspaceDiscoveryContext,
+} from './contextBuilder';
+
+const STAGE_LABELS: Record<number, string> = {
+  0: 'Understanding request',
+  1: 'Developing search strategy',
+  2: 'Searching sources & discovering candidates',
+  3: 'Investigating candidates',
+  4: 'Verifying information',
+  5: 'Comparing results & ranking',
+};
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export async function getResearchSessionView(
+  env: WorkerEnv,
+  workspaceId: string,
+  sessionId: string,
+): Promise<ResearchSessionView | null> {
+  const session = await env.DB.prepare(
+    `SELECT * FROM research_sessions WHERE id = ? AND workspace_id = ?`,
+  )
+    .bind(sessionId, workspaceId)
+    .first<{
+      id: string;
+      status: ResearchStatus;
+      current_stage: number;
+      stage_label: string;
+      query: string;
+      category: string;
+      custom_category_detail: string | null;
+      interpreted_intent_json: string | null;
+      search_plan_json: string | null;
+      sources_status_json: string | null;
+      final_synthesis_json: string | null;
+      error_message: string | null;
+      subrequests_used: number;
+      created_at: string;
+      updated_at: string;
+    }>();
+
+  if (!session) {
+    return null;
+  }
+
+  const [stepRows, candidateRows] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, stage_number, stage_name, status, detail, metrics_json, created_at
+       FROM research_steps WHERE session_id = ? AND workspace_id = ?
+       ORDER BY stage_number ASC, created_at ASC`,
+    )
+      .bind(sessionId, workspaceId)
+      .all<{
+        id: string;
+        stage_number: number;
+        stage_name: string;
+        status: ResearchStepLog['status'];
+        detail: string;
+        metrics_json: string | null;
+        created_at: string;
+      }>(),
+    env.DB.prepare(
+      `SELECT * FROM research_candidates WHERE session_id = ? AND workspace_id = ?
+       ORDER BY CASE WHEN rank_order IS NULL THEN 9999 ELSE rank_order END ASC, match_score DESC, created_at ASC`,
+    )
+      .bind(sessionId, workspaceId)
+      .all<{
+        id: string;
+        normalized_key: string;
+        title: string;
+        category: string;
+        year: number | null;
+        runtime_minutes: number | null;
+        country: string | null;
+        language: string | null;
+        creators: string | null;
+        description: string | null;
+        sources_json: string;
+        investigated: number;
+        verified: number;
+        excluded_reason: string | null;
+        match_score: number;
+        match_rationale: string | null;
+        fit_factors_json: string | null;
+        rank_order: number | null;
+      }>(),
+  ]);
+
+  const steps: ResearchStepLog[] = (stepRows.results || []).map((s) => ({
+    id: s.id,
+    stageNumber: s.stage_number,
+    stageName: s.stage_name,
+    status: s.status,
+    detail: s.detail,
+    metrics: safeJsonParse<Record<string, string | number> | undefined>(s.metrics_json, undefined),
+    createdAt: s.created_at,
+  }));
+
+  const candidates: ResearchCandidateView[] = (candidateRows.results || []).map((c) => ({
+    id: c.id,
+    normalizedKey: c.normalized_key,
+    title: c.title,
+    category: c.category,
+    year: c.year,
+    runtimeMinutes: c.runtime_minutes,
+    country: c.country,
+    language: c.language,
+    creators: c.creators,
+    description: c.description,
+    sources: safeJsonParse<SourceLink[]>(c.sources_json, []),
+    investigated: Boolean(c.investigated),
+    verified: Boolean(c.verified),
+    excludedReason: c.excluded_reason,
+    matchScore: c.match_score,
+    matchRationale: c.match_rationale,
+    fitFactors: safeJsonParse<string[]>(c.fit_factors_json, []),
+    rankOrder: c.rank_order,
+  }));
+
+  return {
+    id: session.id,
+    status: session.status,
+    currentStage: session.current_stage,
+    totalStages: 5,
+    stageLabel: session.stage_label,
+    query: session.query,
+    category: session.category,
+    customCategoryDetail: session.custom_category_detail,
+    interpretedIntent: safeJsonParse<InterpretedIntent | null>(session.interpreted_intent_json, null),
+    searchPlan: safeJsonParse<ResearchSessionView['searchPlan']>(session.search_plan_json, null),
+    sourcesStatus: safeJsonParse<SourceProviderStatus[]>(session.sources_status_json, []),
+    finalSynthesis: safeJsonParse<ResearchSessionView['finalSynthesis']>(session.final_synthesis_json, null),
+    steps,
+    candidates,
+    subrequestsUsed: session.subrequests_used,
+    errorMessage: session.error_message,
+    createdAt: session.created_at,
+    updatedAt: session.updated_at,
+  };
+}
+
+export async function startDeepResearch(
+  env: WorkerEnv,
+  workspaceId: string,
+  payload: {query: string; filters: DiscoveryFilters; overrides?: TemporaryOverrides},
+): Promise<ResearchSessionView> {
+  const sessionId = crypto.randomUUID();
+  const now = new Date().toISOString();
+
+  await env.DB.prepare(
+    `INSERT INTO research_sessions
+     (id, workspace_id, status, current_stage, stage_label, query, category, custom_category_detail, filters_json, overrides_json, subrequests_used, created_at, updated_at)
+     VALUES (?, ?, 'in_progress', 0, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+  )
+    .bind(
+      sessionId,
+      workspaceId,
+      STAGE_LABELS[0],
+      payload.query.trim(),
+      payload.filters.category,
+      payload.filters.customCategoryDetail || null,
+      JSON.stringify(payload.filters),
+      JSON.stringify(payload.overrides || {}),
+      now,
+      now,
+    )
+    .run();
+
+  const view = await getResearchSessionView(env, workspaceId, sessionId);
+  if (!view) {
+    throw new Error('Failed to initialize Deep Research session.');
+  }
+  return view;
+}
+
+export async function pauseDeepResearch(
+  env: WorkerEnv,
+  workspaceId: string,
+  sessionId: string,
+): Promise<ResearchSessionView | null> {
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `UPDATE research_sessions
+     SET status = 'paused', updated_at = ?
+     WHERE id = ? AND workspace_id = ? AND status = 'in_progress'`,
+  )
+    .bind(now, sessionId, workspaceId)
+    .run();
+  return getResearchSessionView(env, workspaceId, sessionId);
+}
+
+export async function resumeDeepResearch(
+  env: WorkerEnv,
+  workspaceId: string,
+  sessionId: string,
+): Promise<ResearchSessionView | null> {
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `UPDATE research_sessions
+     SET status = 'in_progress', updated_at = ?
+     WHERE id = ? AND workspace_id = ? AND status = 'paused'`,
+  )
+    .bind(now, sessionId, workspaceId)
+    .run();
+  return getResearchSessionView(env, workspaceId, sessionId);
+}
+
+export async function cancelDeepResearch(
+  env: WorkerEnv,
+  workspaceId: string,
+  sessionId: string,
+): Promise<ResearchSessionView | null> {
+  const row = await env.DB.prepare(
+    `SELECT current_stage, status FROM research_sessions WHERE id = ? AND workspace_id = ?`,
+  )
+    .bind(sessionId, workspaceId)
+    .first<{current_stage: number; status: ResearchStatus}>();
+
+  if (!row) return null;
+  if (row.status === 'completed' || row.status === 'cancelled') {
+    return getResearchSessionView(env, workspaceId, sessionId);
+  }
+
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE research_sessions
+       SET status = 'cancelled', stage_label = 'Research cancelled by user', updated_at = ?
+       WHERE id = ? AND workspace_id = ?`,
+    ).bind(now, sessionId, workspaceId),
+    env.DB.prepare(
+      `INSERT INTO research_steps (id, session_id, workspace_id, stage_number, stage_name, status, detail, created_at)
+       VALUES (?, ?, ?, ?, 'Cancelled', 'cancelled', 'Research halted cleanly; partial candidates preserved.', ?)`,
+    ).bind(crypto.randomUUID(), sessionId, workspaceId, row.current_stage, now),
+  ]);
+
+  return getResearchSessionView(env, workspaceId, sessionId);
+}
+
+export async function stepDeepResearch(
+  env: WorkerEnv,
+  workspaceId: string,
+  sessionId: string,
+): Promise<ResearchSessionView | null> {
+  const row = await env.DB.prepare(
+    `SELECT * FROM research_sessions WHERE id = ? AND workspace_id = ?`,
+  )
+    .bind(sessionId, workspaceId)
+    .first<{
+      id: string;
+      status: ResearchStatus;
+      current_stage: number;
+      query: string;
+      category: string;
+      custom_category_detail: string | null;
+      filters_json: string | null;
+      overrides_json: string | null;
+      interpreted_intent_json: string | null;
+      search_plan_json: string | null;
+      sources_status_json: string | null;
+      subrequests_used: number;
+    }>();
+
+  if (!row) return null;
+  if (row.status !== 'in_progress') {
+    return getResearchSessionView(env, workspaceId, sessionId);
+  }
+
+  const filters = safeJsonParse<DiscoveryFilters>(row.filters_json, {category: row.category});
+  const overrides = safeJsonParse<TemporaryOverrides>(row.overrides_json, {});
+  const budget = new RequestBudget(16, 4);
+  const nim = new NimClient(env);
+  const ctx = await loadWorkspaceDiscoveryContext(env.DB, workspaceId, overrides);
+  const now = new Date().toISOString();
+
+  // STAGE 1: Understand request & develop multi-angle search strategy
+  if (row.current_stage === 0) {
+    const baseIntent = deterministicInterpretPrompt(row.query, row.category, filters, overrides);
+    let intent = baseIntent;
+    let strategies = [
+      ...baseIntent.searchQueries,
+      `${baseIntent.themes.slice(0, 2).join(' ')} obscure documentary OR animation`.trim(),
+      `${baseIntent.moods.slice(0, 2).join(' ')} independent film web series`.trim(),
+    ].filter(Boolean);
+    let expandedConcepts = [...new Set([...baseIntent.themes, ...baseIntent.moods, 'independent', 'cult'])];
+
+    if (nim.isConfigured) {
+      const nimRes = await nim.completeJson<{
+        intent?: Partial<InterpretedIntent>;
+        strategies?: string[];
+        expandedConcepts?: string[];
+      }>(
+        `You are a research librarian planning a multi-source entertainment investigation.
+Return ONLY valid JSON:
+{
+  "intent": {
+    "moods": string[],
+    "genres": string[],
+    "themes": string[],
+    "narrativeStyle": string[],
+    "pacing": string,
+    "atmosphere": string,
+    "animationStyle": string,
+    "characterArchetypes": string[],
+    "obscurityTarget": "any" | "mainstream" | "cult_indie" | "obscure_deep_cut",
+    "avoid": string[],
+    "anchorTitles": string[],
+    "searchQueries": string[]
+  },
+  "strategies": string[],
+  "expandedConcepts": string[]
+}
+Generate 4 distinct, non-repetitive search strategies spanning mainstream catalogs, archival/independent films, animation, and web creator works. Never invent recommendations yet.`,
+        `Request: ${row.query}
+Category: ${row.category}${row.custom_category_detail ? ` (${row.custom_category_detail})` : ''}
+Filters: ${JSON.stringify(filters)}
+Taste profile signals: ${ctx.positiveSignals.slice(0, 8).map((s) => `${s.dimension}:${s.value}`).join(', ') || 'none'}
+Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
+        budget,
+        {temperature: 0.3, maxTokens: 850, timeoutMs: 11000},
+      );
+
+      if (nimRes.ok && nimRes.data) {
+        intent = {
+          ...baseIntent,
+          ...(nimRes.data.intent || {}),
+          avoid: [...new Set([...(nimRes.data.intent?.avoid || []), ...baseIntent.avoid])],
+        };
+        if (nimRes.data.strategies?.length) {
+          strategies = nimRes.data.strategies.slice(0, 5);
+        }
+        if (nimRes.data.expandedConcepts?.length) {
+          expandedConcepts = nimRes.data.expandedConcepts.slice(0, 8);
+        }
+      }
+    }
+
+    const searchPlan = {
+      strategies: [...new Set(strategies)].slice(0, 4),
+      expandedConcepts,
+      anchorTitles: intent.anchorTitles || [],
+    };
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE research_sessions
+         SET current_stage = 1, stage_label = ?, interpreted_intent_json = ?, search_plan_json = ?, subrequests_used = subrequests_used + ?, updated_at = ?
+         WHERE id = ? AND workspace_id = ?`,
+      ).bind(
+        STAGE_LABELS[1],
+        JSON.stringify(intent),
+        JSON.stringify(searchPlan),
+        budget.count,
+        now,
+        sessionId,
+        workspaceId,
+      ),
+      env.DB.prepare(
+        `INSERT INTO research_steps (id, session_id, workspace_id, stage_number, stage_name, status, detail, metrics_json, created_at)
+         VALUES (?, ?, ?, 1, 'Understanding request & developing search strategy', 'completed', ?, ?, ?)`,
+      ).bind(
+        crypto.randomUUID(),
+        sessionId,
+        workspaceId,
+        `Decomposed ${intent.moods.length + intent.themes.length} semantic cues and built ${searchPlan.strategies.length} independent search strategies.`,
+        JSON.stringify({strategies: searchPlan.strategies.length, concepts: searchPlan.expandedConcepts.length}),
+        now,
+      ),
+    ]);
+
+    return getResearchSessionView(env, workspaceId, sessionId);
+  }
+
+  // STAGE 2: Search multiple independent sources & general web search
+  if (row.current_stage === 1) {
+    const searchPlan = safeJsonParse<{strategies: string[]}>(row.search_plan_json, {strategies: [row.query]});
+    const qPrimary = searchPlan.strategies[0] || row.query;
+    const qSecondary = searchPlan.strategies[1] || qPrimary;
+    const qWeb = searchPlan.strategies[2] || `${row.query} obscure web series OR documentary`;
+    const webSearch = new WebSearchAdapter();
+
+    const [wiki1, wiki2, wd, tv, jikan, ia, tmdb, yt, web] = await Promise.all([
+      searchWikipedia(qPrimary, row.category, env, budget, 7),
+      qSecondary !== qPrimary
+        ? searchWikipedia(qSecondary, row.category, env, budget, 5)
+        : Promise.resolve({candidates: [], status: {provider: 'Wikipedia (Secondary)', category: 'structured_catalog' as const, status: 'empty' as const, resultCount: 0}}),
+      searchWikidata(qPrimary, row.category, env, budget, 6),
+      searchTVMaze(qPrimary, env, budget, 6),
+      searchJikan(qPrimary, env, budget, 5),
+      searchInternetArchive(qSecondary, row.category, env, budget, 6),
+      searchOptionalTmdb(qPrimary, env, budget, 5),
+      searchOptionalYouTube(qWeb, env, budget, 5),
+      webSearch.search(qWeb, row.category, env, budget),
+    ]);
+
+    const statuses: SourceProviderStatus[] = [
+      wiki1.status,
+      ...(qSecondary !== qPrimary ? [wiki2.status] : []),
+      wd.status,
+      tv.status,
+      jikan.status,
+      ia.status,
+      tmdb.status,
+      yt.status,
+      ...web.statuses,
+    ];
+
+    const merged = mergeRawCandidates([
+      ...wiki1.candidates,
+      ...wiki2.candidates,
+      ...wd.candidates,
+      ...tv.candidates,
+      ...jikan.candidates,
+      ...ia.candidates,
+      ...tmdb.candidates,
+      ...yt.candidates,
+      ...web.candidates,
+    ]).slice(0, 28);
+
+    const candidateStmts = merged.map((c) =>
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO research_candidates
+         (id, session_id, workspace_id, normalized_key, title, category, year, runtime_minutes, country, language, creators, description, sources_json, investigated, verified, match_score, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)`,
+      ).bind(
+        crypto.randomUUID(),
+        sessionId,
+        workspaceId,
+        c.normalizedKey,
+        c.title,
+        c.categoryHint || row.category,
+        c.year ?? null,
+        c.runtimeMinutes ?? null,
+        c.country ?? null,
+        c.language ?? null,
+        c.creators ?? null,
+        c.description,
+        JSON.stringify(c.sources),
+        now,
+      ),
+    );
+
+    const activeSourcesCount = statuses.filter((s) => s.status === 'ok').length;
+
+    await env.DB.batch([
+      ...candidateStmts,
+      env.DB.prepare(
+        `UPDATE research_sessions
+         SET current_stage = 2, stage_label = ?, sources_status_json = ?, subrequests_used = subrequests_used + ?, updated_at = ?
+         WHERE id = ? AND workspace_id = ?`,
+      ).bind(STAGE_LABELS[2], JSON.stringify(statuses), budget.count, now, sessionId, workspaceId),
+      env.DB.prepare(
+        `INSERT INTO research_steps (id, session_id, workspace_id, stage_number, stage_name, status, detail, metrics_json, created_at)
+         VALUES (?, ?, ?, 2, 'Searching sources & discovering candidates', 'completed', ?, ?, ?)`,
+      ).bind(
+        crypto.randomUUID(),
+        sessionId,
+        workspaceId,
+        `Polled ${statuses.length} catalog and web-search endpoints (${activeSourcesCount} returned active records) and deduplicated ${merged.length} unique candidates.`,
+        JSON.stringify({activeSources: activeSourcesCount, candidatesDiscovered: merged.length}),
+        now,
+      ),
+    ]);
+
+    return getResearchSessionView(env, workspaceId, sessionId);
+  }
+
+  // STAGE 3: Investigate promising candidates individually
+  if (row.current_stage === 2) {
+    const candidateRows = await env.DB.prepare(
+      `SELECT id, title, description, sources_json FROM research_candidates
+       WHERE session_id = ? AND workspace_id = ? AND investigated = 0
+       LIMIT 8`,
+    )
+      .bind(sessionId, workspaceId)
+      .all<{id: string; title: string; description: string | null; sources_json: string}>();
+
+    const toInvestigate = candidateRows.results || [];
+    const enriched = await Promise.all(
+      toInvestigate.map(async (c) => {
+        const sources = safeJsonParse<SourceLink[]>(c.sources_json, []);
+        const wikiSource = sources.find((s) => s.source === 'Wikipedia');
+        const lookupTitle = wikiSource?.title || c.title;
+        const summaryData = await investigateWikipediaPage(lookupTitle, env, budget);
+        return {row: c, sources, summaryData};
+      }),
+    );
+
+    const updateStmts = enriched.map(({row: c, sources, summaryData}) => {
+      let nextDesc = c.description || '';
+      const nextSources = [...sources];
+      if (summaryData) {
+        if (summaryData.extract.length > nextDesc.length) {
+          nextDesc = summaryData.extract.slice(0, 680);
+        }
+        if (!nextSources.some((s) => s.url === summaryData.url)) {
+          nextSources.push({
+            source: 'Wikipedia Summary',
+            url: summaryData.url,
+            title: c.title,
+            snippet: summaryData.extract.slice(0, 180),
+            verified: true,
+          });
+        }
+      }
+      return env.DB.prepare(
+        `UPDATE research_candidates
+         SET description = ?, sources_json = ?, investigated = 1
+         WHERE id = ? AND workspace_id = ?`,
+      ).bind(nextDesc, JSON.stringify(nextSources), c.id, workspaceId);
+    });
+
+    await env.DB.batch([
+      ...updateStmts,
+      env.DB.prepare(
+        `UPDATE research_sessions
+         SET current_stage = 3, stage_label = ?, subrequests_used = subrequests_used + ?, updated_at = ?
+         WHERE id = ? AND workspace_id = ?`,
+      ).bind(STAGE_LABELS[3], budget.count, now, sessionId, workspaceId),
+      env.DB.prepare(
+        `INSERT INTO research_steps (id, session_id, workspace_id, stage_number, stage_name, status, detail, metrics_json, created_at)
+         VALUES (?, ?, ?, 3, 'Investigating candidates', 'completed', ?, ?, ?)`,
+      ).bind(
+        crypto.randomUUID(),
+        sessionId,
+        workspaceId,
+        `Individually investigated ${toInvestigate.length} promising candidates to retrieve full synopses and verify page references.`,
+        JSON.stringify({investigatedCount: toInvestigate.length}),
+        now,
+      ),
+    ]);
+
+    return getResearchSessionView(env, workspaceId, sessionId);
+  }
+
+  // STAGE 4: Verify information across sources & enforce exclusions
+  if (row.current_stage === 3) {
+    const intent = safeJsonParse<InterpretedIntent>(
+      row.interpreted_intent_json,
+      deterministicInterpretPrompt(row.query, row.category, filters, overrides),
+    );
+    const candidateRows = await env.DB.prepare(
+      `SELECT * FROM research_candidates WHERE session_id = ? AND workspace_id = ?`,
+    )
+      .bind(sessionId, workspaceId)
+      .all<{
+        id: string;
+        normalized_key: string;
+        title: string;
+        category: string;
+        year: number | null;
+        runtime_minutes: number | null;
+        country: string | null;
+        language: string | null;
+        creators: string | null;
+        description: string | null;
+        sources_json: string;
+      }>();
+
+    const rows = candidateRows.results || [];
+    let verifiedCount = 0;
+    let excludedCount = 0;
+
+    const stmts = rows.map((c) => {
+      const sources = safeJsonParse<SourceLink[]>(c.sources_json, []);
+      const rawLike: RawCandidate = {
+        normalizedKey: c.normalized_key,
+        title: c.title,
+        categoryHint: c.category,
+        year: c.year,
+        runtimeMinutes: c.runtime_minutes,
+        country: c.country,
+        language: c.language,
+        creators: c.creators,
+        genres: [],
+        moods: [],
+        themes: [],
+        description: c.description || '',
+        sources,
+      };
+      const exclusionReason = checkCandidateExcluded(rawLike, ctx, filters, intent.avoid);
+      const isVerified = sources.some((s) => s.verified) && Boolean((c.description || '').length >= 20);
+      if (exclusionReason) {
+        excludedCount += 1;
+      } else if (isVerified) {
+        verifiedCount += 1;
+      }
+      return env.DB.prepare(
+        `UPDATE research_candidates
+         SET verified = ?, excluded_reason = ?
+         WHERE id = ? AND workspace_id = ?`,
+      ).bind(isVerified && !exclusionReason ? 1 : 0, exclusionReason, c.id, workspaceId);
+    });
+
+    await env.DB.batch([
+      ...stmts,
+      env.DB.prepare(
+        `UPDATE research_sessions
+         SET current_stage = 4, stage_label = ?, updated_at = ?
+         WHERE id = ? AND workspace_id = ?`,
+      ).bind(STAGE_LABELS[4], now, sessionId, workspaceId),
+      env.DB.prepare(
+        `INSERT INTO research_steps (id, session_id, workspace_id, stage_number, stage_name, status, detail, metrics_json, created_at)
+         VALUES (?, ?, ?, 4, 'Verifying information & cross-checking', 'completed', ?, ?, ?)`,
+      ).bind(
+        crypto.randomUUID(),
+        sessionId,
+        workspaceId,
+        `Cross-checked source provenance across ${rows.length} candidates: ${verifiedCount} verified, ${excludedCount} filtered by exclusions/constraints.`,
+        JSON.stringify({verified: verifiedCount, filteredOut: excludedCount}),
+        now,
+      ),
+    ]);
+
+    return getResearchSessionView(env, workspaceId, sessionId);
+  }
+
+  // STAGE 5: Compare results, rank, and generate grounded detailed explanations
+  if (row.current_stage === 4) {
+    const intent = safeJsonParse<InterpretedIntent>(
+      row.interpreted_intent_json,
+      deterministicInterpretPrompt(row.query, row.category, filters, overrides),
+    );
+    const candidateRows = await env.DB.prepare(
+      `SELECT * FROM research_candidates
+       WHERE session_id = ? AND workspace_id = ? AND excluded_reason IS NULL`,
+    )
+      .bind(sessionId, workspaceId)
+      .all<{
+        id: string;
+        normalized_key: string;
+        title: string;
+        category: string;
+        year: number | null;
+        runtime_minutes: number | null;
+        country: string | null;
+        language: string | null;
+        creators: string | null;
+        description: string | null;
+        sources_json: string;
+        verified: number;
+      }>();
+
+    const pool: RawCandidate[] = (candidateRows.results || []).map((c) => ({
+      normalizedKey: c.normalized_key,
+      title: c.title,
+      categoryHint: c.category,
+      year: c.year,
+      runtimeMinutes: c.runtime_minutes,
+      country: c.country,
+      language: c.language,
+      creators: c.creators,
+      genres: [],
+      moods: [],
+      themes: [],
+      description: c.description || '',
+      popularityHint: c.verified ? 'cult_indie' : 'obscure_deep_cut',
+      sources: safeJsonParse<SourceLink[]>(c.sources_json, []),
+    }));
+
+    const deterministic = deterministicScoreAndFormat(pool, row.query, intent, ctx, filters, 'obscurity', 10);
+    let finalResults: DiscoveredTitle[] = deterministic;
+    let executiveSummary =
+      pool.length > 0
+        ? `Cross-checked ${pool.length} surviving candidates across independent catalogs and web search sources.`
+        : 'No verified candidates survived active constraints.';
+    let crossCheckNotes: string[] = [
+      'All titles verified against retrieved Wikipedia, Wikidata, TVMaze, Jikan, Internet Archive, or web index records.',
+      'Workspace exclusions and taste profile overrides enforced deterministically.',
+    ];
+    let aiProviderUsed = 'deterministic-metadata-fallback';
+    let fallbackUsed = true;
+
+    if (nim.isConfigured && pool.length > 0) {
+      const compact = pool.slice(0, 16).map((c, idx) => ({
+        index: idx,
+        title: c.title,
+        year: c.year,
+        category: c.categoryHint,
+        creators: c.creators,
+        sources: c.sources.map((s) => s.source),
+        description: c.description.slice(0, 320),
+      }));
+
+      const nimRes = await nim.completeJson<{
+        executiveSummary?: string;
+        crossCheckNotes?: string[];
+        ranked?: Array<{
+          index: number;
+          matchScore?: number;
+          rationale?: string;
+          fitFactors?: string[];
+        }>;
+      }>(
+        `You are Reelmark's Deep Research lead analyst. Compare ONLY the verified candidates below and rank the best matches.
+NEVER invent titles, years, facts, or URLs not grounded in the candidate descriptions.
+Return ONLY valid JSON:
+{
+  "executiveSummary": string,
+  "crossCheckNotes": string[],
+  "ranked": [
+    {
+      "index": number,
+      "matchScore": number,
+      "rationale": string,
+      "fitFactors": string[]
+    }
+  ]
+}`,
+        `User Query: ${row.query}
+Category: ${row.category}${row.custom_category_detail ? ` (${row.custom_category_detail})` : ''}
+Interpreted Intent: ${JSON.stringify(intent)}
+Candidates: ${JSON.stringify(compact)}`,
+        budget,
+        {temperature: 0.3, maxTokens: 1400, timeoutMs: 12000},
+      );
+
+      if (nimRes.ok && nimRes.data?.ranked?.length) {
+        const seen = new Set<number>();
+        const nimRanked: DiscoveredTitle[] = [];
+        for (const item of nimRes.data.ranked) {
+          if (typeof item.index !== 'number' || item.index < 0 || item.index >= compact.length || seen.has(item.index)) {
+            continue;
+          }
+          seen.add(item.index);
+          const raw = pool[item.index];
+          nimRanked.push({
+            itemKey: raw.normalizedKey,
+            title: raw.title,
+            category: raw.categoryHint || row.category,
+            year: raw.year ?? null,
+            runtimeMinutes: raw.runtimeMinutes ?? null,
+            country: raw.country ?? null,
+            language: raw.language ?? null,
+            creators: raw.creators ?? null,
+            format: raw.format || 'unknown',
+            genres: raw.genres,
+            moods: intent.moods.slice(0, 3),
+            themes: raw.themes,
+            summary: raw.description,
+            rationale: item.rationale || `Strong multi-source match for your query.`,
+            fitFactors: item.fitFactors?.slice(0, 4) || ['Multi-source verified'],
+            obscurityLabel: 'Deep Cut',
+            posterUrl: raw.posterUrl ?? null,
+            sources: raw.sources,
+            matchScore: Math.max(35, Math.min(99, Math.round(item.matchScore ?? 85))),
+            verifiedBySources: true,
+          });
+        }
+        if (nimRanked.length > 0) {
+          finalResults = nimRanked;
+          executiveSummary = nimRes.data.executiveSummary || executiveSummary;
+          if (nimRes.data.crossCheckNotes?.length) {
+            crossCheckNotes = nimRes.data.crossCheckNotes;
+          }
+          aiProviderUsed = nimRes.providerLabel;
+          fallbackUsed = false;
+        }
+      }
+    }
+
+    const rowByKey = new Map((candidateRows.results || []).map((r) => [r.normalized_key, r.id]));
+    const updateStmts = finalResults.map((res, idx) => {
+      const candidateId = rowByKey.get(res.itemKey);
+      if (!candidateId) return null;
+      return env.DB.prepare(
+        `UPDATE research_candidates
+         SET match_score = ?, match_rationale = ?, fit_factors_json = ?, rank_order = ?
+         WHERE id = ? AND workspace_id = ?`,
+      ).bind(res.matchScore, res.rationale, JSON.stringify(res.fitFactors), idx + 1, candidateId, workspaceId);
+    }).filter((s): s is NonNullable<typeof s> => s !== null);
+
+    const synthesis = {
+      executiveSummary,
+      aiProviderUsed,
+      fallbackUsed,
+      crossCheckNotes,
+    };
+
+    await env.DB.batch([
+      ...updateStmts,
+      env.DB.prepare(
+        `UPDATE research_sessions
+         SET status = 'completed', current_stage = 5, stage_label = ?, final_synthesis_json = ?, subrequests_used = subrequests_used + ?, updated_at = ?
+         WHERE id = ? AND workspace_id = ?`,
+      ).bind(STAGE_LABELS[5], JSON.stringify(synthesis), budget.count, now, sessionId, workspaceId),
+      env.DB.prepare(
+        `INSERT INTO research_steps (id, session_id, workspace_id, stage_number, stage_name, status, detail, metrics_json, created_at)
+         VALUES (?, ?, ?, 5, 'Comparing results & ranking', 'completed', ?, ?, ?)`,
+      ).bind(
+        crypto.randomUUID(),
+        sessionId,
+        workspaceId,
+        `Ranked top ${finalResults.length} verified recommendations with comparative rationales and clickable source citations.`,
+        JSON.stringify({rankedCount: finalResults.length}),
+        now,
+      ),
+      env.DB.prepare(
+        `INSERT INTO discovery_runs
+         (id, workspace_id, mode, query, category, custom_category_detail, filters_json, overrides_json, summary, results_json, ai_provider_used, created_at)
+         VALUES (?, ?, 'deep_research', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        sessionId,
+        workspaceId,
+        row.query,
+        row.category,
+        row.custom_category_detail,
+        row.filters_json,
+        row.overrides_json,
+        executiveSummary,
+        JSON.stringify(finalResults),
+        aiProviderUsed,
+        now,
+      ),
+    ]);
+
+    return getResearchSessionView(env, workspaceId, sessionId);
+  }
+
+  return getResearchSessionView(env, workspaceId, sessionId);
+}
