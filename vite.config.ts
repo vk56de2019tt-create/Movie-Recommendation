@@ -50,17 +50,30 @@ export default defineConfig(({command}) => {
             return;
           }
           const srcAssets = path.resolve(__dirname, 'src/assets');
-          if (!fs.existsSync(srcAssets)) {
-            return;
+          if (fs.existsSync(srcAssets)) {
+            const targets = [
+              path.resolve(__dirname, 'dist/src/assets'),
+              path.resolve(__dirname, 'dist/client/src/assets'),
+            ];
+            for (const target of targets) {
+              const parent = path.dirname(target);
+              if (fs.existsSync(parent)) {
+                fs.cpSync(srcAssets, target, {recursive: true, force: true});
+              }
+            }
           }
-          const targets = [
-            path.resolve(__dirname, 'dist/src/assets'),
-            path.resolve(__dirname, 'dist/client/src/assets'),
+          // Ensure .dev.vars or local secret files are never distributed in build output
+          const forbiddenDistFiles = [
+            path.resolve(__dirname, 'dist/reelmark/.dev.vars'),
+            path.resolve(__dirname, 'dist/.dev.vars'),
           ];
-          for (const target of targets) {
-            const parent = path.dirname(target);
-            if (fs.existsSync(parent)) {
-              fs.cpSync(srcAssets, target, {recursive: true, force: true});
+          for (const file of forbiddenDistFiles) {
+            if (fs.existsSync(file)) {
+              try {
+                fs.unlinkSync(file);
+              } catch {
+                // ignore
+              }
             }
           }
         },
