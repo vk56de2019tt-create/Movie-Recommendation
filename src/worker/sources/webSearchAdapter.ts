@@ -12,6 +12,24 @@ export interface WebSearchResultItem {
   provider: string;
 }
 
+const WEB_PROVIDER_TIMEOUTS: Record<string, number> = {
+  'Brave Web Search': 8000,
+  'Tavily Web Search': 8000,
+  'Serper Web Search': 8000,
+  'SearXNG Instance': 6000,
+  'DuckDuckGo Web': 6000,
+  'Community Web Index (Reddit)': 7000,
+  'HN Web Index (Algolia)': 7000,
+};
+
+function webTimeout(provider: string): number {
+  return WEB_PROVIDER_TIMEOUTS[provider] ?? 6500;
+}
+
+function isPublicWebEndpoint(provider: string): boolean {
+  return /DuckDuckGo|Reddit|Algolia|SearXNG/i.test(provider);
+}
+
 function cleanWebCandidateTitle(rawTitle: string): string {
   return rawTitle
     .replace(/\s*[-|–—]\s*(YouTube|IMDb|Wikipedia|Letterboxd|Vimeo|Rotten Tomatoes|Reddit|MUBI|TV Tropes).*$/i, '')
@@ -51,7 +69,11 @@ function classifyHttpFailure(
 
   let statusCategory: ProviderStatusCategory = 'unreachable';
   let detail = `HTTP ${resp.status}`;
-  if (resp.status === 401 || resp.status === 403) {
+  if (isPublicWebEndpoint(provider) && (resp.status === 202 || resp.status === 403 || resp.status === 503)) {
+    // Public endpoints answer with anti-bot challenges, not credential failures.
+    statusCategory = 'unreachable';
+    detail = `${provider} returned an anti-bot/challenge response (HTTP ${resp.status}).`;
+  } else if (resp.status === 401 || resp.status === 403) {
     statusCategory = 'unauthorized';
     detail = sanitizeDiagnosticDetail(`${provider} rejected API credentials (HTTP ${resp.status}).`, env);
   } else if (resp.status === 429) {
@@ -117,6 +139,7 @@ async function queryBraveSearch(
   const resp = await budget.runFetch(
     `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=8`,
     {headers: {'X-Subscription-Token': cfg.apiKey, Accept: 'application/json'}},
+    webTimeout('Brave Web Search'),
   );
   const latencyMs = Date.now() - started;
 
@@ -205,7 +228,7 @@ async function queryTavilySearch(
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({api_key: cfg.apiKey, query, search_depth: 'basic', max_results: 8}),
-  });
+  }, webTimeout('Tavily Web Search'));
   const latencyMs = Date.now() - started;
 
   if (!resp || !resp.ok) {
@@ -297,7 +320,7 @@ export async function querySerperSearch(
     method: 'POST',
     headers: {'Content-Type': 'application/json', 'X-API-KEY': cfg.apiKey},
     body: JSON.stringify({q: query, num: 15}),
-  });
+  }, webTimeout('Serper Web Search'));
   const latencyMs = Date.now() - started;
 
   if (!resp || !resp.ok) {
@@ -394,7 +417,7 @@ async function querySearxngSearch(
     };
   }
   const started = Date.now();
-  const resp = await budget.runFetch(`${cfg.baseUrl}/search?q=${encodeURIComponent(query)}&format=json`);
+  const resp = await budget.runFetch(`${cfg.baseUrl}/search?q=${encodeURIComponent(query)}&format=json`, {}, webTimeout('SearXNG Instance'));
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return classifyHttpFailure('SearXNG Instance', resp, latencyMs, env);
@@ -461,7 +484,7 @@ async function queryDuckDuckGoLite(
   const started = Date.now();
   const resp = await budget.runFetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
     headers: {Accept: 'text/html'},
-  });
+  }, webTimeout('DuckDuckGo Web'));
   const latencyMs = Date.now() - started;
   if (!resp || resp.status !== 200) {
     return classifyHttpFailure('DuckDuckGo Web', resp, latencyMs, env);
@@ -541,6 +564,7 @@ async function queryRedditOpenSearch(
   const resp = await budget.runFetch(
     `https://www.reddit.com/search.json?q=${encodeURIComponent(query)}&limit=6&sort=relevance`,
     {headers: {Accept: 'application/json'}},
+    webTimeout('Community Web Index (Reddit)'),
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
@@ -626,6 +650,8 @@ async function queryHackerNewsAlgolia(
   const started = Date.now();
   const resp = await budget.runFetch(
     `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(query)}&tags=story&hitsPerPage=6`,
+    {},
+    webTimeout('HN Web Index (Algolia)'),
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
@@ -687,53 +713,63 @@ export class WebSearchAdapter {
     budget: RequestBudget,
   ): Promise<{items: WebSearchResultItem[]; statuses: SourceProviderStatus[]}> {
     const cfg = resolveRuntimeConfig(env);
-    const configuredTasks: Array<Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}>> = [];
     const statuses: SourceProviderStatus[] = [];
-
-    if (cfg.braveSearch.configured) configuredTasks.push(queryBraveSearch(query, env, budget));
-    if (cfg.tavily.configured) configuredTasks.push(queryTavilySearch(query, env, budget));
-    if (cfg.serper.configured) configuredTasks.push(querySerperSearch(query, env, budget));
-    if (cfg.searxng.configured) configuredTasks.push(querySearxngSearch(query, env, budget));
-
-    const hasPaidOrConfiguredApi = configuredTasks.length > 0;
     const allItems: WebSearchResultItem[] = [];
 
-    if (hasPaidOrConfiguredApi) {
-      const configuredResults = await Promise.all(configuredTasks);
-      for (const res of configuredResults) {
-        statuses.push(res.status);
-        allItems.push(...res.items);
-      }
+    // Free, keyless community indexes are always the first choice.
+    const keylessRes = await Promise.all([
+      queryDuckDuckGoLite(query, env, budget),
+      queryRedditOpenSearch(query, env, budget),
+      queryHackerNewsAlgolia(query, env, budget),
+    ]);
+    for (const res of keylessRes) {
+      statuses.push(res.status);
+      allItems.push(...res.items);
+    }
 
-      // Add keyless community discovery index (HN) cleanly, plus DuckDuckGo/Reddit fallback only if configured search failed or returned 0 items
-      const keylessTasks: Array<Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}>> = [
-        queryHackerNewsAlgolia(query, env, budget),
-      ];
-      if (allItems.length === 0) {
-        keylessTasks.push(queryDuckDuckGoLite(query, env, budget), queryRedditOpenSearch(query, env, budget));
+    const configuredPaidTasks: Array<Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}>> = [];
+    if (cfg.braveSearch.configured) configuredPaidTasks.push(queryBraveSearch(query, env, budget));
+    if (cfg.tavily.configured) configuredPaidTasks.push(queryTavilySearch(query, env, budget));
+    if (cfg.serper.configured) configuredPaidTasks.push(querySerperSearch(query, env, budget));
+    if (cfg.searxng.configured) configuredPaidTasks.push(querySearxngSearch(query, env, budget));
+
+    if (configuredPaidTasks.length === 0) {
+      if (!cfg.serper.configured) {
+        statuses.push({
+          provider: 'Serper Web Search',
+          category: 'web_search',
+          status: 'unconfigured',
+          statusCategory: 'unconfigured',
+          resultCount: 0,
+          detail: 'Using keyless open web search channels.',
+        });
       }
-      const keylessRes = await Promise.all(keylessTasks);
-      for (const res of keylessRes) {
+      return {items: allItems, statuses};
+    }
+
+    // Keyed providers only supplement sparse or failed keyless results, keeping free services primary.
+    if (allItems.length < 4) {
+      const paidRes = await Promise.all(configuredPaidTasks);
+      for (const res of paidRes) {
         statuses.push(res.status);
         allItems.push(...res.items);
       }
     } else {
-      statuses.push({
-        provider: 'Serper Web Search',
-        category: 'web_search',
-        status: 'unconfigured',
-        statusCategory: 'unconfigured',
-        resultCount: 0,
-        detail: 'Using keyless open web search channels.',
-      });
-      const keylessRes = await Promise.all([
-        queryDuckDuckGoLite(query, env, budget),
-        queryRedditOpenSearch(query, env, budget),
-        queryHackerNewsAlgolia(query, env, budget),
-      ]);
-      for (const res of keylessRes) {
-        statuses.push(res.status);
-        allItems.push(...res.items);
+      const configuredPaidNames = [
+        cfg.braveSearch.configured ? 'Brave Web Search' : null,
+        cfg.tavily.configured ? 'Tavily Web Search' : null,
+        cfg.serper.configured ? 'Serper Web Search' : null,
+        cfg.searxng.configured ? 'SearXNG Instance' : null,
+      ].filter((name): name is string => Boolean(name));
+      for (const name of configuredPaidNames) {
+        statuses.push({
+          provider: name,
+          category: 'web_search',
+          status: 'not_run',
+          statusCategory: 'not_run',
+          resultCount: 0,
+          detail: 'Skipped: free keyless providers returned sufficient results.',
+        });
       }
     }
 

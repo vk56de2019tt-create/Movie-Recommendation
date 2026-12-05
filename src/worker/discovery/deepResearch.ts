@@ -31,6 +31,7 @@ import {
   matchesRequestedCategory,
   validateWatchableCandidate,
 } from '../sources/candidateValidator';
+import {asStringArray} from '../../shared/coerce';
 import {mergeRawCandidates, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
@@ -42,7 +43,10 @@ import {
   evidenceFitFactors,
   evidenceRationale,
   loadWorkspaceDiscoveryContext,
+  recheckDiscoveredTitles,
+  resolveHardConstraints,
   sumMatchScoreBreakdown,
+  type HardConstraintSet,
 } from './contextBuilder';
 import {resolveMediaConstraint} from './similarityEngine';
 
@@ -62,6 +66,25 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+/** Ensures array fields survive round-trips through storage even if a model emitted strings. */
+function sanitizeIntent(intent: InterpretedIntent, fallback: InterpretedIntent): InterpretedIntent {
+  const arr = (value: unknown, fb: string[]) => {
+    const parsed = asStringArray(value);
+    return parsed.length ? parsed : fb;
+  };
+  return {
+    ...intent,
+    moods: arr(intent.moods, fallback.moods),
+    genres: arr(intent.genres, fallback.genres),
+    themes: arr(intent.themes, fallback.themes),
+    narrativeStyle: arr(intent.narrativeStyle, fallback.narrativeStyle),
+    characterArchetypes: arr(intent.characterArchetypes, fallback.characterArchetypes),
+    avoid: arr(intent.avoid, fallback.avoid),
+    anchorTitles: arr(intent.anchorTitles, fallback.anchorTitles),
+    searchQueries: arr(intent.searchQueries, fallback.searchQueries),
+  };
 }
 
 export async function getResearchSessionView(
@@ -127,6 +150,10 @@ export async function getResearchSessionView(
         language: string | null;
         creators: string | null;
         description: string | null;
+        genres_json: string | null;
+        moods_json: string | null;
+        themes_json: string | null;
+        format: string | null;
         sources_json: string;
         investigated: number;
         verified: number;
@@ -159,6 +186,10 @@ export async function getResearchSessionView(
     language: c.language,
     creators: c.creators,
     description: c.description,
+    format: (c.format === 'animation' || c.format === 'live_action' || c.format === 'hybrid' ? c.format : 'unknown'),
+    genres: safeJsonParse<string[]>(c.genres_json, []),
+    moods: safeJsonParse<string[]>(c.moods_json, []),
+    themes: safeJsonParse<string[]>(c.themes_json, []),
     sources: safeJsonParse<SourceLink[]>(c.sources_json, []),
     investigated: Boolean(c.investigated),
     verified: Boolean(c.verified),
@@ -203,10 +234,14 @@ export async function startDeepResearch(
     : mediaConstraint.category === payload.filters.category
       ? payload.filters
       : {...payload.filters, category: mediaConstraint.category};
+  const hardConstraints = resolveHardConstraints(payload.query, filters);
+  const constraintMessage = mediaConstraint.conflict?.message || hardConstraints.conflict;
   const sessionId = crypto.randomUUID();
   const now = new Date().toISOString();
-  const status = mediaConstraint.conflict ? 'failed' : 'in_progress';
-  const errorMessage = mediaConstraint.conflict?.message || null;
+  const status = constraintMessage ? 'failed' : 'in_progress';
+  const errorMessage = constraintMessage
+    ? `${constraintMessage} No provider requests were made.`.trim()
+    : null;
 
   await env.DB.prepare(
     `INSERT INTO research_sessions
@@ -333,7 +368,9 @@ export async function stepDeepResearch(
   const overrides = safeJsonParse<TemporaryOverrides>(row.overrides_json, {});
   const budget = new RequestBudget(16, 4);
   const nim = new NimClient(env);
+  const researchNim = nim.forRole('deep_research');
   const ctx = await loadWorkspaceDiscoveryContext(env.DB, workspaceId, overrides);
+  const hardConstraints: HardConstraintSet = resolveHardConstraints(row.query, filters);
   const now = new Date().toISOString();
 
   // STAGE 1: Understand request & develop multi-angle search strategy
@@ -393,16 +430,32 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       stage1LatencyMs = nimRes.latencyMs;
       if (nimRes.ok && nimRes.data) {
         stage1NimOk = true;
+        const modelIntent = nimRes.data.intent || {};
+        const nimMoods = asStringArray(modelIntent.moods);
+        const nimGenres = asStringArray(modelIntent.genres);
+        const nimThemes = asStringArray(modelIntent.themes);
+        const nimTrajectories = asStringArray(modelIntent.narrativeStyle);
+        const nimArchetypes = asStringArray(modelIntent.characterArchetypes);
+        const nimStrategies = asStringArray(nimRes.data.strategies);
+        const nimConcepts = asStringArray(nimRes.data.expandedConcepts);
         intent = {
           ...baseIntent,
-          ...(nimRes.data.intent || {}),
-          avoid: [...new Set([...(nimRes.data.intent?.avoid || []), ...baseIntent.avoid])],
+          ...modelIntent,
+          moods: nimMoods.length ? nimMoods : baseIntent.moods,
+          genres: nimGenres.length ? nimGenres : baseIntent.genres,
+          themes: nimThemes.length ? nimThemes : baseIntent.themes,
+          narrativeStyle: nimTrajectories.length ? nimTrajectories : baseIntent.narrativeStyle,
+          characterArchetypes: nimArchetypes.length ? nimArchetypes : baseIntent.characterArchetypes,
+          avoid: [...new Set([...asStringArray(modelIntent.avoid), ...baseIntent.avoid])],
+          anchorTitles: asStringArray(modelIntent.anchorTitles).length
+            ? asStringArray(modelIntent.anchorTitles)
+            : baseIntent.anchorTitles,
         };
-        if (nimRes.data.strategies?.length) {
-          strategies = nimRes.data.strategies.slice(0, 8);
+        if (nimStrategies.length) {
+          strategies = nimStrategies.slice(0, 8);
         }
-        if (nimRes.data.expandedConcepts?.length) {
-          expandedConcepts = nimRes.data.expandedConcepts.slice(0, 15);
+        if (nimConcepts.length) {
+          expandedConcepts = nimConcepts.slice(0, 15);
         }
       } else {
         stage1NimErrorType = nimRes.errorType;
@@ -499,8 +552,8 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     const candidateStmts = merged.map((c) =>
       env.DB.prepare(
         `INSERT OR IGNORE INTO research_candidates
-         (id, session_id, workspace_id, normalized_key, title, category, year, runtime_minutes, country, language, creators, description, sources_json, investigated, verified, match_score, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)`,
+         (id, session_id, workspace_id, normalized_key, title, category, year, runtime_minutes, country, language, creators, description, genres_json, moods_json, themes_json, format, sources_json, investigated, verified, match_score, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)`,
       ).bind(
         crypto.randomUUID(),
         sessionId,
@@ -514,6 +567,10 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         c.language ?? null,
         c.creators ?? null,
         c.description,
+        JSON.stringify(c.genres || []),
+        JSON.stringify(c.moods || []),
+        JSON.stringify(c.themes || []),
+        c.format || 'unknown',
         JSON.stringify(c.sources),
         now,
       ),
@@ -614,9 +671,10 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
 
   // STAGE 4: Verify information across sources & enforce exclusions
   if (row.current_stage === 3) {
-    const intent = safeJsonParse<InterpretedIntent>(
-      row.interpreted_intent_json,
-      deterministicInterpretPrompt(row.query, row.category, filters, overrides),
+    const intentFallback = deterministicInterpretPrompt(row.query, row.category, filters, overrides);
+    const intent = sanitizeIntent(
+      safeJsonParse<InterpretedIntent>(row.interpreted_intent_json, intentFallback),
+      intentFallback,
     );
     const candidateRows = await env.DB.prepare(
       `SELECT * FROM research_candidates WHERE session_id = ? AND workspace_id = ?`,
@@ -633,6 +691,10 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         language: string | null;
         creators: string | null;
         description: string | null;
+        genres_json: string | null;
+        moods_json: string | null;
+        themes_json: string | null;
+        format: string | null;
         sources_json: string;
       }>();
 
@@ -656,9 +718,10 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         country: c.country,
         language: c.language,
         creators: c.creators,
-        genres: [],
-        moods: [],
-        themes: [],
+        format: c.format === 'animation' || c.format === 'live_action' || c.format === 'hybrid' ? c.format : 'unknown',
+        genres: safeJsonParse<string[]>(c.genres_json, []),
+        moods: safeJsonParse<string[]>(c.moods_json, []),
+        themes: safeJsonParse<string[]>(c.themes_json, []),
         description: c.description || '',
         sources,
       };
@@ -673,7 +736,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
           ? `Media type (${val.classifiedCategory}) does not match requested category (${filters.category})`
           : null;
       const exclusionReason =
-        checkCandidateExcluded(rawLike, ctx, filters, intent.avoid) ||
+        checkCandidateExcluded(rawLike, ctx, filters, intent.avoid, [], hardConstraints) ||
         (!val.valid ? val.reason || 'Failed candidate validation' : null) ||
         categoryFail;
       const isVerified =
@@ -721,9 +784,10 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
 
   // STAGE 5: Compare results, rank, and generate grounded detailed explanations
   if (row.current_stage === 4) {
-    const intent = safeJsonParse<InterpretedIntent>(
-      row.interpreted_intent_json,
-      deterministicInterpretPrompt(row.query, row.category, filters, overrides),
+    const intentFallback = deterministicInterpretPrompt(row.query, row.category, filters, overrides);
+    const intent = sanitizeIntent(
+      safeJsonParse<InterpretedIntent>(row.interpreted_intent_json, intentFallback),
+      intentFallback,
     );
     const candidateRows = await env.DB.prepare(
       `SELECT * FROM research_candidates
@@ -741,6 +805,10 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         language: string | null;
         creators: string | null;
         description: string | null;
+        genres_json: string | null;
+        moods_json: string | null;
+        themes_json: string | null;
+        format: string | null;
         sources_json: string;
         verified: number;
       }>();
@@ -754,9 +822,10 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       country: c.country,
       language: c.language,
       creators: c.creators,
-      genres: [],
-      moods: [],
-      themes: [],
+      format: c.format === 'animation' || c.format === 'live_action' || c.format === 'hybrid' ? c.format : 'unknown',
+      genres: safeJsonParse<string[]>(c.genres_json, []),
+      moods: safeJsonParse<string[]>(c.moods_json, []),
+      themes: safeJsonParse<string[]>(c.themes_json, []),
       description: c.description || '',
       popularityHint: c.verified ? 'cult_indie' : 'obscure_deep_cut',
       sources: safeJsonParse<SourceLink[]>(c.sources_json, []),
@@ -773,7 +842,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     }>(row.search_plan_json, {});
 
     const evidenceIntent = deterministicInterpretPrompt(row.query, row.category, filters, overrides);
-    const deterministic = deterministicScoreAndFormat(pool, row.query, evidenceIntent, ctx, filters, 'obscurity', 10);
+    const deterministic = deterministicScoreAndFormat(pool, row.query, evidenceIntent, ctx, filters, 'obscurity', 10, {}, hardConstraints);
     const trustedCatalogCount = pool.filter((candidate) =>
       isCrediblyVerifiedBySources(
         candidate.title,
@@ -815,7 +884,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         description: c.description.slice(0, 1500),
       }));
 
-      const nimRes = await nim.completeJson<{
+      const nimRes = await researchNim.completeJson<{
         ranked?: Array<{
           index: number;
           premiseSimilarity?: number;
@@ -890,7 +959,7 @@ Candidates: ${JSON.stringify(compact)}`,
           );
           const rawScore = sumMatchScoreBreakdown(breakdown);
           const confidence = breakdown.confidence;
-          if (confidence === 'insufficient') continue;
+          if (rawScore < 7 || (breakdown.evidenceDetails || []).length === 0) continue;
 
           nimRanked.push({
             itemKey: raw.normalizedKey,
@@ -940,6 +1009,7 @@ Candidates: ${JSON.stringify(compact)}`,
       }
     }
 
+    finalResults = recheckDiscoveredTitles(finalResults, hardConstraints);
     const verifiedFinalCount = finalResults.filter((res) => res.verifiedBySources).length;
     const discoveryLeadCount = finalResults.length - verifiedFinalCount;
     executiveSummary = `${executiveSummary} Verification status: ${verifiedFinalCount} independently verified recommendations; ${discoveryLeadCount} discovery leads, not counted as verified.`;
@@ -966,7 +1036,7 @@ Candidates: ${JSON.stringify(compact)}`,
       nimStatusCategory,
       nimLatencyMs,
       serperConfigured: runtimeCfg.serper.configured,
-      serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'ok' : 'unconfigured'),
+      serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'not_run' : 'unconfigured'),
       serperLatencyMs: serperStatus?.latencyMs,
       analysisStageSuccess: Boolean(savedPlan.nimAnalysisOk),
       rankingStageSuccess,

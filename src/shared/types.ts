@@ -67,7 +67,10 @@ export interface MatchScoreBreakdown {
 export interface MatchEvidenceDetail {
   dimension: 'premise' | 'genre' | 'narrative' | 'character' | 'mood';
   source: 'synopsis' | 'genres' | 'themes' | 'moods';
+  field: string;
   excerpt: string;
+  provider: string;
+  sourceUrl: string;
 }
 
 export interface DiscoveredTitle {
@@ -145,6 +148,8 @@ export interface SimilarityProfile {
     rationale: string;
   }>;
   analysisSource: 'nim_tool_agent' | 'nim_analysis' | 'deterministic_metadata_analysis';
+  /** Natural-language modifiers explicitly requested (e.g. "darker", "British"). */
+  modifiers?: string[];
 }
 
 export type ProviderStatusCategory =
@@ -157,7 +162,9 @@ export type ProviderStatusCategory =
   | 'unreachable'
   | 'server_error'
   | 'invalid_response'
-  | 'budget_skipped';
+  | 'budget_skipped'
+  /** Provider was deliberately not consulted this request (e.g. free providers already sufficed). */
+  | 'not_run';
 
 export interface AiDiagnostics {
   configuredModel: string;
@@ -170,6 +177,8 @@ export interface AiDiagnostics {
   serperLatencyMs?: number;
   analysisStageSuccess?: boolean;
   rankingStageSuccess?: boolean;
+  analysisStatusCategory?: ProviderStatusCategory;
+  rankingStatusCategory?: ProviderStatusCategory;
   configSource?: 'worker_binding' | 'process_env' | 'unset';
   fallbackUsed: boolean;
   fallbackReason?: string;
@@ -222,7 +231,7 @@ export interface InterpretedIntent {
 export interface SourceProviderStatus {
   provider: string;
   category: 'structured_catalog' | 'web_search' | 'optional_api';
-  status: 'ok' | 'empty' | 'unavailable' | 'unconfigured' | 'budget_skipped';
+  status: 'ok' | 'empty' | 'unavailable' | 'unconfigured' | 'budget_skipped' | 'not_run';
   statusCategory?: ProviderStatusCategory;
   resultCount: number;
   latencyMs?: number;
@@ -258,6 +267,10 @@ export interface ResearchCandidateView {
   country?: string | null;
   language?: string | null;
   creators?: string | null;
+  format?: 'animation' | 'live_action' | 'hybrid' | 'unknown';
+  genres: string[];
+  moods: string[];
+  themes: string[];
   description?: string | null;
   sources: SourceLink[];
   investigated: boolean;

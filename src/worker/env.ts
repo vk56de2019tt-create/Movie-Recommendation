@@ -7,6 +7,10 @@ export interface WorkerEnv {
   NVIDIA_NIM_API_KEY?: string;
   NVIDIA_NIM_BASE_URL?: string;
   NVIDIA_NIM_MODEL?: string;
+  NVIDIA_NIM_ANALYSIS_MODEL?: string;
+  NVIDIA_NIM_RANKING_MODEL?: string;
+  NVIDIA_NIM_DEEP_RESEARCH_MODEL?: string;
+  NVIDIA_NIM_VERIFICATION_MODEL?: string;
   TMDB_API_KEY?: string;
   YOUTUBE_API_KEY?: string;
   BRAVE_SEARCH_API_KEY?: string;

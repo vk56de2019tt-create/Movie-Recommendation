@@ -206,6 +206,9 @@ export function classifyMediaType(
 
 export function isListicleOrArticleTitle(title: string): boolean {
   const lower = title.trim().toLowerCase();
+  if (/^\d+\s+(?:[a-z-]+\s+){0,4}(?:best|top|greatest|must[- ]see|essential|hidden|underrated|great)\b.*\b(movies?|films?|shows?|series|documentar(y|ies))\b/.test(lower)) {
+    return true;
+  }
   if (/^\d+\s+(best|top|great|shows|movies|films|series|hidden|underrated)\b/.test(lower)) {
     return true;
   }

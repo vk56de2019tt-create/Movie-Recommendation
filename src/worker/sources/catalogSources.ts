@@ -12,6 +12,19 @@ import {
 
 import {classifyMediaType} from './candidateValidator';
 
+// Provider-specific timeouts: slow or strict endpoints get their own budget instead
+// of the shared default, so one sluggish catalog cannot starve the rest of a request.
+const PROVIDER_TIMEOUTS = {
+  wikipedia: 9000,
+  wikipediaSummary: 8000,
+  wikidata: 9000,
+  tvmaze: 8000,
+  jikan: 6000,
+  internetArchive: 9000,
+  tmdb: 7000,
+  youtube: 7000,
+} as const;
+
 function catalogErrorStatus(
   provider: string,
   category: 'structured_catalog' | 'optional_api',
@@ -52,7 +65,7 @@ export async function searchWikipedia(
   budget: RequestBudget,
   limit = 7,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
-  const cacheKey = `cache:wiki:v3:${await sha256Hex(`${query}|${limit}`)}`;
+  const cacheKey = `cache:wiki:v4:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
     return {
@@ -81,7 +94,7 @@ export async function searchWikipedia(
 
   const started = Date.now();
   const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=${limit}&format=json&origin=*`;
-  const resp = await budget.runFetch(url);
+  const resp = await budget.runFetch(url, {}, PROVIDER_TIMEOUTS.wikipedia);
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
@@ -169,7 +182,7 @@ export async function investigateWikipediaPage(
   budget: RequestBudget,
 ): Promise<{extract: string; image?: string | null; url: string} | null> {
   const cleanSegment = encodeURIComponent(pageTitle.replace(/ /g, '_'));
-  const cacheKey = `cache:wikisum:${await sha256Hex(cleanSegment)}`;
+  const cacheKey = `cache:wikisum:v2:${await sha256Hex(cleanSegment)}`;
   const cached = await kvGetJson<{extract: string; image?: string | null; url: string}>(env.CACHE_KV, cacheKey);
   if (cached) {
     return cached;
@@ -177,7 +190,7 @@ export async function investigateWikipediaPage(
   if (!budget.canSpend(1)) {
     return null;
   }
-  const resp = await budget.runFetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${cleanSegment}`);
+  const resp = await budget.runFetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${cleanSegment}`, {}, PROVIDER_TIMEOUTS.wikipediaSummary);
   if (!resp || !resp.ok) {
     return null;
   }
@@ -238,7 +251,7 @@ export async function searchWikidata(
 
   const started = Date.now();
   const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(query)}&language=en&type=item&limit=${limit}&format=json&origin=*`;
-  const resp = await budget.runFetch(url);
+  const resp = await budget.runFetch(url, {}, PROVIDER_TIMEOUTS.wikidata);
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
@@ -343,7 +356,7 @@ export async function searchTVMaze(
   }
 
   const started = Date.now();
-  const resp = await budget.runFetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`);
+  const resp = await budget.runFetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`, {}, PROVIDER_TIMEOUTS.tvmaze);
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
@@ -476,6 +489,8 @@ export async function searchJikan(
   const started = Date.now();
   const resp = await budget.runFetch(
     `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=${limit}&sfw=true`,
+    {},
+    PROVIDER_TIMEOUTS.jikan,
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
@@ -609,7 +624,7 @@ export async function searchInternetArchive(
     `&fl[]=identifier&fl[]=title&fl[]=description&fl[]=year&fl[]=creator&fl[]=subject&rows=${limit}&page=1&output=json`;
 
   const started = Date.now();
-  const resp = await budget.runFetch(url);
+  const resp = await budget.runFetch(url, {}, PROVIDER_TIMEOUTS.internetArchive);
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
     return {
@@ -732,6 +747,8 @@ export async function searchOptionalTmdb(
   const started = Date.now();
   const resp = await budget.runFetch(
     `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(cfg.apiKey)}&query=${encodeURIComponent(query)}&include_adult=false`,
+    {},
+    PROVIDER_TIMEOUTS.tmdb,
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
@@ -848,6 +865,8 @@ export async function searchOptionalYouTube(
   const started = Date.now();
   const resp = await budget.runFetch(
     `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=${limit}&q=${encodeURIComponent(query)}&key=${encodeURIComponent(cfg.apiKey)}`,
+    {},
+    PROVIDER_TIMEOUTS.youtube,
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {

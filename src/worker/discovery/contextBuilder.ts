@@ -109,12 +109,310 @@ export async function loadWorkspaceDiscoveryContext(
   };
 }
 
+export interface HardConstraintSet {
+  yearMin?: number;
+  yearMax?: number;
+  runtimeMin?: number;
+  runtimeMax?: number;
+  country?: string;
+  language?: string;
+  format?: 'animation' | 'live_action' | 'hybrid';
+  /** Human-readable constraints that were explicitly requested by the user. */
+  requested: string[];
+  /** A deterministic contradiction that should stop provider calls. */
+  conflict?: string;
+}
+
+const COUNTRY_ALIASES: Record<string, string[]> = {
+  'united kingdom': ['united kingdom', 'british', 'uk', 'england', 'scotland', 'wales', 'northern ireland'],
+  japan: ['japan', 'japanese'],
+  france: ['france', 'french'],
+  'south korea': ['south korea', 'korean'],
+  germany: ['germany', 'german'],
+  canada: ['canada', 'canadian'],
+  australia: ['australia', 'australian'],
+  ireland: ['ireland', 'irish'],
+  india: ['india', 'indian'],
+  spain: ['spain', 'spanish'],
+  italy: ['italy', 'italian'],
+  denmark: ['denmark', 'danish'],
+  sweden: ['sweden', 'swedish'],
+  norway: ['norway', 'norwegian'],
+};
+
+function filterRuntimeLimits(runtime: DiscoveryFilters['runtime']): {min?: number; max?: number} {
+  switch (runtime) {
+    case 'short_under_30':
+      return {max: 35};
+    case 'under_90':
+      return {max: 95};
+    case 'under_120':
+      return {max: 125};
+    case 'feature_120_plus':
+      return {min: 110};
+    default:
+      return {};
+  }
+}
+
+function filterYearLimits(releasePeriod: DiscoveryFilters['releasePeriod']): {min?: number; max?: number} {
+  switch (releasePeriod) {
+    case 'pre_1980':
+      return {max: 1979};
+    case '1980s_1990s':
+      return {min: 1980, max: 1999};
+    case '2000s_2010s':
+      return {min: 2000, max: 2019};
+    case '2020s':
+      return {min: 2020};
+    default:
+      return {};
+  }
+}
+
+function inferCountryFromQuery(lower: string): string | undefined {
+  const rules: Array<[RegExp, string]> = [
+    [/\b(?:british|britain|uk|united kingdom|england)\b/i, 'United Kingdom'],
+    [/\b(?:japanese|japan)\b/i, 'Japan'],
+    [/\b(?:french|france)\b/i, 'France'],
+    [/\b(?:korean|south korea)\b/i, 'South Korea'],
+    [/\b(?:german|germany)\b/i, 'Germany'],
+    [/\b(?:canadian|canada)\b/i, 'Canada'],
+    [/\b(?:australian|australia)\b/i, 'Australia'],
+    [/\b(?:irish|ireland)\b/i, 'Ireland'],
+    [/\b(?:indian|india)\b/i, 'India'],
+    [/\b(?:spanish|spain)\b/i, 'Spain'],
+    [/\b(?:italian|italy)\b/i, 'Italy'],
+    [/\b(?:danish|denmark)\b/i, 'Denmark'],
+    [/\b(?:swedish|sweden)\b/i, 'Sweden'],
+    [/\b(?:norwegian|norway)\b/i, 'Norway'],
+  ];
+  for (const [pattern, country] of rules) {
+    if (pattern.test(lower)) return country;
+  }
+  return undefined;
+}
+
+function inferLanguageFromQuery(lower: string): string | undefined {
+  if (/\benglish[- ]language\b|\bin english\b|\benglish spoken\b/i.test(lower)) return 'English';
+  if (/\bjapanese[- ]language\b|\bin japanese\b/i.test(lower)) return 'Japanese';
+  if (/\bfrench[- ]language\b|\bin french\b/i.test(lower)) return 'French';
+  if (/\bkorean[- ]language\b|\bin korean\b/i.test(lower)) return 'Korean';
+  if (/\bspanish[- ]language\b|\bin spanish\b/i.test(lower)) return 'Spanish';
+  return undefined;
+}
+
+/**
+ * Converts explicit filters and natural-language hard constraints into one deterministic set.
+ * Contradictions are detected here, before any provider request is made.
+ */
+export function resolveHardConstraints(query: string, filters: DiscoveryFilters): HardConstraintSet {
+  const lower = (query || '').toLowerCase();
+  const requested: string[] = [];
+  const filterRuntime = filterRuntimeLimits(filters.runtime);
+  const filterYears = filterYearLimits(filters.releasePeriod);
+
+  let yearMin = filterYears.min;
+  let yearMax = filterYears.max;
+  let runtimeMin = filterRuntime.min;
+  let runtimeMax = filterRuntime.max;
+  let country = filters.country;
+  const language = filters.language;
+  let format: HardConstraintSet['format'] =
+    filters.animationStyle === 'animation' || filters.animationStyle === 'live_action' || filters.animationStyle === 'hybrid'
+      ? filters.animationStyle
+      : undefined;
+
+  if (filters.country) requested.push(`country=${filters.country}`);
+  if (filters.language) requested.push(`language=${filters.language}`);
+  if (filters.releasePeriod) requested.push(`period=${filters.releasePeriod}`);
+  if (filters.runtime && filters.runtime !== 'any') requested.push(`runtime=${filters.runtime}`);
+
+  const decadeMatch = lower.match(/\b(18[0-9]0|19[2-9]0|20[0-3]0)s\b/);
+  if (decadeMatch) {
+    const start = Number(decadeMatch[1]);
+    // "the 1800s" colloquially spans the whole 19th century.
+    const end = start === 1800 ? 1899 : start + 9;
+    yearMin = Math.max(yearMin ?? start, start);
+    yearMax = Math.min(yearMax ?? end, end);
+    requested.push(`release decade=${decadeMatch[0]}`);
+  } else if (/\b(?:18|19|20)\d{2}\b/.test(lower)) {
+    // Only treat a bare year as a release constraint when the query explicitly scopes it.
+    const yearMatch = lower.match(
+      /(?:\bfrom\b|\bin\b|\bset\s+in\b|\breleased\s+in\b|\bonly\s+(?:want\s+)?(?:movies?|films?|shows?|series?)?\s*(?:from|in)?)\s*((?:18|19|20)\d{2})\b/,
+    );
+    if (yearMatch) {
+      const yr = Number(yearMatch[1]);
+      yearMin = Math.max(yearMin ?? yr, yr);
+      yearMax = Math.min(yearMax ?? yr, yr);
+      requested.push(`release year=${yr}`);
+    }
+  }
+  if (!decadeMatch && !requested.some((r) => r.startsWith('release year')) && /\bold\b/i.test(lower) && /\b(?:movie|film|black and white)\b/i.test(lower)) {
+    yearMax = Math.min(yearMax ?? 1969, 1969);
+    requested.push('release year<=1969');
+  }
+
+  const underMinutes = lower.match(/\b(?:under|less\s+than|shorter\s+than|no\s+more\s+than|max(?:imum)?)\s*(\d{1,3})\s*(?:minutes?|mins?|m)\b/);
+  if (underMinutes) {
+    runtimeMax = Math.min(runtimeMax ?? Number(underMinutes[1]), Number(underMinutes[1]));
+    requested.push(`runtime<${underMinutes[1]}m`);
+  }
+  const overHours = lower.match(/\b(?:over|more\s+than|longer\s+than|at\s+least)\s*(\d{1,2})\s*(?:hours?|hrs?|h)\b/);
+  if (overHours) {
+    runtimeMin = Math.max(runtimeMin ?? Number(overHours[1]) * 60, Number(overHours[1]) * 60);
+    requested.push(`runtime>${Number(overHours[1]) * 60}m`);
+  }
+  const overMinutes = lower.match(/\b(?:over|more\s+than|longer\s+than|at\s+least)\s*(\d{2,3})\s*(?:minutes?|mins?|m)\b/);
+  if (overMinutes) {
+    runtimeMin = Math.max(runtimeMin ?? Number(overMinutes[1]), Number(overMinutes[1]));
+    requested.push(`runtime>${overMinutes[1]}m`);
+  }
+  const exactHours = lower.match(/\b(\d{1,2})[- ]hours?\s+(?:movie|film|runtime)\b/);
+  if (exactHours) {
+    const mins = Number(exactHours[1]) * 60;
+    runtimeMin = Math.max(runtimeMin ?? mins, mins);
+    requested.push(`runtime>=${mins}m`);
+  }
+
+  // "set in Japan" describes a story setting, not the production country — strip
+  // setting phrases before inferring country-of-origin constraints.
+  const countryScopeText = lower.replace(/\b(?:set|taking\s+place|takes\s+place|based|filmed)\s+in\s+[a-z][a-z\s'-]{2,40}/gi, ' ');
+  const queryCountry = inferCountryFromQuery(countryScopeText);
+  if (queryCountry) {
+    country = country || queryCountry;
+    requested.push(`country=${queryCountry}`);
+  }
+  const queryLanguage = inferLanguageFromQuery(lower);
+  const effectiveLanguage = language || queryLanguage;
+  if (queryLanguage && !language) requested.push(`language=${queryLanguage}`);
+
+  if (/\banimation\b|\banimated\b|\banime\b|\bcartoon\b/i.test(lower)) {
+    // Soft signal only: recorded as a requested preference, never a hard exclusion.
+  }
+
+  let conflict: string | undefined;
+  if (yearMin !== undefined && yearMax !== undefined && yearMin > yearMax) {
+    conflict = `Contradictory release-date constraints: ${yearMin}–${yearMax}.`;
+  }
+  if (runtimeMin !== undefined && runtimeMax !== undefined && runtimeMin > runtimeMax) {
+    conflict = `Contradictory runtime constraints: at least ${runtimeMin} minutes but no more than ${runtimeMax} minutes.`;
+  }
+  if (/\bblack\s+and\s+white\b/i.test(lower) && /\bcolorful\b|\bcolourful\b|\bin\s+color\b/i.test(lower)) {
+    conflict = conflict || 'Contradictory visual constraints: black-and-white and colorful cannot both describe the same print.';
+  }
+  if (/\bsilent\s+film\b/i.test(lower) && /\b(?:lots\s+of|much|heavy)\s+dialogue\b/i.test(lower)) {
+    conflict = conflict || 'Contradictory audio constraints: a silent film cannot contain extensive dialogue.';
+  }
+  if (/\brecommend\s+(?:a|any)\s+movie\b/i.test(lower) && /\b(?:don'?t|do\s+not)\s+recommend\s+(?:any\s+)?movies?\b/i.test(lower)) {
+    conflict = conflict || 'Contradictory request: recommends and forbids movie recommendations at the same time.';
+  }
+
+  return {
+    yearMin,
+    yearMax,
+    runtimeMin,
+    runtimeMax,
+    country,
+    language: effectiveLanguage,
+    format,
+    requested: [...new Set(requested)],
+    conflict,
+  };
+}
+
+function fieldContainsCountry(candidate: RawCandidate, country: string): boolean {
+  const wanted = country.toLowerCase();
+  const aliases = COUNTRY_ALIASES[wanted] || [wanted];
+  const blob = `${candidate.country || ''} ${candidate.description || ''} ${candidate.title}`.toLowerCase();
+  return aliases.some((alias) => new RegExp(`\\b${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(blob));
+}
+
+function fieldContainsLanguage(candidate: RawCandidate, language: string): boolean {
+  const wanted = language.toLowerCase();
+  const blob = `${candidate.language || ''} ${candidate.description || ''}`.toLowerCase();
+  if (blob.includes(wanted)) return true;
+  if (wanted === 'english') return /\benglish[- ]language\b|\bin english\b|\benglish\b/i.test(blob);
+  if (wanted === 'japanese') return /\bjapanese[- ]language\b|\bin japanese\b/i.test(blob);
+  if (wanted === 'french') return /\bfrench[- ]language\b|\bin french\b/i.test(blob);
+  return false;
+}
+
+export interface HardConstraintAssessment {
+  violation?: string;
+  unverified: string[];
+}
+
+export function assessHardConstraints(candidate: RawCandidate, constraints: HardConstraintSet | undefined): HardConstraintAssessment {
+  if (!constraints) return {unverified: []};
+  const unverified: string[] = [];
+
+  if (constraints.yearMin !== undefined || constraints.yearMax !== undefined) {
+    if (candidate.year == null) {
+      unverified.push('release year');
+    } else {
+      if (constraints.yearMin !== undefined && candidate.year < constraints.yearMin) {
+        return {violation: `Release year ${candidate.year} is before ${constraints.yearMin}`, unverified};
+      }
+      if (constraints.yearMax !== undefined && candidate.year > constraints.yearMax) {
+        return {violation: `Release year ${candidate.year} is after ${constraints.yearMax}`, unverified};
+      }
+    }
+  }
+
+  if (constraints.runtimeMin !== undefined || constraints.runtimeMax !== undefined) {
+    if (candidate.runtimeMinutes == null) {
+      unverified.push('runtime');
+    } else {
+      if (constraints.runtimeMin !== undefined && candidate.runtimeMinutes < constraints.runtimeMin) {
+        return {violation: `Runtime ${candidate.runtimeMinutes}m is below ${constraints.runtimeMin}m`, unverified};
+      }
+      if (constraints.runtimeMax !== undefined && candidate.runtimeMinutes > constraints.runtimeMax) {
+        return {violation: `Runtime ${candidate.runtimeMinutes}m exceeds ${constraints.runtimeMax}m`, unverified};
+      }
+    }
+  }
+
+  if (constraints.country) {
+    // Only explicit contradicting metadata is a violation; absence of country data
+    // is reported as unverified instead of silently counting as a match.
+    if (candidate.country) {
+      if (!fieldContainsCountry(candidate, constraints.country)) {
+        return {violation: `Country of production (${candidate.country}) does not match ${constraints.country}`, unverified};
+      }
+    } else {
+      unverified.push('country');
+    }
+  }
+
+  if (constraints.language) {
+    if (candidate.language) {
+      if (!fieldContainsLanguage(candidate, constraints.language)) {
+        return {violation: `Language (${candidate.language}) does not match ${constraints.language}`, unverified};
+      }
+    } else {
+      unverified.push('language');
+    }
+  }
+
+  if (constraints.format) {
+    if (!candidate.format || candidate.format === 'unknown') {
+      unverified.push('format');
+    } else if (candidate.format !== constraints.format) {
+      return {violation: `Format ${candidate.format} does not match ${constraints.format}`, unverified};
+    }
+  }
+
+  return {unverified};
+}
+
 export function checkCandidateExcluded(
   candidate: RawCandidate,
   ctx: WorkspaceDiscoveryContext,
   filters: DiscoveryFilters,
   intentAvoid: string[] = [],
   anchorExclusions: string[] = [],
+  constraints?: HardConstraintSet,
 ): string | null {
   if (ctx.hiddenItemKeys.has(candidate.normalizedKey)) {
     return 'Hidden in personal library';
@@ -161,7 +459,15 @@ export function checkCandidateExcluded(
 
   for (const anchor of anchorExclusions) {
     const clean = anchor.trim().toLowerCase();
-    if (clean.length >= 3 && titleLower === clean) {
+    if (clean.length < 3) continue;
+    // Match the reference itself, including disambiguated forms like
+    // "The Office (British TV series)" for the anchor "The Office".
+    const normalizedTitle = titleLower.replace(/[^a-z0-9]+/g, ' ').trim();
+    const normalizedAnchor = clean.replace(/[^a-z0-9]+/g, ' ').trim();
+    if (normalizedTitle === normalizedAnchor) {
+      return `Anchor title (${anchor})`;
+    }
+    if (new RegExp(`^${normalizedAnchor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|:|-|\\(|$)`).test(normalizedTitle)) {
       return `Anchor title (${anchor})`;
     }
   }
@@ -204,6 +510,11 @@ export function checkCandidateExcluded(
     if (filters.releasePeriod === '2020s' && yr < 2020) return 'Outside 2020s release period';
   }
 
+  if (constraints) {
+    const assessment = assessHardConstraints(candidate, constraints);
+    if (assessment.violation) return assessment.violation;
+  }
+
   return null;
 }
 
@@ -237,22 +548,44 @@ export function deterministicInterpretPrompt(
   ].filter((t) => lower.includes(t) || (overrides.temporaryMood || '').toLowerCase().includes(t));
 
   const inferredGenres = [
-    {pattern: /\b(?:sci[-\s]?fi|science fiction)\b/i, genre: 'Sci-Fi'},
-    {pattern: /\baction\b/i, genre: 'Action'},
+    {pattern: /\b(?:sci[-\s]?fi|science fiction|cyberpunk|space opera|first contact)\b/i, genre: 'Sci-Fi'},
+    {pattern: /\baction\b|\bminimal cgi\b|\bpractical stunts\b|\bheist\b/i, genre: 'Action'},
     {pattern: /\badventure\b/i, genre: 'Adventure'},
-    {pattern: /\b(?:comedy|funny)\b/i, genre: 'Comedy'},
-    {pattern: /\bcrime\b/i, genre: 'Crime'},
-    {pattern: /\bdrama\b/i, genre: 'Drama'},
-    {pattern: /\bfantasy\b/i, genre: 'Fantasy'},
-    {pattern: /\bhorror\b/i, genre: 'Horror'},
-    {pattern: /\bmystery\b/i, genre: 'Mystery'},
-    {pattern: /\bromance\b/i, genre: 'Romance'},
-    {pattern: /\bthriller\b/i, genre: 'Thriller'},
+    {pattern: /\b(?:comedy|funny|fun|sitcom|rom-com)\b/i, genre: 'Comedy'},
+    {pattern: /\bcrime\b|\bdetective\b|\bwhodunit\b/i, genre: 'Crime'},
+    {pattern: /\bdrama\b|\bmakes me cry\b|\btearjerker\b/i, genre: 'Drama'},
+    {pattern: /\bfantasy\b|\bdragons?\b|\bwizard\b|\bmagic\b|\bmythical\b/i, genre: 'Fantasy'},
+    {pattern: /\bhorror\b|\bscary\b|\bspooky\b|\bhaunted\b|\bgothic\b|\bslasher\b/i, genre: 'Horror'},
+    {pattern: /\bmystery\b|\bunreliable narrator\b/i, genre: 'Mystery'},
+    {pattern: /\bromance\b|\bromantic\b|\bdate night\b|\benemies to lovers\b/i, genre: 'Romance'},
+    {pattern: /\bthriller\b|\bsuspense\b|\bespionage\b|\bspy\b|\bpolitical\b|\bnot boring\b/i, genre: 'Thriller'},
     {pattern: /\bwestern\b/i, genre: 'Western'},
     {pattern: /\b(?:documentar(?:y|ies)|docuseries)\b/i, genre: 'Documentary'},
+    {pattern: /\b(?:animat(?:ed|ion)|hand-drawn|cartoon|anime)\b/i, genre: 'Animation'},
+    {pattern: /\b(?:musical|choreography|song and dance)\b/i, genre: 'Music'},
+    {pattern: /\b(?:historical|ancient rome|roman empire)\b/i, genre: 'History'},
   ]
     .filter(({pattern}) => pattern.test(lower))
     .map(({genre}) => genre);
+
+  if (/\bnot boring\b|\bexciting\b|\bfast-paced\b/.test(lower)) {
+    moodTokens.push('exciting', 'fast-paced', 'suspenseful');
+  }
+  if (/\bmakes me cry\b|\bsad\b|\bgrief\b|\btearjerker\b/.test(lower)) {
+    moodTokens.push('emotional', 'sad', 'melancholic');
+  }
+  if (/\bfun\b|\bgood time\b/.test(lower)) {
+    moodTokens.push('fun', 'lighthearted');
+  }
+  if (/\bweird\b|\bartsy\b|\bsurreal\b|\bexperimental\b/.test(lower)) {
+    moodTokens.push('surreal', 'experimental', 'arthouse');
+  }
+  if (/\bbinge\b/.test(lower)) {
+    moodTokens.push('bingeable');
+  }
+  if (/\bchristmas\b|\bholiday\b/.test(lower)) {
+    moodTokens.push('festive', 'warm');
+  }
 
   const characterArchetypes: string[] = [];
   const asksForCapableFemaleCharacters =
@@ -285,10 +618,16 @@ export function deterministicInterpretPrompt(
       ? 'obscure_deep_cut'
       : 'any');
 
+  const vagueQueryWords = new Set([
+    'good', 'great', 'nice', 'something', 'anything', 'thing', 'stuff', 'tonight', 'today', 'now',
+    'please', 'pls', 'need', 'want', 'boring', 'cool', 'really', 'very', 'watch', 'watching', 'recommend',
+    'recommendation', 'recommendations', 'best', 'top', 'new', 'old', 'little', 'much', 'more', 'less',
+    'like', 'similar', 'show', 'shows', 'movie', 'movies', 'film', 'films', 'series',
+  ]);
   const keywords = lower
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length > 2 && !stopWords.has(w))
+    .filter((w) => w.length > 2 && !stopWords.has(w) && !vagueQueryWords.has(w))
     .slice(0, 7);
 
   const genres = [...new Set([...(filters.genre ? [filters.genre] : []), ...inferredGenres])];
@@ -300,17 +639,34 @@ export function deterministicInterpretPrompt(
         ? filters.customCategoryDetail
         : category.replace(/_/g, ' ');
 
-  const baseQuery = [keywords.slice(0, 4).join(' '), genres.slice(0, 2).join(' '), catPhrase]
-    .filter(Boolean)
-    .join(' ')
-    .trim() || query.slice(0, 60);
+  const genrePhrase = genres.slice(0, 2).join(' ');
+  const moodPhrase = [...new Set(moodTokens)].slice(0, 2).join(' ');
+  const strongKeywords = keywords.filter((word) => !vagueQueryWords.has(word));
+  const useGenreLedSearch =
+    strongKeywords.length === 0 ||
+    (genres.length > 0 && /\b(?:good|something|anything|not boring|watch tonight|need|want|pls|please)\b/.test(lower));
+
+  const queryCore = useGenreLedSearch
+    ? [moodPhrase, genrePhrase].filter(Boolean).join(' ')
+    : strongKeywords.slice(0, 3).join(' ');
+  const fallbackCore = [genrePhrase, moodPhrase, catPhrase, 'acclaimed'].filter(Boolean).join(' ');
+  const baseQuery =
+    [queryCore, genrePhrase, catPhrase].filter(Boolean).join(' ').trim() ||
+    fallbackCore ||
+    query.slice(0, 60);
+
+  const searchQueries = [...new Set([
+    baseQuery,
+    fallbackCore,
+    [strongKeywords.slice(0, 3).join(' '), genrePhrase, catPhrase || 'film series'].filter(Boolean).join(' ').trim(),
+  ])].filter((q) => q.length > 0);
 
   return {
-    moods: moodTokens,
+    moods: [...new Set(moodTokens)],
     genres,
-    themes: keywords.slice(0, 4),
+    themes: strongKeywords.slice(0, 4),
     narrativeStyle,
-    atmosphere: moodTokens.slice(0, 2).join(', ') || undefined,
+    atmosphere: [...new Set(moodTokens)].slice(0, 2).join(', ') || undefined,
     animationStyle: /animat|cartoon|anime|stop-motion/i.test(lower)
       ? 'animated'
       : filters.animationStyle !== 'any'
@@ -327,7 +683,7 @@ export function deterministicInterpretPrompt(
     obscurityTarget,
     avoid,
     anchorTitles: [],
-    searchQueries: [baseQuery, `${keywords.slice(0, 3).join(' ')} ${catPhrase || 'film series'}`.trim()].filter(Boolean),
+    searchQueries,
   };
 }
 
@@ -459,13 +815,27 @@ function extractEvidenceExcerpt(text: string, term: string): string | null {
 function evidenceDetail(
   dimension: MatchEvidenceDetail['dimension'],
   terms: string[],
-  fields: Array<{source: MatchEvidenceDetail['source']; text: string}>,
+  fields: Array<{source: MatchEvidenceDetail['source']; field: string; text: string}>,
+  candidate: RawCandidate,
 ): MatchEvidenceDetail | null {
+  const provenance =
+    candidate.sources.find((source) => source.verified && source.url) ||
+    candidate.sources.find((source) => source.url) ||
+    candidate.sources[0];
   for (const term of terms) {
     for (const field of fields) {
       if (phraseMatchesText(term, field.text, new Set()) === 'none') continue;
       const excerpt = extractEvidenceExcerpt(field.text, term);
-      if (excerpt) return {dimension, source: field.source, excerpt};
+      if (excerpt) {
+        return {
+          dimension,
+          source: field.source,
+          field: field.field,
+          excerpt,
+          provider: provenance?.source || 'Retrieved catalog metadata',
+          sourceUrl: provenance?.url || '',
+        };
+      }
     }
   }
   return null;
@@ -638,49 +1008,67 @@ export function computeEvidenceScore(
     cappedUserPref = cappedUserPref > 0 ? Math.min(cappedUserPref, 5) : cappedUserPref;
   }
 
-  const semanticEvidenceTotal = Math.round(cappedPremise + cappedGenre + cappedNarrative + cappedChar + cappedMood);
   const evidenceDetails: MatchEvidenceDetail[] = [];
   const detailSpecs: Array<{
     dimension: MatchEvidenceDetail['dimension'];
     score: number;
     terms: string[];
-    fields: Array<{source: MatchEvidenceDetail['source']; text: string}>;
+    fields: Array<{source: MatchEvidenceDetail['source']; field: string; text: string}>;
   }> = [
     {dimension: 'premise', score: cappedPremise, terms: premiseEval.matchedTerms, fields: [
-      {source: 'synopsis', text: c.description},
-      {source: 'themes', text: c.themes.join('. ')},
+      {source: 'synopsis', field: 'description', text: c.description},
+      {source: 'themes', field: 'themes', text: c.themes.join('. ')},
     ]},
     {dimension: 'genre', score: cappedGenre, terms: coreGenres, fields: [
-      {source: 'genres', text: c.genres.join('. ')},
-      {source: 'synopsis', text: c.description},
+      {source: 'genres', field: 'genres', text: c.genres.join('. ')},
+      {source: 'synopsis', field: 'description', text: c.description},
     ]},
     {dimension: 'narrative', score: cappedNarrative, terms: narrativeEval.matchedTerms, fields: [
-      {source: 'synopsis', text: c.description},
-      {source: 'themes', text: c.themes.join('. ')},
+      {source: 'synopsis', field: 'description', text: c.description},
+      {source: 'themes', field: 'themes', text: c.themes.join('. ')},
     ]},
     {dimension: 'character', score: cappedChar, terms: charEval.matchedTerms, fields: [
-      {source: 'synopsis', text: c.description},
-      {source: 'themes', text: c.themes.join('. ')},
+      {source: 'synopsis', field: 'description', text: c.description},
+      {source: 'themes', field: 'themes', text: c.themes.join('. ')},
     ]},
     {dimension: 'mood', score: cappedMood, terms: moodEval.matchedTerms, fields: [
-      {source: 'synopsis', text: c.description},
-      {source: 'moods', text: c.moods.join('. ')},
-      {source: 'themes', text: c.themes.join('. ')},
+      {source: 'synopsis', field: 'description', text: c.description},
+      {source: 'moods', field: 'moods', text: c.moods.join('. ')},
+      {source: 'themes', field: 'themes', text: c.themes.join('. ')},
     ]},
   ];
+  const evidencedDimensions = new Set<MatchEvidenceDetail['dimension']>();
   for (const spec of detailSpecs) {
     if (spec.score <= 0) continue;
-    const detail = evidenceDetail(spec.dimension, spec.terms, spec.fields);
-    if (detail) evidenceDetails.push(detail);
+    const detail = evidenceDetail(spec.dimension, spec.terms, spec.fields, c);
+    if (detail) {
+      evidenceDetails.push(detail);
+      evidencedDimensions.add(spec.dimension);
+    }
   }
+
+  // A positive dimension without an exact excerpt cannot be counted as evidence.
+  if (cappedPremise > 0 && !evidencedDimensions.has('premise')) cappedPremise = 0;
+  if (cappedGenre > 0 && !evidencedDimensions.has('genre')) cappedGenre = 0;
+  if (cappedNarrative > 0 && !evidencedDimensions.has('narrative')) cappedNarrative = 0;
+  if (cappedChar > 0 && !evidencedDimensions.has('character')) cappedChar = 0;
+  if (cappedMood > 0 && !evidencedDimensions.has('mood')) cappedMood = 0;
+  const evidencedDimensionCount = [
+    cappedPremise > 0,
+    cappedGenre > 0,
+    cappedNarrative > 0,
+    cappedChar > 0,
+    cappedMood > 0,
+  ].filter(Boolean).length;
+  const finalEvidenceTotal = cappedPremise + cappedGenre + cappedNarrative + cappedChar + cappedMood;
 
   // Taste preferences can adjust ranking, but cannot increase semantic confidence.
   let confidence: MatchScoreBreakdown['confidence'] = 'insufficient';
-  if (semanticEvidenceTotal >= 62 && evidenceDimensions >= 3) {
+  if (finalEvidenceTotal >= 62 && evidencedDimensionCount >= 3) {
     confidence = 'high';
-  } else if (semanticEvidenceTotal >= 36 && evidenceDimensions >= 2) {
+  } else if (finalEvidenceTotal >= 36 && evidencedDimensionCount >= 2) {
     confidence = 'medium';
-  } else if (semanticEvidenceTotal >= 14 && evidenceDimensions >= 1) {
+  } else if (finalEvidenceTotal >= 7 && evidencedDimensionCount >= 1) {
     confidence = 'low';
   }
 
@@ -692,7 +1080,7 @@ export function computeEvidenceScore(
     moodAtmosphere: cappedMood,
     userPreferences: cappedUserPref,
     confidence,
-    evidenceCount: evidenceDimensions,
+    evidenceCount: evidencedDimensionCount,
     evidenceDetails,
   };
 }
@@ -761,7 +1149,7 @@ function maxScoreForDimension(dimension: MatchEvidenceDetail['dimension']): numb
 
 export function evidenceFitFactors(breakdown: MatchScoreBreakdown): string[] {
   return (breakdown.evidenceDetails || []).map((detail) =>
-    `${EVIDENCE_LABELS[detail.dimension]} (+${evidenceScoreForDimension(breakdown, detail.dimension)}): ${EVIDENCE_SOURCE_LABELS[detail.source]} — “${detail.excerpt}”`,
+    `${EVIDENCE_LABELS[detail.dimension]} (+${evidenceScoreForDimension(breakdown, detail.dimension)}): ${EVIDENCE_SOURCE_LABELS[detail.source]} from ${detail.provider} (${detail.field}) — “${detail.excerpt}”`,
   );
 }
 
@@ -769,7 +1157,7 @@ export function evidenceRationale(breakdown: MatchScoreBreakdown): string {
   const details = breakdown.evidenceDetails || [];
   if (details.length === 0) return 'Retrieved records do not contain enough specific evidence to explain a fit.';
   const reasons = details.map((detail) =>
-    `${EVIDENCE_SOURCE_LABELS[detail.source]} evidence supports ${EVIDENCE_LABELS[detail.dimension].toLowerCase()}: “${detail.excerpt.replace(/[.!?]+$/, '')}”`,
+    `${EVIDENCE_SOURCE_LABELS[detail.source]} evidence supports ${EVIDENCE_LABELS[detail.dimension].toLowerCase()}: “${detail.excerpt.replace(/[.!?]+$/, '')}” (from ${detail.provider}, field: ${detail.field})`,
   );
   return `Retrieved evidence: ${reasons.join('; ')}.`;
 }
@@ -780,6 +1168,32 @@ export type ModelEvidenceScores = Partial<
     'premiseSimilarity' | 'genreAlignment' | 'narrativeSimilarity' | 'characterSimilarity' | 'moodAtmosphere'
   >
 >;
+
+const MODEL_SCORE_MAXIMUMS: Record<keyof ModelEvidenceScores, number> = {
+  premiseSimilarity: 25,
+  genreAlignment: 20,
+  narrativeSimilarity: 20,
+  characterSimilarity: 15,
+  moodAtmosphere: 15,
+};
+
+/**
+ * Rejects malformed model scores instead of silently clamping them.
+ * A pick with any supplied score outside its dimension range is not trusted.
+ */
+export function validateModelEvidenceScores(model: ModelEvidenceScores): ModelEvidenceScores | null {
+  const out: ModelEvidenceScores = {};
+  for (const key of Object.keys(MODEL_SCORE_MAXIMUMS) as Array<keyof ModelEvidenceScores>) {
+    const value = model[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MODEL_SCORE_MAXIMUMS[key]) {
+      return null;
+    }
+    out[key] = value;
+  }
+  if (Object.keys(out).length === 0) return null;
+  return out;
+}
 
 export function constrainModelScoresToEvidence(
   model: ModelEvidenceScores,
@@ -837,6 +1251,57 @@ export function constrainModelScoresToEvidence(
   return breakdown;
 }
 
+export function recheckDiscoveredTitles(
+  results: DiscoveredTitle[],
+  constraints: HardConstraintSet | undefined,
+): DiscoveredTitle[] {
+  if (!constraints) return results;
+  return results.filter((result) => {
+    const candidate: RawCandidate = {
+      normalizedKey: result.itemKey,
+      title: result.title,
+      categoryHint: result.category,
+      year: result.year,
+      runtimeMinutes: result.runtimeMinutes,
+      country: result.country,
+      language: result.language,
+      creators: result.creators,
+      format: result.format,
+      genres: result.genres,
+      moods: result.moods,
+      themes: result.themes,
+      description: result.summary,
+      popularityHint: 'unknown',
+      sources: result.sources,
+    };
+    return !assessHardConstraints(candidate, constraints).violation;
+  });
+}
+
+export function buildGroundedSummary(
+  candidate: RawCandidate,
+  classifiedCategory: string,
+): string {
+  const description = (candidate.description || '').trim();
+  const categoryLabel = classifiedCategory.replace(/_/g, ' ');
+  const metadata = [
+    candidate.year ? `released ${candidate.year}` : null,
+    candidate.genres.length ? `genres: ${candidate.genres.slice(0, 4).join(', ')}` : null,
+    candidate.country ? `country: ${candidate.country}` : null,
+    candidate.language ? `language: ${candidate.language}` : null,
+  ].filter(Boolean).join('; ');
+  const sourceNames = [...new Set(candidate.sources.map((source) => source.source))].slice(0, 3).join(', ');
+
+  if (description.length >= 80) {
+    return description;
+  }
+  const lead = `${candidate.title} is catalogued as a ${categoryLabel}${metadata ? ` (${metadata})` : ''}.`;
+  const evidence = description
+    ? `Retrieved source synopsis: ${description}`
+    : `Retrieved source records describe it without a full synopsis${sourceNames ? ` (${sourceNames})` : ''}.`;
+  return `${lead} ${evidence}`.trim();
+}
+
 export function deterministicScoreAndFormat(
   candidates: RawCandidate[],
   query: string,
@@ -846,6 +1311,7 @@ export function deterministicScoreAndFormat(
   modeBoost: 'balanced' | 'obscurity' | 'mood' | 'serendipity' = 'balanced',
   limit = 8,
   similarityCues: SimilarityScoringCues = {},
+  constraints?: HardConstraintSet,
 ): DiscoveredTitle[] {
   const allowFranchises = /\b(franchise|cinematic universe|series of films)\b/i.test(query);
   const queryTerms = [
@@ -856,6 +1322,9 @@ export function deterministicScoreAndFormat(
 
   const scored: DiscoveredTitle[] = [];
   for (const c of candidates) {
+    if (checkCandidateExcluded(c, ctx, filters, intent.avoid, [], constraints) !== null) {
+      continue;
+    }
     const validation = validateWatchableCandidate(c, {
       allowFranchises,
       requestedCategory: filters.category,
@@ -874,11 +1343,19 @@ export function deterministicScoreAndFormat(
     const breakdown = computeEvidenceScore(normalizedCandidate, query, intent, ctx, filters, modeBoost, similarityCues);
     const total = sumMatchScoreBreakdown(breakdown);
 
-    if (breakdown.confidence === 'insufficient' || total < 14) {
+    // Evidence-backed low-confidence matches are still useful results; only
+    // candidates with no verifiable evidence at all are dropped.
+    if (total < 7 || (breakdown.evidenceDetails || []).length === 0) {
       continue;
     }
 
+    const constraintAssessment = assessHardConstraints(normalizedCandidate, constraints);
+    if (constraintAssessment.violation) continue;
+
     const fitFactors = evidenceFitFactors(breakdown);
+    const unverified = constraintAssessment.unverified;
+    const caveats = unverified.map((item) => `${item} not confirmed in retrieved metadata; hard constraint remains unverified.`);
+    const rationale = [evidenceRationale(breakdown), ...caveats].join(' ');
 
     const obscurityLabel: DiscoveredTitle['obscurityLabel'] =
       normalizedCandidate.popularityHint === 'mainstream'
@@ -902,9 +1379,9 @@ export function deterministicScoreAndFormat(
       genres: normalizedCandidate.genres,
       moods: normalizedCandidate.moods.length ? normalizedCandidate.moods : intent.moods.slice(0, 6),
       themes: normalizedCandidate.themes,
-      summary: normalizedCandidate.description || 'No synopsis was available from retrieved sources.',
-      rationale: evidenceRationale(breakdown),
-      fitFactors,
+      summary: buildGroundedSummary(normalizedCandidate, normalizedCandidate.categoryHint),
+      rationale,
+      fitFactors: [...fitFactors, ...caveats],
       obscurityLabel,
       availabilityHint: null,
       posterUrl: normalizedCandidate.posterUrl ?? null,

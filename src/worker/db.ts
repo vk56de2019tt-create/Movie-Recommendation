@@ -3,6 +3,14 @@ import {DEFAULT_CATEGORIES} from '../shared/categories';
 import type {WorkerEnv} from './env';
 
 let schemaReady = false;
+let researchMetadataReady = false;
+
+const RESEARCH_METADATA_COLUMNS: Array<{name: string; definition: string}> = [
+  {name: 'genres_json', definition: 'TEXT'},
+  {name: 'moods_json', definition: 'TEXT'},
+  {name: 'themes_json', definition: 'TEXT'},
+  {name: 'format', definition: 'TEXT'},
+];
 
 const BOOTSTRAP_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS user (
@@ -189,6 +197,10 @@ const BOOTSTRAP_STATEMENTS = [
     language TEXT,
     creators TEXT,
     description TEXT,
+    genres_json TEXT,
+    moods_json TEXT,
+    themes_json TEXT,
+    format TEXT,
     sources_json TEXT NOT NULL,
     investigated INTEGER NOT NULL DEFAULT 0,
     verified INTEGER NOT NULL DEFAULT 0,
@@ -202,19 +214,45 @@ const BOOTSTRAP_STATEMENTS = [
   )`,
 ];
 
+async function ensureResearchMetadataColumns(db: D1Database): Promise<void> {
+  if (researchMetadataReady) {
+    return;
+  }
+  try {
+    const info = await db.prepare('PRAGMA table_info(research_candidates)').all<{name: string}>();
+    const existing = new Set((info.results || []).map((column) => column.name));
+    for (const column of RESEARCH_METADATA_COLUMNS) {
+      if (existing.has(column.name)) {
+        continue;
+      }
+      try {
+        await db.prepare(`ALTER TABLE research_candidates ADD COLUMN ${column.name} ${column.definition}`).run();
+      } catch {
+        // A concurrent request may have added the column; treat it as migrated.
+      }
+    }
+    researchMetadataReady = true;
+  } catch {
+    // Table not created yet; the bootstrap or migration will create it with the columns.
+  }
+}
+
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady) {
+    await ensureResearchMetadataColumns(db);
     return;
   }
   try {
     await db.prepare('SELECT 1 FROM workspaces LIMIT 1').first();
     schemaReady = true;
+    await ensureResearchMetadataColumns(db);
     return;
   } catch {
     // Fresh local database — initialize tables and category registry
   }
 
   await db.batch(BOOTSTRAP_STATEMENTS.map((sql) => db.prepare(sql)));
+  researchMetadataReady = true;
 
   const seedStmts = DEFAULT_CATEGORIES.map((cat) =>
     db

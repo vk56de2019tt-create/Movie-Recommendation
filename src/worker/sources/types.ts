@@ -51,6 +51,7 @@ export function stripHtml(input: string | undefined | null): string {
     .replace(/&#39;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
+    .replace(/\s+-\s+/g, '-')
     .replace(/\s+/g, ' ')
     .trim();
 }

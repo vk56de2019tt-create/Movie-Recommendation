@@ -41,9 +41,14 @@ import {
   evidenceFitFactors,
   evidenceRationale,
   loadWorkspaceDiscoveryContext,
+  recheckDiscoveredTitles,
+  resolveHardConstraints,
   sumMatchScoreBreakdown,
+  validateModelEvidenceScores,
+  type HardConstraintSet,
   type SimilarityScoringCues,
 } from './contextBuilder';
+import {asStringArray} from '../../shared/coerce';
 
 export interface SimilaritySourceAdapters {
   searchWikipedia: typeof searchWikipedia;
@@ -121,8 +126,9 @@ const COMPOUND_CONJUNCTION_TITLES = [
 
 /**
  * Extracts individual reference titles from natural-language prompts.
- * Preserves quoted titles, compound titles ("Thelma and Louise"), contrast clauses
- * ("atmosphere of X but protagonist style of Y"), and multi-item lists ("I liked A, B, and C").
+ * Reference titles are separated from modifiers/constraints ("but easier to follow",
+ * "with more humor", "for adults", "season 3") so modifiers never become fake titles.
+ * Preserves quoted titles and compound titles ("Thelma and Louise", "Mad Max: Fury Road").
  */
 export function extractReferenceTitles(rawQuery: string): string[] {
   let cleaned = rawQuery.trim();
@@ -149,16 +155,7 @@ export function extractReferenceTitles(rawQuery: string): string[] {
     });
   }
 
-  // 3. Remove trailing qualifier clauses like ", but more mature", "without romance", "only movies"
-  cleaned = cleaned
-    .replace(
-      /,?\s+\b(?:but\s+(?:more|less|darker|lighter|with|without|set|for)|except\b|without\b|with\s+less\b|under\s+\d+|only\s+(?:movies|films|tv|shows|series))\b.*$/i,
-      '',
-    )
-    .replace(/[.?!]+$/, '')
-    .trim();
-
-  // 4. Handle multi-reference contrast patterns like "atmosphere of X but protagonist style of Y"
+  // 3. Handle multi-reference contrast patterns like "atmosphere of X but protagonist style of Y"
   const aspectPattern =
     /(?:atmosphere|vibes?|tone|mood|look|visuals?|world|mystery|pacing|protagonist(?:\s+style)?|characters?|writing(?:\s+style)?|humor|energy)\s+of\s+([A-Za-z0-9_'\-:.\s]{2,55}?)(?=\s+(?:but|and|with|meets|mixed\s+with)\b|$|,)/gi;
   const aspectMatches: string[] = [];
@@ -173,7 +170,7 @@ export function extractReferenceTitles(rawQuery: string): string[] {
     return [...new Set(aspectMatches.map((t) => restoreProtected(t, protectedTitles)))].slice(0, 5);
   }
 
-  // 5. Strip common lead-in phrases
+  // 4. Strip common lead-in phrases
   cleaned = cleaned
     .replace(
       /^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed|watched)|find\s+me\s+|show\s+me\s+|give\s+me\s+|i\s+want\s+|looking\s+for\s+)?(?:something|anything|recommendations?|shows?|tv\s+shows?|television\s+series|series|movies?|feature\s+films?|films?|anime|cartoons?|documentaries)?\s*(?:that\s+(?:are|is|feels?)\s+)?(?:similar\s+to|like|in\s+the\s+vein\s+of|reminiscent\s+of|comparable\s+to|a\s+cross\s+between|cross\s+between|if\s+i\s+liked)\s+/i,
@@ -182,13 +179,69 @@ export function extractReferenceTitles(rawQuery: string): string[] {
     .replace(/^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed)\s+)/i, '')
     .trim();
 
+  // 5. Remove modifier/constraint clauses anywhere in the prompt
+  cleaned = strippedReferenceModifiers(cleaned);
+
   // 6. Split on commas, semicolons, "+", "&", " and ", " or ", " meets ", " vs "
   const parts = cleaned
-    .split(/\s*(?:,\s*(?:and\b|or\b)?|;|&|\+|\band\b|\bor\b|\bmeets\b)\s*/i)
+    .split(/\s*(?:,\s*(?:and\b|or\b)?|;|&|\+|\band\b|\bor\b|\bmeets\b|\bvs\.?\b)\s*/i)
     .map((p) => restoreProtected(p, protectedTitles).replace(/^["'“”\s]+|["'“”.,;:\s]+$/g, '').trim())
-    .filter((p) => p.length >= 2 && p.length <= 70 && !/^(?:more mature|darker|lighter)$/i.test(p));
+    .filter((p) => p.length >= 2 && p.length <= 70 && isLikelyReferenceTitle(p));
 
   return [...new Set(parts)].slice(0, 5);
+}
+
+/** Removes natural-language modifiers that are constraints, not reference titles. */
+function strippedReferenceModifiers(input: string): string {
+  return input
+    .replace(/\s*,?\s*\bbut\b[\s\S]*$/i, '')
+    .replace(/\s+\bexcept\b[\s\S]*$/i, '')
+    .replace(/\s+\bwithout\b[\s\S]*$/i, '')
+    .replace(
+      /\s+\bwith\s+(?:more|less|stronger|weaker|darker|lighter|better|worse|extra|some|lots\s+of|plenty\s+of|a\s+(?:fun|great|strong|darker|lighter|clever|big|small|female|male|diverse|quirky|ensemble|twist|huge)|an?\s+(?:adult|ensemble|interesting|unusual))\b[\s\S]*$/i,
+      '',
+    )
+    // Case-sensitive on purpose: title case "About" (e.g. "About a Boy") is a title, not a modifier.
+    .replace(/\s+about\s+[\s\S]*$/, '')
+    .replace(/\s+\bfor\s+(?:adults|kids|children|families|grown[-\s]?ups)\b[\s\S]*$/i, '')
+    .replace(/\s+\bseason\s+\d+\b[\s\S]*$/i, '')
+    .replace(/\s+\bset\s+in\b[\s\S]*$/i, '')
+    .replace(/\s+\bstarring\b[\s\S]*$/i, '')
+    .replace(/[.?!]+$/, '')
+    .trim();
+}
+
+function isLikelyReferenceTitle(value: string): boolean {
+  if (/^(?:more mature|darker|lighter|something|anything|fun|good)$/i.test(value)) return false;
+  if (/^(?:but|with|without|about|for|like|similar|than|more|less)\b/i.test(value)) return false;
+  return /[a-z0-9]/i.test(value);
+}
+
+/**
+ * Separates explicit modifiers from reference titles so Similar-To can report them
+ * and apply their hard implications (country, tone, violence level) transparently.
+ */
+export function extractSimilarityModifiers(rawQuery: string): string[] {
+  const lower = rawQuery.toLowerCase();
+  const modifiers: string[] = [];
+  const rules: Array<[RegExp, string]> = [
+    [/\bbut\s+(?:easier|simpler)\s+to\s+follow\b/, 'easier to follow'],
+    [/\b(?:but\s+)?(?:less|not\s+as)\s+violent\b/, 'less violent'],
+    [/\b(?:but\s+)?more\s+humou?r\b/, 'more humor'],
+    [/\b(?:but\s+)?darker\b/, 'darker'],
+    [/\b(?:but\s+)?lighter\b/, 'lighter'],
+    [/\b(?:but\s+)?more\s+mature\b/, 'more mature'],
+    [/\b(?:but\s+)?british\b/, 'British'],
+    [/\bfor\s+adults\b/, 'for adults'],
+    [/\bfor\s+(?:kids|children|families)\b/, 'family friendly'],
+    [/\b(?:season|series)\s+\d+\b/, 'specific season'],
+  ];
+  for (const [pattern, label] of rules) {
+    if (pattern.test(lower) && !modifiers.includes(label)) {
+      modifiers.push(label);
+    }
+  }
+  return modifiers;
 }
 
 function restoreProtected(value: string, map: Map<string, string>): string {
@@ -769,7 +822,15 @@ export async function executeSimilarToDiscovery(
   adapters: SimilaritySourceAdapters = createDefaultSimilarityAdapters(),
 ): Promise<DiscoveryResponse> {
   const mediaConstraint = resolveMediaConstraint(payload.query, payload.filters.category);
-  if (mediaConstraint.conflict) {
+  const preliminaryConstraints = resolveHardConstraints(payload.query, payload.filters);
+  const similarityConflict = mediaConstraint.conflict || (preliminaryConstraints.conflict
+    ? {
+        selectedCategory: payload.filters.category,
+        queryCategory: 'contradictory constraints',
+        message: `${preliminaryConstraints.conflict} No recommendations were searched.`,
+      }
+    : undefined);
+  if (similarityConflict) {
     return {
       runId: crypto.randomUUID(),
       mode: 'similar_to',
@@ -784,14 +845,16 @@ export async function executeSimilarToDiscovery(
       fallbackUsed: false,
       sourcesConsulted: [],
       results: [],
-      mediaConstraintConflict: mediaConstraint.conflict,
-      editorialNote: mediaConstraint.conflict.message,
+      mediaConstraintConflict: similarityConflict,
+      editorialNote: similarityConflict.message,
       createdAt: new Date().toISOString(),
     };
   }
 
   const budget = new RequestBudget(42, 4);
   const nim = new NimClient(env);
+  const analysisNim = nim.forRole('analysis');
+  const rankingNim = nim.forRole('ranking');
   const runtimeCfg = resolveRuntimeConfig(env);
   const overrides = payload.overrides || {};
   const effectiveCategory = mediaConstraint.category;
@@ -799,6 +862,8 @@ export async function executeSimilarToDiscovery(
     effectiveCategory !== payload.filters.category
       ? {...payload.filters, category: effectiveCategory}
       : payload.filters;
+  const hardConstraints: HardConstraintSet = resolveHardConstraints(payload.query, effectiveFilters);
+  const modifiers = extractSimilarityModifiers(payload.query);
   const ctx = await loadWorkspaceDiscoveryContext(env.DB, workspaceId, overrides);
   const allStatuses: SourceProviderStatus[] = [];
   const toolsInvoked: string[] = [];
@@ -815,13 +880,14 @@ export async function executeSimilarToDiscovery(
   let analysisStageSuccess = false;
   let rankingStageSuccess = false;
   let nimStatusCategory: ProviderStatusCategory = nim.isConfigured ? 'ok' : 'unconfigured';
+  let rankingStatusCategory: ProviderStatusCategory | undefined;
   let nimLatencyMs: number | undefined;
   let fallbackReason: string | undefined;
   let nimErrorType: string | undefined;
   let activeProvider = 'deterministic-metadata-fallback';
   let aiSuggestedTitles: Array<{title: string; reason: string; premiseFit?: string; characterFit?: string}> = [];
 
-  if (!nim.isConfigured) {
+  if (!analysisNim.isConfigured) {
     fallbackReason = 'NVIDIA_NIM_API_KEY is not configured in server runtime.';
     nimErrorType = 'unconfigured';
     nimStatusCategory = 'unconfigured';
@@ -932,7 +998,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
       candidateSuggestions?: Array<{title: string; reason: string; premiseFit?: string; characterFit?: string}>;
     };
 
-    let nimRes = await nim.completeWithTools<NimAnalysisPayload>(
+    let nimRes = await analysisNim.completeWithTools<NimAnalysisPayload>(
       systemPrompt,
       userPrompt,
       tools,
@@ -961,7 +1027,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     );
 
     if (!nimRes.ok && nimRes.errorType !== 'unconfigured' && nimRes.errorType !== 'unauthorized' && budget.canSpend(1)) {
-      nimRes = await nim.completeJson<NimAnalysisPayload>(
+      nimRes = await analysisNim.completeJson<NimAnalysisPayload>(
         systemPrompt,
         userPrompt,
         budget,
@@ -980,44 +1046,79 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     if (nimRes.ok && nimRes.data) {
       analysisStageSuccess = true;
       activeProvider = nimRes.providerLabel;
+      const nimSearchAnglesSource: Array<Record<string, unknown>> = Array.isArray(nimRes.data.searchAngles)
+        ? (nimRes.data.searchAngles as unknown[]).filter(
+            (a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'),
+          )
+        : [];
+      const nimSearchAngles = nimSearchAnglesSource
+        .filter((a) => typeof a.query === 'string' && typeof a.angle === 'string')
+        .map((a) => ({
+          angle: a.angle as string,
+          query: a.query as string,
+          rationale: typeof a.rationale === 'string' ? a.rationale : '',
+        }));
+      const nimGenres = asStringArray(nimRes.data.sharedGenres);
+      const nimPremiseTraits = asStringArray(nimRes.data.sharedPremiseTraits);
+      const nimArchetypes = asStringArray(nimRes.data.protagonistArchetypes);
+      const nimDynamics = asStringArray(nimRes.data.characterDynamics);
+      const nimWriting = asStringArray(nimRes.data.writingStyle);
+      const nimThemes = asStringArray(nimRes.data.themes);
+      const nimAtmosphere = asStringArray(nimRes.data.atmosphere);
+      const nimStoryStructure = asStringArray(nimRes.data.storyStructure);
+      const nimVisualStyle = asStringArray(nimRes.data.visualStyle);
       profile = {
         references,
-        sharedGenres: nimRes.data.sharedGenres?.length ? nimRes.data.sharedGenres : profile.sharedGenres,
-        partiallySharedGenres: nimRes.data.partiallySharedGenres || profile.partiallySharedGenres,
-        sharedPremiseTraits: nimRes.data.sharedPremiseTraits?.length
-          ? nimRes.data.sharedPremiseTraits
-          : profile.sharedPremiseTraits,
+        sharedGenres: nimGenres.length ? nimGenres : profile.sharedGenres,
+        partiallySharedGenres: asStringArray(nimRes.data.partiallySharedGenres).length
+          ? asStringArray(nimRes.data.partiallySharedGenres)
+          : profile.partiallySharedGenres,
+        sharedPremiseTraits: nimPremiseTraits.length ? nimPremiseTraits : profile.sharedPremiseTraits,
         uniqueReferenceTraits: nimRes.data.uniqueReferenceTraits?.length
           ? nimRes.data.uniqueReferenceTraits
           : profile.uniqueReferenceTraits,
-        incidentalTraits: nimRes.data.incidentalTraits || profile.incidentalTraits,
+        incidentalTraits: asStringArray(nimRes.data.incidentalTraits).length
+          ? asStringArray(nimRes.data.incidentalTraits)
+          : profile.incidentalTraits,
         narrativeEngine: nimRes.data.narrativeEngine || profile.narrativeEngine,
-        protagonistArchetypes: nimRes.data.protagonistArchetypes?.length
-          ? nimRes.data.protagonistArchetypes
-          : profile.protagonistArchetypes,
-        characterMotivations: nimRes.data.characterMotivations || profile.characterMotivations,
-        characterDynamics: nimRes.data.characterDynamics?.length
-          ? nimRes.data.characterDynamics
-          : profile.characterDynamics,
+        protagonistArchetypes: nimArchetypes.length ? nimArchetypes : profile.protagonistArchetypes,
+        characterMotivations: asStringArray(nimRes.data.characterMotivations).length
+          ? asStringArray(nimRes.data.characterMotivations)
+          : profile.characterMotivations,
+        characterDynamics: nimDynamics.length ? nimDynamics : profile.characterDynamics,
         episodicVsSerialized: nimRes.data.episodicVsSerialized || profile.episodicVsSerialized,
         stakes: nimRes.data.stakes || profile.stakes,
-        tone: nimRes.data.tone || profile.tone,
+        tone: asStringArray(nimRes.data.tone),
         distinctiveSignature: nimRes.data.distinctiveSignature || profile.distinctiveSignature,
-        writingStyle: nimRes.data.writingStyle?.length ? nimRes.data.writingStyle : profile.writingStyle,
-        themes: nimRes.data.themes?.length ? nimRes.data.themes : profile.themes,
-        atmosphere: nimRes.data.atmosphere?.length ? nimRes.data.atmosphere : profile.atmosphere,
+        writingStyle: nimWriting.length ? nimWriting : profile.writingStyle,
+        themes: nimThemes.length ? nimThemes : profile.themes,
+        atmosphere: nimAtmosphere.length ? nimAtmosphere : profile.atmosphere,
         pacing: nimRes.data.pacing || profile.pacing,
-        storyStructure: nimRes.data.storyStructure?.length ? nimRes.data.storyStructure : profile.storyStructure,
-        visualStyle: nimRes.data.visualStyle?.length ? nimRes.data.visualStyle : profile.visualStyle,
-        searchAngles: nimRes.data.searchAngles?.length ? nimRes.data.searchAngles.slice(0, 6) : profile.searchAngles,
+        storyStructure: nimStoryStructure.length ? nimStoryStructure : profile.storyStructure,
+        visualStyle: nimVisualStyle.length ? nimVisualStyle : profile.visualStyle,
+        searchAngles: nimSearchAngles.length ? nimSearchAngles.slice(0, 6) : profile.searchAngles,
         analysisSource: toolsInvoked.length > 0 ? 'nim_tool_agent' : 'nim_analysis',
       };
-      aiSuggestedTitles = (nimRes.data.candidateSuggestions || []).slice(0, 10);
+      const rawSuggestions = Array.isArray(nimRes.data.candidateSuggestions) ? nimRes.data.candidateSuggestions : [];
+      aiSuggestedTitles = rawSuggestions
+        .filter((s) => s && typeof s.title === 'string' && s.title.trim().length > 0)
+        .map((s) => ({
+          title: s.title.trim(),
+          reason: typeof s.reason === 'string' ? s.reason : '',
+          premiseFit: typeof s.premiseFit === 'string' ? s.premiseFit : undefined,
+          characterFit: typeof s.characterFit === 'string' ? s.characterFit : undefined,
+        }))
+        .slice(0, 10);
     } else {
       fallbackReason = nimRes.errorMessage || 'NVIDIA NIM analysis did not return valid structured output.';
       nimErrorType = nimRes.errorType || 'invalid_response';
     }
   }
+
+  if (modifiers.length > 0) {
+    profile.modifiers = modifiers;
+  }
+  const analysisStatusCategory: ProviderStatusCategory = nimStatusCategory;
 
   // 3. Multi-angle candidate discovery across catalogs + real general WebSearchAdapter
   const anglePremise = profile.searchAngles.find((a) => a.angle === 'premise')?.query || profile.searchAngles[0]?.query || payload.query;
@@ -1222,8 +1323,8 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     ...profile.atmosphere,
   ].filter((t) => t.length >= 3);
 
-  const validCandidates = enrichedPool.filter((c) => {
-    if (checkCandidateExcluded(c, ctx, effectiveFilters, intent.avoid, anchorTitleList) !== null) {
+  const similarityCandidateOk = (c: RawCandidate): boolean => {
+    if (checkCandidateExcluded(c, ctx, effectiveFilters, intent.avoid, anchorTitleList, hardConstraints) !== null) {
       return false;
     }
     const val = validateWatchableCandidate(c, {
@@ -1238,24 +1339,44 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     }
     if (!matchesRequestedCategory(val.classifiedCategory, effectiveFilters.category)) return false;
     return true;
-  });
+  };
+  let validCandidates = enrichedPool.filter(similarityCandidateOk);
+
+  // Last-resort broadening: if the reference-driven search produced nothing usable,
+  // widen to the shared genre space so the user still gets real, verified options.
+  if (validCandidates.length === 0 && budget.canSpend(1)) {
+    const broadSeed = [...profile.sharedGenres.slice(0, 2)].join(' ').trim() || 'acclaimed film';
+    const extra = await adapters.searchWikipedia(
+      `${broadSeed} film`,
+      effectiveFilters.category,
+      env,
+      budget,
+      6,
+    );
+    allStatuses.push(extra.status);
+    validCandidates = extra.candidates.filter(similarityCandidateOk);
+  }
 
   // 5. Compute transparent calibrated evidence scores & evaluate via NIM when configured
   const similarityCues = buildSimilarityCuesFromProfile(evidenceProfile, [...new Set(anchorTitleList)]);
 
-  const deterministicResults = deterministicScoreAndFormat(
-    validCandidates,
-    payload.query,
-    evidenceIntent,
-    ctx,
-    effectiveFilters,
-    'balanced',
-    12,
-    similarityCues,
+  const deterministicResults = recheckDiscoveredTitles(
+    deterministicScoreAndFormat(
+      validCandidates,
+      payload.query,
+      evidenceIntent,
+      ctx,
+      effectiveFilters,
+      'balanced',
+      12,
+      similarityCues,
+      hardConstraints,
+    ),
+    hardConstraints,
   );
   let results: DiscoveredTitle[] = deterministicResults.slice(0, 16);
 
-  if (nim.isConfigured && validCandidates.length > 0 && budget.canSpend(1)) {
+  if (analysisNim.isConfigured && validCandidates.length > 0 && budget.canSpend(1)) {
     const rankPool = validCandidates.slice(0, 30);
     const compact = rankPool.map((c, idx) => ({
       index: idx,
@@ -1267,7 +1388,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
       description: c.description.slice(0, 1500),
     }));
 
-    const rankRes = await nim.completeJson<{
+    const rankRes = await rankingNim.completeJson<{
       picks?: Array<{
         index: number;
         premiseSimilarity?: number;
@@ -1320,6 +1441,8 @@ Candidates: ${JSON.stringify(compact)}`,
     if (rankRes.statusCategory) {
       nimStatusCategory = rankRes.statusCategory;
     }
+    const rankingStatus: ProviderStatusCategory = rankRes.statusCategory || 'ok';
+    rankingStatusCategory = rankingStatus;
 
     if (rankRes.ok && rankRes.data?.picks?.length) {
       const seen = new Set<number>();
@@ -1341,19 +1464,19 @@ Candidates: ${JSON.stringify(compact)}`,
           similarityCues,
         );
 
-        const breakdown = constrainModelScoresToEvidence(
-          {
-            premiseSimilarity: pick.premiseSimilarity,
-            genreAlignment: pick.genreAlignment,
-            narrativeSimilarity: pick.narrativeSimilarity,
-            characterSimilarity: pick.characterSimilarity,
-            moodAtmosphere: pick.moodAtmosphere,
-          },
-          detBreak,
-        );
+        const modelScores = validateModelEvidenceScores({
+          premiseSimilarity: pick.premiseSimilarity,
+          genreAlignment: pick.genreAlignment,
+          narrativeSimilarity: pick.narrativeSimilarity,
+          characterSimilarity: pick.characterSimilarity,
+          moodAtmosphere: pick.moodAtmosphere,
+        });
+        if (!modelScores) continue;
+
+        const breakdown = constrainModelScoresToEvidence(modelScores, detBreak);
         const total = sumMatchScoreBreakdown(breakdown);
         const confidence = breakdown.confidence;
-        if (confidence === 'insufficient') continue;
+        if (total < 7 || (breakdown.evidenceDetails || []).length === 0) continue;
 
         aiResults.push({
           itemKey: normalizeTitleKey(raw.title, raw.year),
@@ -1384,7 +1507,7 @@ Candidates: ${JSON.stringify(compact)}`,
         rankingStageSuccess = true;
         activeProvider = rankRes.providerLabel;
         aiResults.sort((a, b) => b.matchScore - a.matchScore);
-        results = aiResults.slice(0, 16);
+        results = recheckDiscoveredTitles(aiResults, hardConstraints).slice(0, 16);
       } else {
         fallbackReason = fallbackReason || 'NIM ranking returned no verifiable candidates above minimum evidence threshold.';
         nimErrorType = nimErrorType || 'invalid_response';
@@ -1423,10 +1546,12 @@ Candidates: ${JSON.stringify(compact)}`,
     nimStatusCategory,
     nimLatencyMs,
     serperConfigured: runtimeCfg.serper.configured,
-    serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'ok' : 'unconfigured'),
+    serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'not_run' : 'unconfigured'),
     serperLatencyMs: serperStatus?.latencyMs,
     analysisStageSuccess,
     rankingStageSuccess,
+    analysisStatusCategory,
+    rankingStatusCategory: rankingStageSuccess ? 'ok' : (rankingStatusCategory || analysisStatusCategory),
     configSource: runtimeCfg.nim.source,
     fallbackUsed,
     fallbackReason,
@@ -1434,16 +1559,22 @@ Candidates: ${JSON.stringify(compact)}`,
     toolsInvoked,
   };
 
+  const resolvedRefs = references.filter((r) => r.resolved);
+  const unresolvedRefs = references.filter((r) => !r.resolved);
+  const unresolvedNote = unresolvedRefs.length
+    ? ` Could not verify ${unresolvedRefs.map((r) => `“${r.requestedTitle}” (${r.unresolvedReason || 'no verified catalog record'})`).join(', ')}; results rely only on resolved references.`
+    : '';
+  const modifierNote = modifiers.length ? ` Applied modifiers: ${modifiers.join(', ')}.` : '';
   const refSummary = references
     .map((r) => `${r.resolvedTitle} (${r.mediaType.replace(/_/g, ' ')})`)
     .join(' & ');
 
   const editorialNote =
     results.length === 0
-      ? `Resolved ${refSummary}, but found insufficient verified candidates matching "${effectiveFilters.category}" and active exclusions.`
+      ? `Resolved ${refSummary}, but found insufficient verified candidates matching "${effectiveFilters.category}" and active exclusions.${modifierNote}${unresolvedNote}`
       : fallbackUsed
-        ? `Resolved ${refSummary}. Shared traits: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}. Ranked via deterministic evidence scoring (${fallbackReason}).`
-        : `Analyzed ${refSummary} via ${nim.modelName}. Shared DNA: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.`;
+        ? `Resolved ${refSummary}. Shared traits: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote} Ranked via deterministic evidence scoring (${fallbackReason}).${unresolvedNote}`
+        : `Analyzed ${refSummary} via ${analysisNim.modelName}. Shared DNA: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote}${unresolvedNote}`;
 
   // Deduplicate status entries cleanly while retaining the richest record per provider
   const uniqueStatuses = Array.from(

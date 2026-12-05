@@ -12,7 +12,8 @@
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "eval": "node scripts/evaluate-recommender.mjs"
   },
   "dependencies": {
     "@cloudflare/vite-plugin": "^1.72.1",

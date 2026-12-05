@@ -28,6 +28,28 @@ export type NimErrorType =
   | 'unavailable'
   | 'invalid_response';
 
+export type NimRole = 'analysis' | 'ranking' | 'deep_research' | 'verification';
+
+/**
+ * NIM subagent routing. Every AI stage runs on NVIDIA NIM; faster Nemotron models
+ * handle extraction, while GLM/Kimi are reserved for stages that need deeper judgment.
+ */
+const NIM_ROLE_MODELS: Record<NimRole, string[]> = {
+  analysis: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+  ranking: ['z-ai/glm-5.3-flash', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+  // GLM leads multi-stage research (strong judgment, predictable latency);
+  // Kimi is the depth escalation when GLM cannot serve the request.
+  deep_research: ['z-ai/glm-5.3-flash', 'moonshotai/kimi-k3.1-pro'],
+  verification: ['thinkingmachines/inkling-2-small', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+};
+
+const NIM_ROLE_ENV_KEYS: Record<NimRole, keyof WorkerEnv> = {
+  analysis: 'NVIDIA_NIM_ANALYSIS_MODEL',
+  ranking: 'NVIDIA_NIM_RANKING_MODEL',
+  deep_research: 'NVIDIA_NIM_DEEP_RESEARCH_MODEL',
+  verification: 'NVIDIA_NIM_VERIFICATION_MODEL',
+};
+
 export interface NimCallResult<T> {
   ok: boolean;
   data: T | null;
@@ -38,6 +60,8 @@ export interface NimCallResult<T> {
   httpStatus?: number;
   latencyMs?: number;
   toolsInvoked?: string[];
+  modelUsed?: string;
+  fallbackModelUsed?: boolean;
 }
 
 export interface NimToolDefinition {
@@ -116,13 +140,35 @@ interface ChatCompletionPayload {
   error?: {message?: string};
 }
 
+interface CircuitEntry {
+  failures: number;
+  openUntil: number;
+  lastCategory: ProviderStatusCategory;
+  lastMessage: string;
+}
+
+// Request-scoped circuit breaker: a failing NIM subagent is not hammered again
+// within the same request budget. State is garbage-collected with the budget.
+const circuitByBudget = new WeakMap<RequestBudget, Map<string, CircuitEntry>>();
+
+function circuitFor(budget: RequestBudget): Map<string, CircuitEntry> {
+  let map = circuitByBudget.get(budget);
+  if (!map) {
+    map = new Map();
+    circuitByBudget.set(budget, map);
+  }
+  return map;
+}
+
 export class NimClient {
   private readonly config: NimConfig | null;
   private readonly rawEnv: Partial<WorkerEnv> | undefined;
+  private readonly role: NimRole;
 
-  constructor(env: Partial<WorkerEnv> | undefined) {
+  constructor(env: Partial<WorkerEnv> | undefined, role: NimRole = 'analysis') {
     this.rawEnv = env;
     this.config = getNimConfig(env);
+    this.role = role;
   }
 
   get isConfigured(): boolean {
@@ -130,11 +176,30 @@ export class NimClient {
   }
 
   get modelName(): string {
-    return this.config?.model || resolveRuntimeConfig(this.rawEnv).nim.model;
+    return this.models[0] || this.config?.model || resolveRuntimeConfig(this.rawEnv).nim.model;
+  }
+
+  get activeRole(): NimRole {
+    return this.role;
+  }
+
+  private get models(): string[] {
+    if (!this.config) return [];
+    const envKey = NIM_ROLE_ENV_KEYS[this.role];
+    const explicit = this.rawEnv?.[envKey];
+    const base = this.config.model;
+    const roleDefaults = NIM_ROLE_MODELS[this.role];
+    const primary = typeof explicit === 'string' && explicit.trim() ? explicit.trim() : roleDefaults[0];
+    const fallback = roleDefaults.find((model) => model !== primary) || base;
+    return [...new Set([primary, fallback, base].filter((model): model is string => Boolean(model)))].slice(0, 3);
   }
 
   get configSource(): ConfigSourceLayer {
     return this.config?.source || 'unset';
+  }
+
+  forRole(role: NimRole): NimClient {
+    return role === this.role ? this : new NimClient(this.rawEnv, role);
   }
 
   private async postCompletion(
@@ -142,7 +207,7 @@ export class NimClient {
     budget: RequestBudget,
     timeoutMs: number,
   ): Promise<
-    | {ok: true; payload: ChatCompletionPayload; latencyMs: number; httpStatus: number}
+    | {ok: true; payload: ChatCompletionPayload; latencyMs: number; httpStatus: number; modelUsed: string; fallbackModelUsed: boolean}
     | {
         ok: false;
         errorType: NimErrorType;
@@ -150,6 +215,7 @@ export class NimClient {
         errorMessage: string;
         httpStatus?: number;
         latencyMs: number;
+        modelUsed?: string;
       }
   > {
     if (!this.config) {
@@ -163,127 +229,186 @@ export class NimClient {
     }
 
     const endpoint = `${this.config.baseUrl}/chat/completions`;
-    const body = JSON.stringify(bodyObj);
-    const maxAttempts = 2;
+    const models = this.models;
+    const circuit = circuitFor(budget);
+    const circuitKey = this.role;
+    const existingCircuit = circuit.get(circuitKey);
+    if (existingCircuit && existingCircuit.openUntil > Date.now()) {
+      return {
+        ok: false,
+        errorType: existingCircuit.lastCategory === 'rate_limited' ? 'rate_limited' : 'unavailable',
+        statusCategory: existingCircuit.lastCategory,
+        errorMessage: `NIM ${this.role} circuit open after repeated failures: ${existingCircuit.lastMessage}`,
+        latencyMs: 0,
+      };
+    }
+    let totalLatencyMs = 0;
+    let lastError: {
+      errorType: NimErrorType;
+      statusCategory: ProviderStatusCategory;
+      errorMessage: string;
+      httpStatus?: number;
+    } = {
+      errorType: 'unavailable',
+      statusCategory: 'unreachable',
+      errorMessage: 'NVIDIA NIM request failed.',
+    };
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      if (!budget.canSpend(1)) {
-        return {
-          ok: false,
-          errorType: 'budget_exhausted',
-          statusCategory: 'budget_skipped',
-          errorMessage: 'Worker subrequest budget exhausted before NIM call.',
-          latencyMs: 0,
-        };
-      }
+    for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
+      const model = models[modelIndex];
+      const modelTimeout = modelIndex === 0 ? timeoutMs : Math.max(6000, Math.min(timeoutMs, 10000));
+      const maxAttempts = 2;
 
-      const started = Date.now();
-      const response = await budget.runFetch(
-        endpoint,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.config.apiKey}`,
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (!budget.canSpend(1)) {
+          return {
+            ok: false,
+            errorType: 'budget_exhausted',
+            statusCategory: 'budget_skipped',
+            errorMessage: 'Worker subrequest budget exhausted before NIM call.',
+            latencyMs: totalLatencyMs,
+            modelUsed: model,
+          };
+        }
+
+        const started = Date.now();
+        const response = await budget.runFetch(
+          endpoint,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${this.config.apiKey}`,
+            },
+            body: JSON.stringify({...bodyObj, model}),
           },
-          body,
-        },
-        timeoutMs,
-      );
-      const latencyMs = Date.now() - started;
+          modelTimeout,
+        );
+        const latencyMs = Date.now() - started;
+        totalLatencyMs += latencyMs;
 
-      if (!response) {
-        return {
-          ok: false,
-          errorType: 'timeout',
-          statusCategory: 'timeout',
-          errorMessage: 'NVIDIA NIM request timed out or failed network fetch.',
-          latencyMs,
-        };
-      }
-
-      if (response.status === 401 || response.status === 403) {
-        return {
-          ok: false,
-          errorType: 'unauthorized',
-          statusCategory: 'unauthorized',
-          errorMessage: `NVIDIA NIM rejected API credentials (HTTP ${response.status}).`,
-          httpStatus: response.status,
-          latencyMs,
-        };
-      }
-
-      if (response.status === 429) {
-        if (attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 350));
-          continue;
+        if (!response) {
+          lastError = {
+            errorType: 'timeout',
+            statusCategory: 'timeout',
+            errorMessage: `NVIDIA NIM ${model} timed out or failed network fetch.`,
+          };
+          break;
         }
-        return {
-          ok: false,
-          errorType: 'rate_limited',
-          statusCategory: 'rate_limited',
-          errorMessage: 'NVIDIA NIM rate limit reached (HTTP 429).',
-          httpStatus: 429,
-          latencyMs,
-        };
-      }
 
-      if (response.status >= 500) {
-        if (attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 250));
-          continue;
+        if (response.status === 401 || response.status === 403) {
+          circuit.set(circuitKey, {
+            failures: 2,
+            openUntil: Date.now() + 60_000,
+            lastCategory: 'unauthorized',
+            lastMessage: `NVIDIA NIM rejected API credentials (HTTP ${response.status}).`,
+          });
+          return {
+            ok: false,
+            errorType: 'unauthorized',
+            statusCategory: 'unauthorized',
+            errorMessage: `NVIDIA NIM rejected API credentials (HTTP ${response.status}).`,
+            httpStatus: response.status,
+            latencyMs: totalLatencyMs,
+            modelUsed: model,
+          };
         }
-        return {
-          ok: false,
-          errorType: 'unavailable',
-          statusCategory: 'server_error',
-          errorMessage: `NVIDIA NIM server error (HTTP ${response.status}).`,
-          httpStatus: response.status,
-          latencyMs,
-        };
-      }
 
-      if (!response.ok) {
-        let detail = `HTTP ${response.status}`;
-        try {
-          const errText = await response.text();
-          if (errText) {
-            detail = `${detail}: ${sanitizeDiagnosticDetail(errText, this.rawEnv).slice(0, 140)}`;
+        if (response.status === 429) {
+          lastError = {
+            errorType: 'rate_limited',
+            statusCategory: 'rate_limited',
+            errorMessage: `NVIDIA NIM rate limit reached for ${model} (HTTP 429).`,
+            httpStatus: 429,
+          };
+          // Do not retry a rate-limited model; move to a different NIM subagent/model.
+          break;
+        }
+
+        if (response.status >= 500) {
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
           }
-        } catch {
-          // ignore
+          lastError = {
+            errorType: 'unavailable',
+            statusCategory: 'server_error',
+            errorMessage: `NVIDIA NIM server error for ${model} (HTTP ${response.status}).`,
+            httpStatus: response.status,
+          };
+          break;
         }
-        return {
-          ok: false,
-          errorType: 'unavailable',
-          statusCategory: 'unreachable',
-          errorMessage: `NVIDIA NIM request failed (${detail}).`,
-          httpStatus: response.status,
-          latencyMs,
-        };
-      }
 
-      try {
-        const payload = (await response.json()) as ChatCompletionPayload;
-        return {ok: true, payload, latencyMs, httpStatus: response.status};
-      } catch {
-        return {
-          ok: false,
-          errorType: 'invalid_response',
-          statusCategory: 'invalid_response',
-          errorMessage: 'NVIDIA NIM returned malformed JSON payload.',
-          httpStatus: response.status,
-          latencyMs,
-        };
+        if (!response.ok) {
+          if (response.status === 404) {
+            lastError = {
+              errorType: 'unavailable',
+              statusCategory: 'unreachable',
+              errorMessage: `NVIDIA NIM model ${model} is unavailable (HTTP 404).`,
+              httpStatus: 404,
+            };
+            break;
+          }
+          let detail = `HTTP ${response.status}`;
+          try {
+            const errText = await response.text();
+            if (errText) {
+              detail = `${detail}: ${sanitizeDiagnosticDetail(errText, this.rawEnv).slice(0, 140)}`;
+            }
+          } catch {
+            // ignore
+          }
+          return {
+            ok: false,
+            errorType: 'unavailable',
+            statusCategory: response.status === 202 ? 'invalid_response' : 'unreachable',
+            errorMessage: `NVIDIA NIM request failed (${detail}).`,
+            httpStatus: response.status,
+            latencyMs: totalLatencyMs,
+            modelUsed: model,
+          };
+        }
+
+        try {
+          const payload = (await response.json()) as ChatCompletionPayload;
+          circuit.delete(circuitKey);
+          return {
+            ok: true,
+            payload,
+            latencyMs: totalLatencyMs,
+            httpStatus: response.status,
+            modelUsed: model,
+            fallbackModelUsed: modelIndex > 0,
+          };
+        } catch {
+          lastError = {
+            errorType: 'invalid_response',
+            statusCategory: 'invalid_response',
+            errorMessage: `NVIDIA NIM model ${model} returned malformed JSON payload.`,
+            httpStatus: response.status,
+          };
+          break;
+        }
       }
     }
 
+    const previous = circuit.get(circuitKey);
+    const failures = (previous?.failures || 0) + 1;
+    circuit.set(circuitKey, {
+      failures,
+      openUntil: failures >= 2 ? Date.now() + 60_000 : 0,
+      lastCategory: lastError.statusCategory,
+      lastMessage: lastError.errorMessage,
+    });
+
     return {
       ok: false,
-      errorType: 'unavailable',
-      statusCategory: 'unreachable',
-      errorMessage: 'NVIDIA NIM request failed after retries.',
-      latencyMs: 0,
+      errorType: lastError.errorType,
+      statusCategory: lastError.statusCategory,
+      errorMessage: lastError.errorMessage,
+      httpStatus: lastError.httpStatus,
+      latencyMs: totalLatencyMs,
+      modelUsed: models[models.length - 1],
     };
   }
 
@@ -369,10 +494,12 @@ export class NimClient {
       return {
         ok: true,
         data: parsed,
-        providerLabel: `nvidia-nim:${this.config.model}`,
+        providerLabel: `nvidia-nim:${res.modelUsed || this.modelName}`,
         statusCategory: 'ok',
         httpStatus: res.httpStatus,
         latencyMs: res.latencyMs,
+        modelUsed: res.modelUsed,
+        fallbackModelUsed: res.fallbackModelUsed,
       };
     } catch {
       return {
@@ -512,11 +639,13 @@ export class NimClient {
         return {
           ok: true,
           data: parsed,
-          providerLabel: `nvidia-nim:${this.config.model}`,
+          providerLabel: `nvidia-nim:${res.modelUsed || this.modelName}`,
           statusCategory: 'ok',
           httpStatus: res.httpStatus,
           latencyMs: totalLatencyMs,
           toolsInvoked,
+          modelUsed: res.modelUsed,
+          fallbackModelUsed: res.fallbackModelUsed,
         };
       } catch {
         return {

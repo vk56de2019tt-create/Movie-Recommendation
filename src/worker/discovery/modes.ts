@@ -18,6 +18,7 @@ import {
   matchesRequestedCategory,
   validateWatchableCandidate,
 } from '../sources/candidateValidator';
+import {asStringArray} from '../../shared/coerce';
 import {
   investigateWikipediaPage,
   searchInternetArchive,
@@ -36,10 +37,15 @@ import {
   constrainModelScoresToEvidence,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
+  buildGroundedSummary,
   evidenceFitFactors,
   evidenceRationale,
   loadWorkspaceDiscoveryContext,
+  recheckDiscoveredTitles,
+  resolveHardConstraints,
   sumMatchScoreBreakdown,
+  validateModelEvidenceScores,
+  type HardConstraintSet,
   type WorkspaceDiscoveryContext,
 } from './contextBuilder';
 import {
@@ -111,7 +117,8 @@ async function interpretWithNimOrFallback(
   errorType?: NimErrorType;
 }> {
   const fallback = deterministicInterpretPrompt(query, filters.category, filters, overrides);
-  if (!nim.isConfigured) {
+  const analysisNim = nim.forRole('analysis');
+  if (!analysisNim.isConfigured) {
     return {
       intent: fallback,
       providerLabel: 'deterministic-metadata-fallback',
@@ -159,44 +166,51 @@ Temporary Overrides: ${JSON.stringify(overrides)}
 ${tasteContext}
 Hard Exclusions (avoid): ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`;
 
-  const res = await nim.completeJson<Partial<InterpretedIntent>>(systemPrompt, userPrompt, budget, {
+  const res = await analysisNim.completeJson<Partial<InterpretedIntent>>(systemPrompt, userPrompt, budget, {
     temperature: 0.25,
     maxTokens: 4096,
     timeoutMs: 16000,
   });
 
   if (!res.ok || !res.data) {
+    const emptyButValid = res.ok && !res.data;
     return {
       intent: fallback,
       providerLabel: res.providerLabel,
       analysisSuccess: false,
-      statusCategory: res.statusCategory || 'invalid_response',
+      statusCategory: emptyButValid ? 'zero_results' : (res.statusCategory || 'invalid_response'),
       latencyMs: res.latencyMs,
-      fallbackReason: res.errorMessage,
-      errorType: res.errorType,
+      fallbackReason: emptyButValid
+        ? 'NVIDIA NIM analysis returned a valid but empty interpretation; deterministic intent used.'
+        : res.errorMessage,
+      errorType: emptyButValid ? undefined : res.errorType,
     };
   }
 
+  const nimMoods = asStringArray(res.data.moods);
+  const nimGenres = asStringArray(res.data.genres);
+  const nimThemes = asStringArray(res.data.themes);
+  const nimSearchQueries = asStringArray(res.data.searchQueries);
   return {
     intent: {
-      moods: res.data.moods || fallback.moods,
-      genres: res.data.genres || fallback.genres,
-      themes: res.data.themes || fallback.themes,
-      narrativeStyle: res.data.narrativeStyle || [],
+      moods: nimMoods.length ? nimMoods : fallback.moods,
+      genres: nimGenres.length ? nimGenres : fallback.genres,
+      themes: nimThemes.length ? nimThemes : fallback.themes,
+      narrativeStyle: asStringArray(res.data.narrativeStyle),
       pacing: res.data.pacing,
-      atmosphere: res.data.atmosphere || fallback.atmosphere,
+      atmosphere: typeof res.data.atmosphere === 'string' && res.data.atmosphere.trim() ? res.data.atmosphere : fallback.atmosphere,
       animationStyle: res.data.animationStyle || fallback.animationStyle,
       setting: res.data.setting,
-      characterArchetypes: res.data.characterArchetypes || [],
+      characterArchetypes: asStringArray(res.data.characterArchetypes),
       preferredLength: res.data.preferredLength || fallback.preferredLength,
       releasePeriod: res.data.releasePeriod || fallback.releasePeriod,
       language: res.data.language || fallback.language,
       obscurityTarget: res.data.obscurityTarget || fallback.obscurityTarget,
-      avoid: [...new Set([...(res.data.avoid || []), ...fallback.avoid])],
-      anchorTitles: res.data.anchorTitles || [],
+      avoid: [...new Set([...asStringArray(res.data.avoid), ...fallback.avoid])],
+      anchorTitles: asStringArray(res.data.anchorTitles),
       searchQueries:
-        res.data.searchQueries && res.data.searchQueries.length > 0
-          ? res.data.searchQueries.slice(0, 8)
+        nimSearchQueries.length > 0
+          ? nimSearchQueries.slice(0, 8)
           : fallback.searchQueries,
     },
     providerLabel: res.providerLabel,
@@ -219,6 +233,7 @@ async function rankWithNimOrFallback(
   budget: RequestBudget,
   priorError: {reason?: string; type?: NimErrorType},
   limit = 8,
+  constraints?: HardConstraintSet,
 ): Promise<{
   results: DiscoveredTitle[];
   editorialNote: string;
@@ -230,9 +245,13 @@ async function rankWithNimOrFallback(
   fallbackReason?: string;
   nimErrorType?: NimErrorType;
 }> {
-  const deterministic = deterministicScoreAndFormat(candidates, query, evidenceIntent, ctx, filters, modeBoost, limit);
-  if (!nim.isConfigured || candidates.length === 0) {
-    const reason = !nim.isConfigured
+  const deterministic = recheckDiscoveredTitles(
+    deterministicScoreAndFormat(candidates, query, evidenceIntent, ctx, filters, modeBoost, limit, {}, constraints),
+    constraints,
+  );
+  const rankingNim = nim.forRole('ranking');
+  if (!rankingNim.isConfigured || candidates.length === 0) {
+    const reason = !rankingNim.isConfigured
       ? 'NVIDIA_NIM_API_KEY is not configured in server runtime.'
       : undefined;
     return {
@@ -243,10 +262,10 @@ async function rankWithNimOrFallback(
           : 'Ranked using deterministic evidence scoring and your active taste profile.',
       providerLabel: 'deterministic-metadata-fallback',
       rankingSuccess: false,
-      statusCategory: !nim.isConfigured ? 'unconfigured' : 'zero_results',
-      fallbackUsed: !nim.isConfigured,
+      statusCategory: !rankingNim.isConfigured ? 'unconfigured' : 'zero_results',
+      fallbackUsed: !rankingNim.isConfigured,
       fallbackReason: reason,
-      nimErrorType: !nim.isConfigured ? 'unconfigured' : undefined,
+      nimErrorType: !rankingNim.isConfigured ? 'unconfigured' : undefined,
     };
   }
 
@@ -295,7 +314,7 @@ Interpreted Intent: ${JSON.stringify(intent)}
 Category Preference: ${filters.category}${filters.customCategoryDetail ? ` (${filters.customCategoryDetail})` : ''}
 Candidates: ${JSON.stringify(compactCandidates)}`;
 
-  const res = await nim.completeJson<{
+  const res = await rankingNim.completeJson<{
     picks?: Array<{
       index: number;
       premiseSimilarity?: number;
@@ -306,7 +325,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     }>;
   }>(systemPrompt, userPrompt, budget, {temperature: 0.25, maxTokens: 8192, timeoutMs: 24000});
 
-  if (!res.ok || !res.data?.picks?.length) {
+  if (!res.ok) {
     const reason = res.errorMessage || priorError.reason || 'NVIDIA NIM ranking did not return valid picks.';
     return {
       results: deterministic,
@@ -318,6 +337,20 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       fallbackUsed: true,
       fallbackReason: reason,
       nimErrorType: res.errorType || priorError.type || 'invalid_response',
+    };
+  }
+
+  if (!res.data?.picks?.length) {
+    const reason = 'NVIDIA NIM returned a valid empty ranking: no candidate met its evidence bar.';
+    return {
+      results: deterministic,
+      editorialNote: `Ranked via deterministic evidence scoring (${reason}).`,
+      providerLabel: res.providerLabel,
+      rankingSuccess: false,
+      statusCategory: 'zero_results',
+      latencyMs: res.latencyMs,
+      fallbackUsed: true,
+      fallbackReason: reason,
     };
   }
 
@@ -337,20 +370,19 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     const raw = rankPool[pick.index];
     const classified = classifyMediaType(raw.title, raw.description, raw.categoryHint);
     const detBreak = computeEvidenceScore(raw, query, evidenceIntent, ctx, filters, modeBoost);
+    const modelScores = validateModelEvidenceScores({
+      premiseSimilarity: pick.premiseSimilarity,
+      genreAlignment: pick.genreAlignment,
+      narrativeSimilarity: pick.narrativeSimilarity,
+      characterSimilarity: pick.characterSimilarity,
+      moodAtmosphere: pick.moodAtmosphere,
+    });
+    if (!modelScores) continue;
 
-    const breakdown = constrainModelScoresToEvidence(
-      {
-        premiseSimilarity: pick.premiseSimilarity,
-        genreAlignment: pick.genreAlignment,
-        narrativeSimilarity: pick.narrativeSimilarity,
-        characterSimilarity: pick.characterSimilarity,
-        moodAtmosphere: pick.moodAtmosphere,
-      },
-      detBreak,
-    );
+    const breakdown = constrainModelScoresToEvidence(modelScores, detBreak);
     const rawScore = sumMatchScoreBreakdown(breakdown);
     const confidence = breakdown.confidence;
-    if (confidence === 'insufficient') continue;
+    if (rawScore < 7 || (breakdown.evidenceDetails || []).length === 0) continue;
 
     groundedResults.push({
       itemKey: raw.normalizedKey,
@@ -365,7 +397,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       genres: raw.genres,
       moods: raw.moods.length ? raw.moods : intent.moods.slice(0, 6),
       themes: raw.themes,
-      summary: raw.description || 'No synopsis was available from retrieved sources.',
+      summary: buildGroundedSummary(raw, classified),
       rationale: evidenceRationale(breakdown),
       fitFactors: evidenceFitFactors(breakdown),
       obscurityLabel:
@@ -387,10 +419,11 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     if (groundedResults.length >= limit) break;
   }
 
-  if (groundedResults.length === 0) {
+  const finalGrounded = recheckDiscoveredTitles(groundedResults, constraints);
+  if (finalGrounded.length === 0) {
     const reason = 'NIM ranking returned no verified picks above minimum confidence threshold.';
     return {
-      results: deterministic,
+      results: recheckDiscoveredTitles(deterministic, constraints),
       editorialNote: `Ranked via deterministic evidence scoring (${reason}).`,
       providerLabel: 'deterministic-metadata-fallback',
       rankingSuccess: false,
@@ -402,10 +435,10 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     };
   }
 
-  groundedResults.sort((a, b) => b.matchScore - a.matchScore);
+  finalGrounded.sort((a, b) => b.matchScore - a.matchScore);
 
   return {
-    results: groundedResults.slice(0, limit),
+    results: finalGrounded.slice(0, limit),
     editorialNote: 'NVIDIA NIM ranked candidates using scores capped by retrieved evidence.',
     providerLabel: res.providerLabel,
     rankingSuccess: true,
@@ -422,7 +455,15 @@ export async function executeDiscoveryMode(
   adapters: DiscoveryPipelineAdapters = {},
 ): Promise<DiscoveryResponse> {
   const mediaConstraint = resolveMediaConstraint(payload.query, payload.filters.category);
-  if (mediaConstraint.conflict) {
+  const hardConstraints = resolveHardConstraints(payload.query, payload.filters);
+  const constraintConflict = mediaConstraint.conflict || (hardConstraints.conflict
+    ? {
+        selectedCategory: payload.filters.category,
+        queryCategory: 'contradictory constraints',
+        message: `${hardConstraints.conflict} No recommendations were searched.`,
+      }
+    : undefined);
+  if (constraintConflict) {
     const now = new Date().toISOString();
     return {
       runId: crypto.randomUUID(),
@@ -438,8 +479,8 @@ export async function executeDiscoveryMode(
       fallbackUsed: false,
       sourcesConsulted: [],
       results: [],
-      mediaConstraintConflict: mediaConstraint.conflict,
-      editorialNote: mediaConstraint.conflict.message,
+      mediaConstraintConflict: constraintConflict,
+      editorialNote: constraintConflict.message,
       createdAt: now,
     };
   }
@@ -669,21 +710,37 @@ export async function executeDiscoveryMode(
     enriched.push(next);
   }
 
-  const filtered = enriched.filter((c) => {
-    if (checkCandidateExcluded(c, ctx, filters, intent.avoid, []) !== null) return false;
-    const val = validateWatchableCandidate(c, {
-      allowFranchises,
-      requestedCategory: filters.category,
-      anchorTitles: intent.anchorTitles,
-      queryTerms,
+  const applyFilters = (candidates: RawCandidate[]): RawCandidate[] =>
+    candidates.filter((c) => {
+      if (checkCandidateExcluded(c, ctx, filters, intent.avoid, [], hardConstraints) !== null) return false;
+      const val = validateWatchableCandidate(c, {
+        allowFranchises,
+        requestedCategory: filters.category,
+        anchorTitles: intent.anchorTitles,
+        queryTerms,
+      });
+      if (!val.valid) return false;
+      if (val.classifiedCategory === 'unknown' && c.sources.every((s) => s.source === 'Wikipedia' || s.source === 'Wikipedia Summary')) {
+        return false;
+      }
+      if (!matchesRequestedCategory(val.classifiedCategory, filters.category)) return false;
+      return true;
     });
-    if (!val.valid) return false;
-    if (val.classifiedCategory === 'unknown' && c.sources.every((s) => s.source === 'Wikipedia' || s.source === 'Wikipedia Summary')) {
-      return false;
-    }
-    if (!matchesRequestedCategory(val.classifiedCategory, filters.category)) return false;
-    return true;
-  });
+
+  let filtered = applyFilters(enriched);
+
+  // Last-resort broadening: if the targeted search returned nothing usable, fall back to a
+  // broad genre/mood catalogue search so under-specified prompts still surface real titles.
+  if (filtered.length === 0 && budget.canSpend(1)) {
+    const broadSeed = [...intent.genres.slice(0, 2), ...intent.moods.slice(0, 1)]
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    const broadQuery = broadSeed ? `${broadSeed} film` : 'acclaimed film';
+    const fallbackSearch = await sources.searchWikipedia(broadQuery, filters.category, env, budget, 6);
+    statuses.push(fallbackSearch.status);
+    filtered = applyFilters(fallbackSearch.candidates);
+  }
 
   const ranked = await rankWithNimOrFallback(
     nim,
@@ -698,6 +755,7 @@ export async function executeDiscoveryMode(
     budget,
     {reason: intentOutcome.fallbackReason, type: intentOutcome.errorType},
     12,
+    hardConstraints,
   );
 
   const runId = crypto.randomUUID();
@@ -720,10 +778,12 @@ export async function executeDiscoveryMode(
     nimStatusCategory: ranked.statusCategory || intentOutcome.statusCategory,
     nimLatencyMs: totalNimLatency,
     serperConfigured: runtimeCfg.serper.configured,
-    serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'ok' : 'unconfigured'),
+    serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'not_run' : 'unconfigured'),
     serperLatencyMs: serperStatus?.latencyMs,
     analysisStageSuccess: intentOutcome.analysisSuccess,
     rankingStageSuccess: ranked.rankingSuccess,
+    analysisStatusCategory: intentOutcome.statusCategory,
+    rankingStatusCategory: ranked.statusCategory,
     configSource: runtimeCfg.nim.source,
     fallbackUsed,
     fallbackReason,
