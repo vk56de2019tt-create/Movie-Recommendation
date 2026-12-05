@@ -39,9 +39,12 @@ import {
   constrainModelScoresToEvidence,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
+  evidenceFitFactors,
+  evidenceRationale,
   loadWorkspaceDiscoveryContext,
   sumMatchScoreBreakdown,
 } from './contextBuilder';
+import {inferRequestedCategoryFromQuery} from './similarityEngine';
 
 const STAGE_LABELS: Record<number, string> = {
   0: 'Understanding request',
@@ -193,6 +196,11 @@ export async function startDeepResearch(
   workspaceId: string,
   payload: {query: string; filters: DiscoveryFilters; overrides?: TemporaryOverrides},
 ): Promise<ResearchSessionView> {
+  const inferredCategory = inferRequestedCategoryFromQuery(payload.query, payload.filters.category);
+  const filters =
+    inferredCategory === payload.filters.category
+      ? payload.filters
+      : {...payload.filters, category: inferredCategory};
   const sessionId = crypto.randomUUID();
   const now = new Date().toISOString();
 
@@ -206,9 +214,9 @@ export async function startDeepResearch(
       workspaceId,
       STAGE_LABELS[0],
       payload.query.trim(),
-      payload.filters.category,
-      payload.filters.customCategoryDetail || null,
-      JSON.stringify(payload.filters),
+      filters.category,
+      filters.customCategoryDetail || null,
+      JSON.stringify(filters),
       JSON.stringify(payload.overrides || {}),
       now,
       now,
@@ -757,15 +765,18 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       nimLatencyMs?: number;
     }>(row.search_plan_json, {});
 
-    const deterministic = deterministicScoreAndFormat(pool, row.query, intent, ctx, filters, 'obscurity', 10);
+    const evidenceIntent = deterministicInterpretPrompt(row.query, row.category, filters, overrides);
+    const deterministic = deterministicScoreAndFormat(pool, row.query, evidenceIntent, ctx, filters, 'obscurity', 10);
+    const trustedCatalogCount = pool.filter((candidate) => isCrediblyVerifiedBySources(candidate.sources)).length;
+    const poolLeadCount = pool.length - trustedCatalogCount;
     let finalResults: DiscoveredTitle[] = deterministic;
     let executiveSummary =
       pool.length > 0
-        ? `Cross-checked ${pool.length} surviving candidates across independent catalogs and web search sources.`
-        : 'No verified candidates survived active constraints.';
+        ? `Evaluated ${pool.length} candidates: ${trustedCatalogCount} have a trusted catalog record and ${poolLeadCount} remain discovery leads.`
+        : 'No candidates passed the active constraints.';
     let crossCheckNotes: string[] = [
-      'Candidate pages were gathered from independent catalogs and web indices; each candidate retains its own verification status.',
-      'Workspace exclusions and taste profile overrides enforced deterministically.',
+      `Trusted catalog records: ${trustedCatalogCount}; discovery leads: ${poolLeadCount}.`,
+      'Active constraints and workspace exclusions were applied before ranking.',
     ];
     let aiProviderUsed = 'deterministic-metadata-fallback';
     let fallbackUsed = true;
@@ -775,7 +786,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     let fallbackReason: string | undefined = !nim.isConfigured
       ? 'NVIDIA_NIM_API_KEY is not configured in server runtime.'
       : pool.length === 0
-        ? 'No verified candidates survived validation.'
+        ? 'No candidates passed validation.'
         : savedPlan.nimErrorMessage;
     let nimErrorType: string | undefined = !nim.isConfigured ? 'unconfigured' : savedPlan.nimErrorType;
 
@@ -792,8 +803,6 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       }));
 
       const nimRes = await nim.completeJson<{
-        executiveSummary?: string;
-        crossCheckNotes?: string[];
         ranked?: Array<{
           index: number;
           premiseSimilarity?: number;
@@ -801,8 +810,6 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
           narrativeSimilarity?: number;
           characterSimilarity?: number;
           moodAtmosphere?: number;
-          rationale?: string;
-          fitFactors?: string[];
         }>;
       }>(
         `You are Reelmark's Deep Research lead analyst. Compare only the candidate records below and rank the best matches.
@@ -814,11 +821,8 @@ Score each dimension honestly based ONLY on evidence in the candidate record:
 - narrativeSimilarity (0..20)
 - characterSimilarity (0..15)
 - moodAtmosphere (0..15)
-Provide a comprehensive, exhaustive executiveSummary, rich crossCheckNotes, and specific fitFactors highlighting thematic and narrative depth.
 Return ONLY valid JSON:
 {
-  "executiveSummary": string,
-  "crossCheckNotes": string[],
   "ranked": [
     {
       "index": number,
@@ -826,9 +830,7 @@ Return ONLY valid JSON:
       "genreAlignment": number,
       "narrativeSimilarity": number,
       "characterSimilarity": number,
-      "moodAtmosphere": number,
-      "rationale": string,
-      "fitFactors": string[]
+      "moodAtmosphere": number
     }
   ]
 }`,
@@ -857,7 +859,7 @@ Candidates: ${JSON.stringify(compact)}`,
           seen.add(item.index);
           const raw = rankPool[item.index];
           const candidateVerified = isCrediblyVerifiedBySources(raw.sources);
-          const detBreak = computeEvidenceScore(raw, row.query, intent, ctx, filters, 'obscurity');
+          const detBreak = computeEvidenceScore(raw, row.query, evidenceIntent, ctx, filters, 'obscurity');
 
           const breakdown = constrainModelScoresToEvidence(
             {
@@ -887,13 +889,8 @@ Candidates: ${JSON.stringify(compact)}`,
             moods: intent.moods.slice(0, 6),
             themes: raw.themes,
             summary: raw.description,
-            rationale:
-              item.rationale ||
-              (candidateVerified
-                ? 'Strong multi-source match for your query.'
-                : 'Discovery lead requiring independent source corroboration.'),
-            fitFactors: item.fitFactors?.slice(0, 8) ||
-              (candidateVerified ? ['Multi-source verified'] : ['Independent catalog corroboration still needed']),
+            rationale: evidenceRationale(breakdown),
+            fitFactors: evidenceFitFactors(breakdown),
             obscurityLabel: 'Deep Cut',
             posterUrl: raw.posterUrl ?? null,
             sources: raw.sources,
@@ -906,15 +903,16 @@ Candidates: ${JSON.stringify(compact)}`,
         if (nimRanked.length > 0) {
           nimRanked.sort((a, b) => b.matchScore - a.matchScore);
           finalResults = nimRanked;
-          executiveSummary = nimRes.data.executiveSummary || executiveSummary;
-          if (nimRes.data.crossCheckNotes?.length) {
-            crossCheckNotes = nimRes.data.crossCheckNotes;
-          }
           aiProviderUsed = nimRes.providerLabel;
           rankingStageSuccess = true;
-          fallbackUsed = false;
-          fallbackReason = undefined;
-          nimErrorType = undefined;
+          fallbackUsed = !Boolean(savedPlan.nimAnalysisOk);
+          if (savedPlan.nimAnalysisOk) {
+            fallbackReason = undefined;
+            nimErrorType = undefined;
+          } else {
+            fallbackReason =
+              fallbackReason || 'Request interpretation used the deterministic fallback before NIM ranking.';
+          }
         } else {
           fallbackReason = 'NIM returned no valid candidate picks.';
           nimErrorType = 'invalid_response';

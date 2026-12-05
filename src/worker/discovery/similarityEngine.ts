@@ -37,6 +37,8 @@ import {
   constrainModelScoresToEvidence,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
+  evidenceFitFactors,
+  evidenceRationale,
   loadWorkspaceDiscoveryContext,
   sumMatchScoreBreakdown,
   type SimilarityScoringCues,
@@ -662,23 +664,24 @@ export function extractCandidateMentionsFromSnippets(
   return Array.from(mentions).slice(0, 10);
 }
 
-function inferRequestedCategoryFromQuery(query: string, explicitCategory: string): string {
+export function inferRequestedCategoryFromQuery(query: string, explicitCategory: string): string {
   if (explicitCategory && explicitCategory !== 'everything') {
     return explicitCategory;
   }
   const lower = query.trim().toLowerCase();
-  if (/^(?:find\s+me\s+|show\s+me\s+|looking\s+for\s+)?(?:movies?|films?|feature\s+films?)\s+(?:similar\s+to|like|in\s+the\s+vein\s+of)\b/i.test(lower)) {
-    return 'movies';
-  }
-  if (/^(?:find\s+me\s+|show\s+me\s+|looking\s+for\s+)?(?:tv\s+shows?|shows?|television\s+series|series)\s+(?:similar\s+to|like|in\s+the\s+vein\s+of)\b/i.test(lower)) {
-    return 'television_series';
-  }
-  if (/^(?:find\s+me\s+|show\s+me\s+|looking\s+for\s+)?(?:documentaries|docs)\s+(?:similar\s+to|like)\b/i.test(lower)) {
-    return 'documentaries';
-  }
-  if (/^(?:find\s+me\s+|show\s+me\s+|looking\s+for\s+)?(?:anime)\s+(?:similar\s+to|like)\b/i.test(lower)) {
-    return 'anime';
-  }
+  const mentionsMovies = /\b(?:movies?|films?|feature films?)\b/.test(lower);
+  const mentionsShows = /\b(?:tv shows?|television shows?|shows?|television series|series)\b/.test(lower);
+
+  if (mentionsMovies && /\bnot\s+(?:tv\s+)?(?:shows?|series)\b/.test(lower)) return 'movies';
+  if (mentionsShows && /\bnot\s+(?:movies?|films?)\b/.test(lower)) return 'television_series';
+  if (/\b(?:anime|anime only)\b/.test(lower)) return 'anime';
+  if (/\b(?:documentaries|documentary films?|docuseries)\b/.test(lower)) return 'documentaries';
+  if (/\bweb series\b/.test(lower)) return 'web_series';
+  if (/\b(?:miniseries|mini-series|limited series)\b/.test(lower)) return 'miniseries';
+  if (/\banimated\s+(?:tv\s+)?shows?\b|\bcartoon\s+series\b/.test(lower)) return 'animated_series';
+  if (mentionsMovies && !mentionsShows) return 'movies';
+  if (mentionsShows && !mentionsMovies) return 'television_series';
+
   return explicitCategory || 'everything';
 }
 
@@ -751,7 +754,8 @@ export async function executeSimilarToDiscovery(
   allStatuses.push(...refStatuses);
 
   // 2. Build similarity profile (NVIDIA NIM semantic + tool-augmented analysis, deterministic fallback on failure)
-  let profile = deterministicBuildSimilarityProfile(references, payload.query, effectiveFilters);
+  const evidenceProfile = deterministicBuildSimilarityProfile(references, payload.query, effectiveFilters);
+  let profile = evidenceProfile;
   let analysisStageSuccess = false;
   let rankingStageSuccess = false;
   let nimStatusCategory: ProviderStatusCategory = nim.isConfigured ? 'ok' : 'unconfigured';
@@ -1137,6 +1141,16 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     anchorTitles: [...new Set(anchorTitleList)],
     searchQueries: profile.searchAngles.map((a) => a.query),
   };
+  const evidenceIntent: InterpretedIntent = {
+    ...deterministicInterpretPrompt(payload.query, effectiveFilters.category, effectiveFilters, overrides),
+    genres: evidenceProfile.sharedGenres,
+    themes: evidenceProfile.themes.slice(0, 5),
+    narrativeStyle: evidenceProfile.storyStructure,
+    characterArchetypes: evidenceProfile.protagonistArchetypes,
+    moods: evidenceProfile.atmosphere,
+    anchorTitles: [...new Set(anchorTitleList)],
+    searchQueries: evidenceProfile.searchAngles.map((a) => a.query),
+  };
 
   const allowFranchises = /\b(franchise|cinematic universe)\b/i.test(payload.query);
   const queryCueTerms = [
@@ -1165,12 +1179,12 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
   });
 
   // 5. Compute transparent calibrated evidence scores & evaluate via NIM when configured
-  const similarityCues = buildSimilarityCuesFromProfile(profile, [...new Set(anchorTitleList)]);
+  const similarityCues = buildSimilarityCuesFromProfile(evidenceProfile, [...new Set(anchorTitleList)]);
 
   const deterministicResults = deterministicScoreAndFormat(
     validCandidates,
     payload.query,
-    intent,
+    evidenceIntent,
     ctx,
     effectiveFilters,
     'balanced',
@@ -1179,7 +1193,6 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
   );
   let results: DiscoveredTitle[] = deterministicResults.slice(0, 16);
 
-  const suggestionMap = new Map(aiSuggestedTitles.map((s) => [s.title.toLowerCase(), s]));
   if (nim.isConfigured && validCandidates.length > 0 && budget.canSpend(1)) {
     const rankPool = validCandidates.slice(0, 30);
     const compact = rankPool.map((c, idx) => ({
@@ -1193,7 +1206,6 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     }));
 
     const rankRes = await nim.completeJson<{
-      editorialNote?: string;
       picks?: Array<{
         index: number;
         premiseSimilarity?: number;
@@ -1201,8 +1213,6 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
         narrativeSimilarity?: number;
         characterSimilarity?: number;
         moodAtmosphere?: number;
-        rationale?: string;
-        fitFactors?: string[];
       }>;
     }>(
       `Evaluate ONLY the provided verified candidates against the Similarity Profile for "${refTitles.join(' & ')}".
@@ -1212,11 +1222,9 @@ NEVER invent titles or URLs. Score each dimension honestly based ONLY on evidenc
 - narrativeSimilarity (0..20)
 - characterSimilarity (0..15)
 - moodAtmosphere (0..15)
-Provide a comprehensive rationale and exhaustive fitFactors highlighting deep thematic and protagonist parallels.
 If a candidate only shares a superficial genre or keyword without premise/archetype depth, give it low scores (<=28 total).
 Return ONLY valid JSON:
 {
-  "editorialNote": string,
   "picks": [
     {
       "index": number,
@@ -1224,9 +1232,7 @@ Return ONLY valid JSON:
       "genreAlignment": number,
       "narrativeSimilarity": number,
       "characterSimilarity": number,
-      "moodAtmosphere": number,
-      "rationale": string,
-      "fitFactors": string[]
+      "moodAtmosphere": number
     }
   ]
 }`,
@@ -1263,7 +1269,15 @@ Candidates: ${JSON.stringify(compact)}`,
         seen.add(pick.index);
         const raw = rankPool[pick.index];
         const cat = classifyMediaType(raw.title, raw.description, raw.categoryHint);
-        const detBreak = computeEvidenceScore(raw, payload.query, intent, ctx, effectiveFilters, 'balanced', similarityCues);
+        const detBreak = computeEvidenceScore(
+          raw,
+          payload.query,
+          evidenceIntent,
+          ctx,
+          effectiveFilters,
+          'balanced',
+          similarityCues,
+        );
 
         const breakdown = constrainModelScoresToEvidence(
           {
@@ -1293,8 +1307,8 @@ Candidates: ${JSON.stringify(compact)}`,
           moods: profile.atmosphere.slice(0, 3),
           themes: profile.themes.slice(0, 3),
           summary: raw.description,
-          rationale: pick.rationale || suggestionMap.get(raw.title.toLowerCase())?.reason || 'Aligned on premise and character archetype.',
-          fitFactors: pick.fitFactors?.slice(0, 4) || ['Verified multi-angle similarity match'],
+          rationale: evidenceRationale(breakdown),
+          fitFactors: evidenceFitFactors(breakdown),
           obscurityLabel: raw.popularityHint === 'mainstream' ? 'Mainstream' : 'Cult / Indie',
           posterUrl: raw.posterUrl ?? null,
           sources: raw.sources,
@@ -1307,14 +1321,6 @@ Candidates: ${JSON.stringify(compact)}`,
       if (aiResults.length > 0) {
         rankingStageSuccess = true;
         activeProvider = rankRes.providerLabel;
-        // Merge any surviving deterministic results not already returned by NIM when NIM returned fewer than 8
-        const aiKeys = new Set(aiResults.map((r) => r.itemKey));
-        for (const extra of deterministicResults) {
-          if (aiResults.length >= 16) break;
-          if (!aiKeys.has(extra.itemKey)) {
-            aiResults.push(extra);
-          }
-        }
         aiResults.sort((a, b) => b.matchScore - a.matchScore);
         results = aiResults.slice(0, 16);
       } else {
@@ -1324,12 +1330,10 @@ Candidates: ${JSON.stringify(compact)}`,
     } else if (!rankRes.ok) {
       fallbackReason = fallbackReason || rankRes.errorMessage || 'NIM ranking failed; used deterministic evidence scoring.';
       nimErrorType = nimErrorType || rankRes.errorType || 'invalid_response';
+    } else {
+      fallbackReason = fallbackReason || 'NIM ranking returned no usable picks; deterministic evidence scoring was used.';
+      nimErrorType = nimErrorType || 'invalid_response';
     }
-  } else if (results.length > 0 && aiSuggestedTitles.length > 0) {
-    results = results.map((r) => {
-      const sug = suggestionMap.get(r.title.toLowerCase());
-      return sug ? {...r, rationale: sug.reason} : r;
-    });
   }
 
   // Clear stale error/fallback flags if both NIM stages succeeded
@@ -1338,7 +1342,16 @@ Candidates: ${JSON.stringify(compact)}`,
     nimErrorType = undefined;
     nimStatusCategory = 'ok';
   }
-  const fallbackUsed = !nim.isConfigured || (!analysisStageSuccess && !rankingStageSuccess) || Boolean(fallbackReason && !rankingStageSuccess);
+  if (!rankingStageSuccess) {
+    if (!fallbackReason) {
+      fallbackReason =
+        validCandidates.length === 0
+          ? 'No candidates passed validation for NIM ranking.'
+          : 'NIM ranking was skipped because the request budget was exhausted.';
+    }
+    activeProvider = 'deterministic-metadata-fallback';
+  }
+  const fallbackUsed = !nim.isConfigured || !analysisStageSuccess || !rankingStageSuccess;
 
   const serperStatus = allStatuses.find((s) => s.provider === 'Serper Web Search');
   const diagnostics: AiDiagnostics = {

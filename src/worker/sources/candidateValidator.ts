@@ -37,16 +37,11 @@ const SEARCH_URL_PATTERNS = [
   /reddit\.com\/search/i,
 ];
 
-const STRUCTURED_CATALOG_SOURCES = new Set([
-  'TVMaze',
-  'TMDB',
-  'Jikan / MyAnimeList',
-  'Wikipedia',
-  'Wikipedia Summary',
-  'Wikidata',
-  'Internet Archive',
-  'YouTube',
-]);
+const TRUSTED_CATALOG_HOSTS: Record<string, RegExp> = {
+  TVMaze: /(^|\.)tvmaze\.com$/,
+  TMDB: /(^|\.)themoviedb\.org$/,
+  'Jikan / MyAnimeList': /(^|\.)myanimelist\.net$/,
+};
 
 export interface ValidationOptions {
   allowFranchises?: boolean;
@@ -80,29 +75,26 @@ function isDiscussionSource(source: SourceLink): boolean {
 }
 
 function hasVerifiedCatalogEvidence(sources: SourceLink[]): boolean {
-  return sources.some((s) => s.verified === true && STRUCTURED_CATALOG_SOURCES.has(s.source));
+  return sources.some((source) => {
+    const trustedHost = TRUSTED_CATALOG_HOSTS[source.source];
+    if (!source.verified || !trustedHost) return false;
+    try {
+      const url = new URL(source.url);
+      return url.protocol === 'https:' && trustedHost.test(url.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  });
 }
 
 export function isCrediblyVerifiedBySources(sources: SourceLink[]): boolean {
   if (!Array.isArray(sources) || sources.length === 0) return false;
 
-  // A catalog can verify a work on its own. Otherwise require two independent,
-  // explicitly verified source hosts. Unverified search snippets do not corroborate.
+  // Only direct records from known entertainment catalogs verify on their own.
+  // Search and encyclopedia sources can help discovery, but are not catalog corroboration.
   if (hasVerifiedCatalogEvidence(sources)) return true;
 
-  const verifiedHosts = new Set(
-    sources
-      .filter((s) => s.verified === true)
-      .map((s) => {
-        try {
-          return new URL(s.url).hostname.toLowerCase().replace(/^www\./, '');
-        } catch {
-          return '';
-        }
-      })
-      .filter(Boolean),
-  );
-  return verifiedHosts.size >= 2;
+  return false;
 }
 
 /**

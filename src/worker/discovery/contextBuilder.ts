@@ -235,6 +235,47 @@ export function deterministicInterpretPrompt(
     'mature', 'grounded', 'noir',
   ].filter((t) => lower.includes(t) || (overrides.temporaryMood || '').toLowerCase().includes(t));
 
+  const inferredGenres = [
+    {pattern: /\b(?:sci[-\s]?fi|science fiction)\b/i, genre: 'Sci-Fi'},
+    {pattern: /\baction\b/i, genre: 'Action'},
+    {pattern: /\badventure\b/i, genre: 'Adventure'},
+    {pattern: /\b(?:comedy|funny)\b/i, genre: 'Comedy'},
+    {pattern: /\bcrime\b/i, genre: 'Crime'},
+    {pattern: /\bdrama\b/i, genre: 'Drama'},
+    {pattern: /\bfantasy\b/i, genre: 'Fantasy'},
+    {pattern: /\bhorror\b/i, genre: 'Horror'},
+    {pattern: /\bmystery\b/i, genre: 'Mystery'},
+    {pattern: /\bromance\b/i, genre: 'Romance'},
+    {pattern: /\bthriller\b/i, genre: 'Thriller'},
+    {pattern: /\bwestern\b/i, genre: 'Western'},
+  ]
+    .filter(({pattern}) => pattern.test(lower))
+    .map(({genre}) => genre);
+
+  const characterArchetypes: string[] = [];
+  const asksForCapableFemaleCharacters =
+    /\b(?:girls?|women|female|heroines?)\b/i.test(lower) &&
+    /\b(?:cool|strong|badass|capable|competent|interesting|awesome|smart)\b/i.test(lower);
+  if (asksForCapableFemaleCharacters || /\b(?:female|women)[- ]led\b|\bfemale protagonists?\b/i.test(lower)) {
+    characterArchetypes.push(
+      'strong female character',
+      'capable female character',
+      'female protagonist',
+      'female hero',
+      'capable women',
+    );
+  }
+  if (/\bclever female villain\b|\bfemale villain\b/i.test(lower)) {
+    characterArchetypes.push('clever female villain', 'female antagonist');
+  }
+  if (/\boverpowered (?:main )?character\b|\boverpowered protagonist\b/i.test(lower)) {
+    characterArchetypes.push('overpowered protagonist');
+  }
+
+  const narrativeStyle = /\boverarching plot\b|\bstrong serialized plot\b/i.test(lower)
+    ? ['serialized overarching plot']
+    : [];
+
   const obscurityTarget =
     overrides.temporaryObscurity ||
     filters.popularity ||
@@ -248,6 +289,8 @@ export function deterministicInterpretPrompt(
     .filter((w) => w.length > 2 && !stopWords.has(w))
     .slice(0, 7);
 
+  const genres = [...new Set([...(filters.genre ? [filters.genre] : []), ...inferredGenres])];
+
   const catPhrase =
     category === 'everything'
       ? ''
@@ -255,20 +298,23 @@ export function deterministicInterpretPrompt(
         ? filters.customCategoryDetail
         : category.replace(/_/g, ' ');
 
-  const baseQuery = [keywords.slice(0, 4).join(' '), catPhrase].filter(Boolean).join(' ').trim() || query.slice(0, 60);
+  const baseQuery = [keywords.slice(0, 4).join(' '), genres.slice(0, 2).join(' '), catPhrase]
+    .filter(Boolean)
+    .join(' ')
+    .trim() || query.slice(0, 60);
 
   return {
     moods: moodTokens,
-    genres: filters.genre ? [filters.genre] : [],
+    genres,
     themes: keywords.slice(0, 4),
-    narrativeStyle: [],
+    narrativeStyle,
     atmosphere: moodTokens.slice(0, 2).join(', ') || undefined,
     animationStyle: /animat|cartoon|anime|stop-motion/i.test(lower)
       ? 'animated'
       : filters.animationStyle !== 'any'
         ? filters.animationStyle
         : undefined,
-    characterArchetypes: [],
+    characterArchetypes: [...new Set(characterArchetypes)],
     preferredLength: filters.runtime && filters.runtime !== 'any' ? filters.runtime : undefined,
     releasePeriod: filters.releasePeriod,
     language: filters.language,
@@ -598,6 +644,30 @@ export function sumMatchScoreBreakdown(b: MatchScoreBreakdown): number {
     ),
   );
 }
+
+export function evidenceFitFactors(breakdown: MatchScoreBreakdown): string[] {
+  const factors: string[] = [];
+  if (breakdown.premiseSimilarity >= 6) factors.push(`Premise alignment (+${breakdown.premiseSimilarity})`);
+  if (breakdown.genreAlignment >= 6) factors.push(`Genre alignment (+${breakdown.genreAlignment})`);
+  if (breakdown.narrativeSimilarity >= 5) factors.push(`Narrative & format (+${breakdown.narrativeSimilarity})`);
+  if (breakdown.characterSimilarity >= 5) factors.push(`Character archetype (+${breakdown.characterSimilarity})`);
+  if (breakdown.moodAtmosphere >= 5) factors.push(`Mood & atmosphere (+${breakdown.moodAtmosphere})`);
+  return factors;
+}
+
+export function evidenceRationale(breakdown: MatchScoreBreakdown): string {
+  const dimensions = [
+    breakdown.premiseSimilarity > 0 && 'premise',
+    breakdown.genreAlignment > 0 && 'genre',
+    breakdown.narrativeSimilarity > 0 && 'narrative',
+    breakdown.characterSimilarity > 0 && 'character',
+    breakdown.moodAtmosphere > 0 && 'mood',
+  ].filter(Boolean);
+
+  return dimensions.length
+    ? `Retrieved candidate text supports ${dimensions.join(', ')} alignment.`
+    : 'Retrieved candidate text provides limited evidence of fit.';
+}
  
 export type ModelEvidenceScores = Partial<
   Pick<
@@ -696,15 +766,7 @@ export function deterministicScoreAndFormat(
       continue;
     }
 
-    const fitFactors: string[] = [];
-    if (breakdown.premiseSimilarity >= 6) fitFactors.push(`Premise alignment (+${breakdown.premiseSimilarity})`);
-    if (breakdown.genreAlignment >= 6) fitFactors.push(`Genre alignment (+${breakdown.genreAlignment})`);
-    if (breakdown.narrativeSimilarity >= 5) fitFactors.push(`Narrative & format (+${breakdown.narrativeSimilarity})`);
-    if (breakdown.characterSimilarity >= 5) fitFactors.push(`Character archetype (+${breakdown.characterSimilarity})`);
-    if (breakdown.moodAtmosphere >= 5) fitFactors.push(`Mood & atmosphere (+${breakdown.moodAtmosphere})`);
-    if (normalizedCandidate.sources.length >= 2) {
-      fitFactors.push(`Corroborated across ${normalizedCandidate.sources.length} sources`);
-    }
+    const fitFactors = evidenceFitFactors(breakdown);
 
     const obscurityLabel: DiscoveredTitle['obscurityLabel'] =
       normalizedCandidate.popularityHint === 'mainstream'
@@ -728,15 +790,11 @@ export function deterministicScoreAndFormat(
       genres: normalizedCandidate.genres,
       moods: normalizedCandidate.moods.length ? normalizedCandidate.moods : intent.moods.slice(0, 6),
       themes: normalizedCandidate.themes,
-      summary: normalizedCandidate.description || 'Verified entry retrieved from external entertainment records.',
-      rationale:
-        fitFactors.length > 0
-          ? `Evidence-scored match (${breakdown.confidence} confidence): ${fitFactors.slice(0, 6).join(', ')}.`
-          : `Matched via ${normalizedCandidate.sources.map((s) => s.source).join(' & ')}.`,
+      summary: normalizedCandidate.description || 'No synopsis was available from retrieved sources.',
+      rationale: evidenceRationale(breakdown),
       fitFactors,
       obscurityLabel,
-      availabilityHint:
-        normalizedCandidate.sources[0]?.source === 'Internet Archive' ? 'Streamable on Internet Archive' : null,
+      availabilityHint: null,
       posterUrl: normalizedCandidate.posterUrl ?? null,
       sources: normalizedCandidate.sources,
       matchScore: total,

@@ -12,9 +12,11 @@ import {
   deterministicBuildSimilarityProfile,
   executeSimilarToDiscovery,
   extractReferenceTitles,
+  inferRequestedCategoryFromQuery,
   resolveReferenceWorks,
   type SimilaritySourceAdapters,
 } from '../src/worker/discovery/similarityEngine.ts';
+import {startDeepResearch} from '../src/worker/discovery/deepResearch.ts';
 import {RequestBudget, type WorkerEnv} from '../src/worker/env.ts';
 import {
   classifyMediaType,
@@ -691,7 +693,10 @@ test('11. NIM invalid-response triggers clean fallback AND NIM tool-calling agen
     assert.equal(nimOkRes.fallbackUsed, false);
     assert.deepEqual(nimOkRes.diagnostics?.toolsInvoked, ['search_tv_catalog', 'search_web_comparisons']);
     assert.equal(nimOkRes.similarityProfile?.analysisSource, 'nim_tool_agent');
-    assert.ok(nimOkRes.results.length >= 1);
+    assert.equal(nimOkRes.results.length, 1, 'Do not mix deterministic results into NIM-ranked output');
+    assert.notEqual(nimOkRes.results[0].rationale, 'Shares relentless ex-military investigator DNA.');
+    assert.match(nimOkRes.results[0].rationale, /Retrieved candidate text supports/);
+    assert.ok(!nimOkRes.results[0].fitFactors.some((factor) => /ex-military protagonist/i.test(factor)));
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -781,48 +786,94 @@ test('13. Regression: original Reacher + Tracker failure mode (Film series, fran
   assert.ok(!(res.results.length > 1 && uniqueScores.size === 1 && uniqueScores.has(52)));
 });
 
-test('14. 12-Query Benchmark & Quality Validation Pass', async () => {
-  const env = createMockEnv();
-  const adapters = createControlledAdapters({
-    extraTvCandidates: [
-      makeRawCandidate({title: 'Arcane', year: 2021, categoryHint: 'animated_series', genres: ['Animation', 'Action', 'Sci-Fi'], description: 'Strong female leads navigating complex sci-fi conflict with stunning animation.'}),
-      makeRawCandidate({title: 'Dark', year: 2017, categoryHint: 'television_series', genres: ['Sci-Fi', 'Mystery', 'Drama'], description: 'Intricate overarching mystery plot with time travel and multigenerational secrets.'}),
-    ],
-    extraWikiCandidates: [
-      makeRawCandidate({title: 'Arrival', year: 2016, categoryHint: 'movies', genres: ['Sci-Fi', 'Drama', 'Mystery'], description: 'A linguistics professor leads a team to investigate alien spacecraft with a high-concept twist.', sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Arrival_(film)', verified: true}]}),
-      makeRawCandidate({title: 'Promising Young Woman', year: 2020, categoryHint: 'movies', genres: ['Crime', 'Drama', 'Thriller'], description: 'A clever female protagonist seeks vengeance with sharp psychological suspense.', sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Promising_Young_Woman', verified: true}]}),
-    ],
-  });
-
-  const benchmarkQueries = [
-    'superhero with girls being cool',
-    'Something similar to Reacher and Tracker',
-    'funny animated shows that aren\'t just for little kids',
-    'smart sci-fi movies with interesting concepts',
-    'mystery shows with a strong overarching plot',
-    'female-led action movies',
-    'anime with an overpowered main character, but good storytelling',
-    'documentaries about technology and the future',
-    'something like Spider-Man: Into the Spider-Verse, but darker',
-    'I want something short to watch tonight',
-    'movies, not shows, with a clever female villain',
-    'surprise me with something genuinely unusual',
+test('14. Twelve-query intent benchmark preserves explicit format and semantic cues', () => {
+  const cases: Array<{
+    query: string;
+    category: string;
+    check: (intent: ReturnType<typeof deterministicInterpretPrompt>) => void;
+  }> = [
+    {
+      query: 'superhero with girls being cool',
+      category: 'everything',
+      check: (intent) => {
+        assert.ok(intent.themes.includes('superhero'));
+        assert.ok(intent.characterArchetypes.includes('strong female character'));
+      },
+    },
+    {
+      query: 'Something similar to Reacher and Tracker',
+      category: 'everything',
+      check: () => assert.deepEqual(extractReferenceTitles('Something similar to Reacher and Tracker'), ['Reacher', 'Tracker']),
+    },
+    {
+      query: "funny animated shows that aren't just for little kids",
+      category: 'animated_series',
+      check: (intent) => {
+        assert.ok(intent.genres.includes('Comedy'));
+        assert.equal(intent.animationStyle, 'animated');
+      },
+    },
+    {
+      query: 'smart sci-fi movies with interesting concepts',
+      category: 'movies',
+      check: (intent) => assert.ok(intent.genres.includes('Sci-Fi')),
+    },
+    {
+      query: 'mystery shows with a strong overarching plot',
+      category: 'television_series',
+      check: (intent) => {
+        assert.ok(intent.genres.includes('Mystery'));
+        assert.ok(intent.narrativeStyle.includes('serialized overarching plot'));
+      },
+    },
+    {
+      query: 'female-led action movies',
+      category: 'movies',
+      check: (intent) => {
+        assert.ok(intent.genres.includes('Action'));
+        assert.ok(intent.characterArchetypes.includes('strong female character'));
+      },
+    },
+    {
+      query: 'anime with an overpowered main character, but good storytelling',
+      category: 'anime',
+      check: (intent) => assert.ok(intent.characterArchetypes.includes('overpowered protagonist')),
+    },
+    {
+      query: 'documentaries about technology and the future',
+      category: 'documentaries',
+      check: (intent) => {
+        assert.ok(intent.themes.includes('technology'));
+        assert.ok(intent.themes.includes('future'));
+      },
+    },
+    {
+      query: 'something like Spider-Man: Into the Spider-Verse, but darker',
+      category: 'everything',
+      check: (intent) => assert.ok(intent.moods.includes('dark')),
+    },
+    {
+      query: 'I want something short to watch tonight',
+      category: 'everything',
+      check: (intent) => assert.equal(intent.preferredLength, undefined),
+    },
+    {
+      query: 'movies, not shows, with a clever female villain',
+      category: 'movies',
+      check: (intent) => assert.ok(intent.characterArchetypes.includes('clever female villain')),
+    },
+    {
+      query: 'surprise me with something genuinely unusual',
+      category: 'everything',
+      check: (intent) => assert.equal(intent.obscurityTarget, 'obscure_deep_cut'),
+    },
   ];
 
-  for (const q of benchmarkQueries) {
-    const res = await executeSimilarToDiscovery(
-      env,
-      'ws-test',
-      {query: q, filters: {category: 'everything'}},
-      adapters,
-    );
-    assert.ok(res, `Benchmark query "${q}" must return a discovery response`);
-    assert.ok(Array.isArray(res.results), `Benchmark query "${q}" results must be an array`);
-    for (const r of res.results) {
-      assert.ok(r.title, 'Result must have a title');
-      assert.ok(r.matchScore >= 0 && r.matchScore <= 98, 'Match score within valid range');
-      assert.ok(r.scoreBreakdown, 'Score breakdown must be present');
-    }
+  for (const {query, category, check} of cases) {
+    const inferredCategory = inferRequestedCategoryFromQuery(query, 'everything');
+    assert.equal(inferredCategory, category, `Unexpected category for "${query}"`);
+    const intent = deterministicInterpretPrompt(query, inferredCategory, {category: inferredCategory}, {});
+    check(intent);
   }
 });
 
@@ -953,7 +1004,7 @@ test('21. Verified results and discovery leads are partitioned for accurate UI a
   assert.deepEqual(researchGroups.discoveryLeads.map((item) => item.title), ['Unverified research candidate']);
 });
 
-test('22. Unverified search links cannot verify a candidate by domain count alone', () => {
+test('22. Only known structured entertainment catalogs can independently verify a candidate', () => {
   assert.equal(
     isCrediblyVerifiedBySources([
       {source: 'Web Search', url: 'https://one.example/story', verified: false},
@@ -963,14 +1014,40 @@ test('22. Unverified search links cannot verify a candidate by domain count alon
   );
   assert.equal(
     isCrediblyVerifiedBySources([
-      {source: 'Independent Catalog A', url: 'https://one.example/title', verified: true},
-      {source: 'Independent Catalog B', url: 'https://two.example/title', verified: true},
+      {source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Example', verified: true},
+      {source: 'Wikipedia Summary', url: 'https://en.wikipedia.org/api/rest_v1/page/summary/Example', verified: true},
+      {source: 'Wikidata', url: 'https://www.wikidata.org/wiki/Q1', verified: true},
+    ]),
+    false,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources([
+      {source: 'Internet Archive', url: 'https://archive.org/details/example', verified: true},
+      {source: 'YouTube', url: 'https://www.youtube.com/watch?v=example', verified: true},
+    ]),
+    false,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources([
+      {source: 'TMDB', url: 'https://www.themoviedb.org/movie/42', verified: true},
     ]),
     true,
   );
   assert.equal(
     isCrediblyVerifiedBySources([
-      {source: 'TMDB', url: 'https://www.themoviedb.org/movie/42', verified: true},
+      {source: 'TVMaze', url: 'https://www.tvmaze.com/shows/42/example', verified: true},
+    ]),
+    true,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources([
+      {source: 'TVMaze', url: 'https://attacker.example/shows/42/example', verified: true},
+    ]),
+    false,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources([
+      {source: 'Jikan / MyAnimeList', url: 'https://myanimelist.net/anime/42/example', verified: true},
     ]),
     true,
   );
@@ -1022,4 +1099,103 @@ test('24. Taste-profile bonuses cannot inflate semantic confidence', () => {
       calibrated.characterSimilarity +
       calibrated.moodAtmosphere < 62,
   );
+});
+
+test('25. Natural-language discovery preserves explicit media constraints and parses clear intent cues', () => {
+  assert.equal(inferRequestedCategoryFromQuery('movies, not shows, with a clever female villain', 'everything'), 'movies');
+  assert.equal(inferRequestedCategoryFromQuery('funny animated shows that are not for little kids', 'everything'), 'animated_series');
+  assert.equal(inferRequestedCategoryFromQuery('anime with an overpowered main character', 'everything'), 'anime');
+  assert.equal(inferRequestedCategoryFromQuery('something short to watch tonight', 'everything'), 'everything');
+  assert.equal(inferRequestedCategoryFromQuery('movies, not shows', 'television_series'), 'television_series');
+
+  const superheroIntent = deterministicInterpretPrompt(
+    'superhero with girls being cool',
+    'everything',
+    {category: 'everything'},
+    {},
+  );
+  assert.ok(superheroIntent.themes.includes('superhero'));
+  assert.ok(superheroIntent.characterArchetypes.includes('strong female character'));
+  const superheroEvidence = computeEvidenceScore(
+    makeRawCandidate({
+      title: 'The Heroine',
+      categoryHint: 'movies',
+      description: 'A superhero feature film centered on a strong female character who protects her city.',
+    }),
+    'superhero with girls being cool',
+    superheroIntent,
+    {
+      workspaceId: 'ws-test',
+      positiveSignals: [],
+      negativeSignals: [],
+      exclusions: [],
+      hiddenItemKeys: new Set(),
+      watchedItemKeys: new Set(),
+      dislikedTitles: new Set(),
+      likedTitles: [],
+    },
+    {category: 'everything'},
+  );
+  assert.ok(superheroEvidence.characterSimilarity > 0);
+
+  const sciFiIntent = deterministicInterpretPrompt(
+    'smart sci-fi movies with interesting concepts',
+    'movies',
+    {category: 'movies'},
+    {},
+  );
+  assert.ok(sciFiIntent.genres.includes('Sci-Fi'));
+  assert.ok(sciFiIntent.searchQueries[0].includes('Sci-Fi'));
+});
+
+test('26. Deep Research persists an explicit movie-only request as its category', async () => {
+  let insertedSession: Record<string, unknown> | null = null;
+  const db = {
+    prepare(sql: string) {
+      let params: unknown[] = [];
+      const statement = {
+        bind(...values: unknown[]) {
+          params = values;
+          return statement;
+        },
+        async run() {
+          if (sql.toLowerCase().includes('insert into research_sessions')) {
+            insertedSession = {
+              id: params[0],
+              status: 'in_progress',
+              current_stage: 0,
+              stage_label: params[2],
+              query: params[3],
+              category: params[4],
+              custom_category_detail: params[5],
+              interpreted_intent_json: null,
+              search_plan_json: null,
+              sources_status_json: null,
+              final_synthesis_json: null,
+              error_message: null,
+              subrequests_used: 0,
+              created_at: params[8],
+              updated_at: params[9],
+            };
+          }
+          return {success: true, meta: {}};
+        },
+        async first<T>() {
+          return (sql.toLowerCase().includes('from research_sessions') ? insertedSession : null) as T | null;
+        },
+        async all<T>() {
+          return {results: [] as T[], success: true, meta: {}};
+        },
+      };
+      return statement;
+    },
+  } as unknown as D1Database;
+  const env = createMockEnv({DB: db});
+
+  const session = await startDeepResearch(env, 'ws-test', {
+    query: 'movies, not shows, with a clever female villain',
+    filters: {category: 'everything'},
+  });
+
+  assert.equal(session.category, 'movies');
 });
