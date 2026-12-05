@@ -38,9 +38,9 @@ const SEARCH_URL_PATTERNS = [
 ];
 
 const TRUSTED_CATALOG_HOSTS: Record<string, RegExp> = {
-  TVMaze: /(^|\.)tvmaze\.com$/,
-  TMDB: /(^|\.)themoviedb\.org$/,
-  'Jikan / MyAnimeList': /(^|\.)myanimelist\.net$/,
+  TVMaze: /^(?:www\.)?tvmaze\.com$/,
+  TMDB: /^(?:www\.)?themoviedb\.org$/,
+  'Jikan / MyAnimeList': /^(?:www\.)?myanimelist\.net$/,
 };
 
 export interface ValidationOptions {
@@ -74,25 +74,70 @@ function isDiscussionSource(source: SourceLink): boolean {
   }
 }
 
-function hasVerifiedCatalogEvidence(sources: SourceLink[]): boolean {
+function normalizeCatalogTitle(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/\s*\((?:19|20)\d{2}[^)]*\)\s*$/, '')
+    .replace(/\s*\((?:film|movie|tv series|television series|anime)\)\s*$/, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function hasVerifiedCatalogEvidence(
+  sources: SourceLink[],
+  candidateTitle: string,
+  candidateCategory: string,
+): boolean {
+  const normalizedCandidateTitle = normalizeCatalogTitle(candidateTitle);
+  if (!normalizedCandidateTitle) return false;
+
   return sources.some((source) => {
     const trustedHost = TRUSTED_CATALOG_HOSTS[source.source];
-    if (!source.verified || !trustedHost) return false;
+    if (
+      !source.verified ||
+      !trustedHost ||
+      !source.title ||
+      normalizeCatalogTitle(source.title) !== normalizedCandidateTitle
+    ) return false;
     try {
       const url = new URL(source.url);
-      return url.protocol === 'https:' && trustedHost.test(url.hostname.toLowerCase());
+      if (url.protocol !== 'https:' || !trustedHost.test(url.hostname.toLowerCase())) return false;
+
+      if (source.source === 'TVMaze') {
+        return (
+          /^\/shows\/\d+(?:\/[^/]*)?\/?$/.test(url.pathname) &&
+          ['television_series', 'animated_series', 'miniseries', 'web_series', 'documentaries'].includes(candidateCategory)
+        );
+      }
+      if (source.source === 'TMDB') {
+        const pathMatch = url.pathname.match(/^\/(movie|tv)\/\d+\/?$/);
+        if (!pathMatch) return false;
+        const movieCategories = ['movies', 'independent_films', 'documentaries', 'short_films', 'specials_and_performances'];
+        const seriesCategories = ['television_series', 'animated_series', 'miniseries', 'web_series', 'documentaries'];
+        return pathMatch[1] === 'movie'
+          ? movieCategories.includes(candidateCategory)
+          : seriesCategories.includes(candidateCategory);
+      }
+      return (
+        /^\/anime\/\d+(?:\/[^/]*)?\/?$/.test(url.pathname) &&
+        ['anime', 'animated_series', 'movies'].includes(candidateCategory)
+      );
     } catch {
       return false;
     }
   });
 }
 
-export function isCrediblyVerifiedBySources(sources: SourceLink[]): boolean {
+export function isCrediblyVerifiedBySources(
+  candidateTitle: string,
+  candidateCategory: string,
+  sources: SourceLink[],
+): boolean {
   if (!Array.isArray(sources) || sources.length === 0) return false;
 
   // Only direct records from known entertainment catalogs verify on their own.
   // Search and encyclopedia sources can help discovery, but are not catalog corroboration.
-  if (hasVerifiedCatalogEvidence(sources)) return true;
+  if (hasVerifiedCatalogEvidence(sources, candidateTitle, candidateCategory)) return true;
 
   return false;
 }
@@ -236,7 +281,7 @@ export function validateWatchableCandidate(
   const forumOnlySources =
     candidate.sources.length > 0 &&
     candidate.sources.every(isDiscussionSource) &&
-    !hasVerifiedCatalogEvidence(candidate.sources);
+    !hasVerifiedCatalogEvidence(candidate.sources, title, candidate.categoryHint);
   const unproducedUntitledProject =
     /^untitled\b/i.test(title) &&
     /\b(?:in development|unproduced|not greenlit|no series order|no production order)\b/i.test(descLower);

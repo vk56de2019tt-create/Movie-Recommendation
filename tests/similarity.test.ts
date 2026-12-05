@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {D1Database, KVNamespace} from '@cloudflare/workers-types';
+import type {SourceProviderStatus} from '../src/shared/types.ts';
 import {
   computeEvidenceScore,
   constrainModelScoresToEvidence,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
+  evidenceFitFactors,
+  evidenceRationale,
+  sumMatchScoreBreakdown,
   type WorkspaceDiscoveryContext,
 } from '../src/worker/discovery/contextBuilder.ts';
 import {
@@ -13,10 +17,12 @@ import {
   executeSimilarToDiscovery,
   extractReferenceTitles,
   inferRequestedCategoryFromQuery,
+  resolveMediaConstraint,
   resolveReferenceWorks,
   type SimilaritySourceAdapters,
 } from '../src/worker/discovery/similarityEngine.ts';
 import {startDeepResearch} from '../src/worker/discovery/deepResearch.ts';
+import {executeDiscoveryMode, type DiscoveryPipelineAdapters, type DiscoverySourceAdapters} from '../src/worker/discovery/modes.ts';
 import {RequestBudget, type WorkerEnv} from '../src/worker/env.ts';
 import {
   classifyMediaType,
@@ -120,7 +126,7 @@ function makeRawCandidate(partial: Partial<RawCandidate> & {title: string}): Raw
     sources: partial.sources ?? [
       {
         source: 'TVMaze',
-        url: `https://www.tvmaze.com/shows/${encodeURIComponent(title.toLowerCase())}`,
+        url: `https://www.tvmaze.com/shows/123/${encodeURIComponent(title.toLowerCase())}`,
         title,
         verified: true,
       },
@@ -208,17 +214,23 @@ function createControlledAdapters(
   opts: {
     extraTvCandidates?: RawCandidate[];
     extraWikiCandidates?: RawCandidate[];
+    extraReferenceCandidates?: RawCandidate[];
     extraIaCandidates?: RawCandidate[];
+    returnAllWikiCandidates?: boolean;
+    includeStandardCatalogs?: boolean;
     webItems?: Array<{title: string; snippet: string; url: string; provider: string}>;
     onWebSearch?: (q: string) => void;
   } = {},
 ): SimilaritySourceAdapters {
-  const tvCatalog = [REFERENCE_REACHER, REFERENCE_TRACKER, CANDIDATE_BOSCH, CANDIDATE_JUSTIFIED, ...(opts.extraTvCandidates || [])];
+  const includeStandardCatalogs = opts.includeStandardCatalogs !== false;
+  const tvCatalog = [
+    ...(includeStandardCatalogs ? [REFERENCE_REACHER, REFERENCE_TRACKER, CANDIDATE_BOSCH, CANDIDATE_JUSTIFIED] : []),
+    ...(opts.extraTvCandidates || []),
+  ];
   const wikiCatalog = [
-    CANDIDATE_EQUALIZER_MOVIE,
-    CANDIDATE_JACK_REACHER_MOVIE,
-    CANDIDATE_BOSCH,
+    ...(includeStandardCatalogs ? [CANDIDATE_EQUALIZER_MOVIE, CANDIDATE_JACK_REACHER_MOVIE, CANDIDATE_BOSCH] : []),
     ...(opts.extraWikiCandidates || []),
+    ...(opts.extraReferenceCandidates || []),
   ];
 
   return {
@@ -235,7 +247,7 @@ function createControlledAdapters(
     },
     async searchWikipedia(query) {
       const q = query.toLowerCase();
-      const hits = wikiCatalog.filter((c) => {
+      const hits = opts.returnAllWikiCandidates ? wikiCatalog : wikiCatalog.filter((c) => {
         const blob = `${c.title} ${c.description} ${c.genres.join(' ')}`.toLowerCase();
         return q.split(/\s+/).some((w) => w.length >= 3 && blob.includes(w));
       });
@@ -302,6 +314,139 @@ function createControlledAdapters(
       };
     },
   };
+}
+
+function createControlledDiscoverySources(candidates: RawCandidate[]): DiscoverySourceAdapters {
+  const fromSource = (name: string) => candidates.filter((candidate) =>
+    candidate.sources.some((source) => source.source === name),
+  );
+  const status = (
+    provider: string,
+    category: SourceProviderStatus['category'],
+    candidatesForProvider: RawCandidate[],
+  ): SourceProviderStatus => ({
+    provider,
+    category,
+    status: candidatesForProvider.length ? 'ok' : 'empty',
+    statusCategory: candidatesForProvider.length ? 'ok' : 'zero_results',
+    resultCount: candidatesForProvider.length,
+  });
+
+  return {
+    async searchInternetArchive() {
+      const results = fromSource('Internet Archive');
+      return {candidates: results, status: status('Internet Archive', 'structured_catalog', results)};
+    },
+    async searchJikan() {
+      const results = fromSource('Jikan / MyAnimeList');
+      return {candidates: results, status: status('Jikan (MAL)', 'structured_catalog', results)};
+    },
+    async searchOptionalTmdb() {
+      const results = fromSource('TMDB');
+      return {candidates: results, status: status('TMDB (Optional)', 'optional_api', results)};
+    },
+    async searchOptionalYouTube() {
+      const results = fromSource('YouTube');
+      return {candidates: results, status: status('YouTube Data API (Optional)', 'optional_api', results)};
+    },
+    async searchTVMaze() {
+      const results = fromSource('TVMaze');
+      return {candidates: results, status: status('TVMaze', 'structured_catalog', results)};
+    },
+    async searchWikidata() {
+      const results = fromSource('Wikidata');
+      return {candidates: results, status: status('Wikidata', 'structured_catalog', results)};
+    },
+    async searchWikipedia() {
+      const results = fromSource('Wikipedia');
+      return {candidates: results, status: status('Wikipedia', 'structured_catalog', results)};
+    },
+    async investigateWikipediaPage() {
+      return null;
+    },
+    async searchWeb() {
+      const results = fromSource('Web Search');
+      return {
+        candidates: results,
+        statuses: [status('Serper Web Search', 'web_search', results)],
+      };
+    },
+  };
+}
+
+function createNimMockFetch(): typeof fetch {
+  return async (_input, init) => {
+    const request = JSON.parse(String(init?.body || '{}')) as {
+      messages?: Array<{content?: string}>;
+    };
+    const prompt = request.messages?.[1]?.content || '';
+    let response: unknown;
+
+    if (prompt.startsWith('Mode:')) {
+      const query = prompt.match(/^Query: (.*)$/m)?.[1] || '';
+      const category = prompt.match(/^Category: ([^\n]*)$/m)?.[1]?.split(' ')[0] || 'everything';
+      response = deterministicInterpretPrompt(query, category, {category}, {});
+    } else {
+      const marker = prompt.lastIndexOf('Candidates: ');
+      const candidateJson = marker >= 0 ? prompt.slice(marker + 'Candidates: '.length).trim() : '[]';
+      const candidateList = JSON.parse(candidateJson) as Array<{index: number}>;
+      const picks = candidateList.map(({index}) => ({
+        index,
+        premiseSimilarity: 25,
+        genreAlignment: 20,
+        narrativeSimilarity: 20,
+        characterSimilarity: 15,
+        moodAtmosphere: 15,
+      }));
+      response = {picks: [...picks, ...(picks[0] ? [picks[0]] : [])]};
+    }
+
+    return new Response(
+      JSON.stringify({choices: [{message: {role: 'assistant', content: JSON.stringify(response)}}]}),
+      {status: 200, headers: {'Content-Type': 'application/json'}},
+    );
+  };
+}
+
+function makeCatalogCandidate(
+  title: string,
+  category: string,
+  description: string,
+  genres: string[],
+  provider: 'TVMaze' | 'TMDB' | 'Jikan / MyAnimeList',
+  year = 2020,
+): RawCandidate {
+  const url = provider === 'TVMaze'
+    ? `https://www.tvmaze.com/shows/123/${encodeURIComponent(title.toLowerCase())}`
+    : provider === 'TMDB'
+      ? `https://www.themoviedb.org/movie/123`
+      : `https://myanimelist.net/anime/123/${encodeURIComponent(title.toLowerCase())}`;
+  const raw = makeRawCandidate({
+    title,
+    year,
+    categoryHint: category,
+    genres,
+    description,
+    themes: [],
+    moods: [],
+    sources: [{source: provider, url, title, verified: true}],
+  });
+  const wikiDuplicate = makeRawCandidate({
+    title,
+    year,
+    categoryHint: category,
+    genres,
+    description,
+    themes: [],
+    moods: [],
+    sources: [{
+      source: 'Wikipedia',
+      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`,
+      title,
+      verified: true,
+    }],
+  });
+  return {...raw, sources: [...raw.sources, ...wikiDuplicate.sources]};
 }
 
 test('1. Reference title extraction splits multiple entities from natural-language prompts', () => {
@@ -695,7 +840,7 @@ test('11. NIM invalid-response triggers clean fallback AND NIM tool-calling agen
     assert.equal(nimOkRes.similarityProfile?.analysisSource, 'nim_tool_agent');
     assert.equal(nimOkRes.results.length, 1, 'Do not mix deterministic results into NIM-ranked output');
     assert.notEqual(nimOkRes.results[0].rationale, 'Shares relentless ex-military investigator DNA.');
-    assert.match(nimOkRes.results[0].rationale, /Retrieved candidate text supports/);
+    assert.match(nimOkRes.results[0].rationale, /Retrieved evidence:/);
     assert.ok(!nimOkRes.results[0].fitFactors.some((factor) => /ex-military protagonist/i.test(factor)));
   } finally {
     globalThis.fetch = originalFetch;
@@ -786,95 +931,416 @@ test('13. Regression: original Reacher + Tracker failure mode (Film series, fran
   assert.ok(!(res.results.length > 1 && uniqueScores.size === 1 && uniqueScores.has(52)));
 });
 
-test('14. Twelve-query intent benchmark preserves explicit format and semantic cues', () => {
+test('14. Twelve-query application benchmark ranks relevant candidates through mocked discovery pipelines', async () => {
   const cases: Array<{
     query: string;
+    title: string;
     category: string;
-    check: (intent: ReturnType<typeof deterministicInterpretPrompt>) => void;
+    mode: 'quick_picks' | 'similar_to' | 'surprise_me';
+    provider?: 'TVMaze' | 'TMDB' | 'Jikan / MyAnimeList';
+    description?: string;
+    genres?: string[];
+    checkIntent: (intent: ReturnType<typeof deterministicInterpretPrompt>) => void;
   }> = [
     {
       query: 'superhero with girls being cool',
+      title: 'Supergirl',
       category: 'everything',
-      check: (intent) => {
+      mode: 'quick_picks',
+      provider: 'TVMaze',
+      description: 'A superhero television series follows teenage girls who are cool and capable, with a strong female character protecting her city.',
+      genres: ['Action', 'Adventure'],
+      checkIntent: (intent) => {
         assert.ok(intent.themes.includes('superhero'));
         assert.ok(intent.characterArchetypes.includes('strong female character'));
       },
     },
     {
       query: 'Something similar to Reacher and Tracker',
-      category: 'everything',
-      check: () => assert.deepEqual(extractReferenceTitles('Something similar to Reacher and Tracker'), ['Reacher', 'Tracker']),
+      title: 'Bosch',
+      category: 'television_series',
+      mode: 'similar_to',
+      checkIntent: (intent) => assert.deepEqual(extractReferenceTitles('Something similar to Reacher and Tracker'), ['Reacher', 'Tracker']),
     },
     {
       query: "funny animated shows that aren't just for little kids",
+      title: 'Harley Quinn',
       category: 'animated_series',
-      check: (intent) => {
+      mode: 'quick_picks',
+      provider: 'TVMaze',
+      description: 'An adult animated television series with funny writing, sharp jokes, and irreverent humor.',
+      genres: ['Comedy', 'Animation'],
+      checkIntent: (intent) => {
         assert.ok(intent.genres.includes('Comedy'));
         assert.equal(intent.animationStyle, 'animated');
       },
     },
     {
       query: 'smart sci-fi movies with interesting concepts',
+      title: 'Arrival',
       category: 'movies',
-      check: (intent) => assert.ok(intent.genres.includes('Sci-Fi')),
+      mode: 'quick_picks',
+      provider: 'TMDB',
+      description: 'A smart science-fiction feature film explores interesting concepts about first contact and language.',
+      genres: ['Sci-Fi', 'Drama'],
+      checkIntent: (intent) => assert.ok(intent.genres.includes('Sci-Fi')),
     },
     {
       query: 'mystery shows with a strong overarching plot',
+      title: 'Dark',
       category: 'television_series',
-      check: (intent) => {
+      mode: 'quick_picks',
+      provider: 'TVMaze',
+      description: 'A mystery television series built around a strong overarching plot, serialized secrets, and time travel.',
+      genres: ['Mystery', 'Drama'],
+      checkIntent: (intent) => {
         assert.ok(intent.genres.includes('Mystery'));
         assert.ok(intent.narrativeStyle.includes('serialized overarching plot'));
       },
     },
     {
       query: 'female-led action movies',
+      title: 'Mad Max: Fury Road',
       category: 'movies',
-      check: (intent) => {
+      mode: 'quick_picks',
+      provider: 'TMDB',
+      description: 'A female-led action feature film follows a capable female character fighting for survival.',
+      genres: ['Action', 'Thriller'],
+      checkIntent: (intent) => {
         assert.ok(intent.genres.includes('Action'));
         assert.ok(intent.characterArchetypes.includes('strong female character'));
       },
     },
     {
       query: 'anime with an overpowered main character, but good storytelling',
+      title: 'Mob Psycho 100',
       category: 'anime',
-      check: (intent) => assert.ok(intent.characterArchetypes.includes('overpowered protagonist')),
+      mode: 'quick_picks',
+      provider: 'Jikan / MyAnimeList',
+      description: 'An anime series about an overpowered protagonist who learns empathy through thoughtful storytelling.',
+      genres: ['Action', 'Comedy'],
+      checkIntent: (intent) => assert.ok(intent.characterArchetypes.includes('overpowered protagonist')),
     },
     {
       query: 'documentaries about technology and the future',
+      title: 'The Social Dilemma',
       category: 'documentaries',
-      check: (intent) => {
+      mode: 'quick_picks',
+      provider: 'TMDB',
+      description: 'This documentary film examines technology, social networks, and their effects on the future.',
+      genres: ['Documentary'],
+      checkIntent: (intent) => {
         assert.ok(intent.themes.includes('technology'));
         assert.ok(intent.themes.includes('future'));
       },
     },
     {
       query: 'something like Spider-Man: Into the Spider-Verse, but darker',
-      category: 'everything',
-      check: (intent) => assert.ok(intent.moods.includes('dark')),
+      title: 'The Batman',
+      category: 'movies',
+      mode: 'similar_to',
+      checkIntent: (intent) => assert.ok(intent.moods.includes('dark')),
     },
     {
       query: 'I want something short to watch tonight',
-      category: 'everything',
-      check: (intent) => assert.equal(intent.preferredLength, undefined),
+      title: 'La Jetée',
+      category: 'short_films',
+      mode: 'quick_picks',
+      provider: 'TMDB',
+      description: 'A 28-minute French science-fiction film assembled primarily from still photographs, suitable for a short watch tonight.',
+      genres: ['Science Fiction', 'Drama'],
+      checkIntent: (intent) => assert.equal(intent.preferredLength, 'short'),
     },
     {
       query: 'movies, not shows, with a clever female villain',
+      title: 'Gone Girl',
       category: 'movies',
-      check: (intent) => assert.ok(intent.characterArchetypes.includes('clever female villain')),
+      mode: 'quick_picks',
+      provider: 'TMDB',
+      description: 'A feature film thriller depicts a clever female villain who manipulates a public investigation.',
+      genres: ['Thriller', 'Mystery'],
+      checkIntent: (intent) => assert.ok(intent.characterArchetypes.includes('clever female villain')),
     },
     {
       query: 'surprise me with something genuinely unusual',
+      title: 'Hausu',
       category: 'everything',
-      check: (intent) => assert.equal(intent.obscurityTarget, 'obscure_deep_cut'),
+      mode: 'surprise_me',
+      provider: 'TMDB',
+      description: 'A genuinely unusual feature film with surreal imagery and unexpected supernatural events.',
+      genres: ['Horror', 'Fantasy'],
+      checkIntent: (intent) => assert.equal(intent.obscurityTarget, 'obscure_deep_cut'),
     },
   ];
 
-  for (const {query, category, check} of cases) {
-    const inferredCategory = inferRequestedCategoryFromQuery(query, 'everything');
-    assert.equal(inferredCategory, category, `Unexpected category for "${query}"`);
-    const intent = deterministicInterpretPrompt(query, inferredCategory, {category: inferredCategory}, {});
-    check(intent);
+  const junkPages = [
+    makeRawCandidate({
+      title: 'Top 10 Best Movies Like These Titles',
+      categoryHint: 'movies',
+      description: 'A listicle containing recommendations and reviews.',
+      sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Top_10', title: 'Top 10 Best Movies Like These Titles', verified: true}],
+    }),
+    makeRawCandidate({
+      title: 'Unrelated Director Biography',
+      categoryHint: 'movies',
+      description: 'An American film director known for a long filmography.',
+      sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Unrelated_Director', title: 'Unrelated Director Biography', verified: true}],
+    }),
+    makeRawCandidate({
+      title: 'Television series',
+      categoryHint: 'television_series',
+      description: 'A television series is a collection of episodes.',
+      sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Television_series', title: 'Television series', verified: true}],
+    }),
+  ];
+
+  const spiderVerseReference = makeRawCandidate({
+    title: 'Spider-Man: Into the Spider-Verse',
+    year: 2018,
+    categoryHint: 'movies',
+    genres: ['Animation', 'Action', 'Adventure'],
+    description: 'An animated superhero feature film about a young hero, alternate realities, and a multiverse.',
+    sources: [{
+      source: 'Wikipedia',
+      url: 'https://en.wikipedia.org/wiki/Spider-Man:_Into_the_Spider-Verse',
+      title: 'Spider-Man: Into the Spider-Verse',
+      verified: true,
+    }],
+  });
+  const darkerSpiderCandidate = makeCatalogCandidate(
+    'The Batman',
+    'movies',
+    'A dark superhero feature film follows a masked detective through a corrupt city and a grim murder mystery.',
+    ['Action', 'Adventure', 'Crime', 'Mystery'],
+    'TMDB',
+    2022,
+  );
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = createNimMockFetch();
+
+  try {
+    for (const benchmarkCase of cases) {
+      const fixtureCandidates = [
+        ...junkPages,
+        ...(benchmarkCase.provider
+          ? [
+              makeCatalogCandidate(
+                benchmarkCase.title,
+                benchmarkCase.category,
+                benchmarkCase.description || '',
+                benchmarkCase.genres || [],
+                benchmarkCase.provider,
+              ),
+            ]
+          : []),
+        ...(benchmarkCase.query.includes('Reacher')
+          ? []
+          : []),
+      ];
+
+      const env = benchmarkCase.mode === 'similar_to'
+        ? createMockEnv()
+        : createMockEnv({
+            NVIDIA_NIM_API_KEY: 'mock-nim-token',
+            SERPER_API_KEY: 'mock-serper-token',
+          });
+      let response;
+      if (benchmarkCase.query.includes('Reacher')) {
+        response = await executeSimilarToDiscovery(
+          env,
+          'ws-test',
+          {query: benchmarkCase.query, filters: {category: 'television_series'}},
+          createControlledAdapters(),
+        );
+      } else if (benchmarkCase.query.includes('Spider-Man')) {
+        response = await executeSimilarToDiscovery(
+          env,
+          'ws-test',
+          {query: benchmarkCase.query, filters: {category: 'movies'}},
+          createControlledAdapters({
+            includeStandardCatalogs: false,
+            returnAllWikiCandidates: true,
+            extraReferenceCandidates: [spiderVerseReference],
+            extraWikiCandidates: [darkerSpiderCandidate, ...junkPages],
+          }),
+        );
+      } else {
+        const mode = benchmarkCase.mode === 'surprise_me' ? 'surprise_me' : 'quick_picks';
+        const sourceAdapters = createControlledDiscoverySources([...fixtureCandidates, ...fixtureCandidates]);
+        const adapters: DiscoveryPipelineAdapters = {sources: sourceAdapters};
+        response = await executeDiscoveryMode(
+          env,
+          'ws-test',
+          {mode, query: benchmarkCase.query, filters: {category: 'everything'}},
+          adapters,
+        );
+      }
+
+      assert.equal(response.query, benchmarkCase.query);
+      assert.equal(response.results.some((item) => item.title === benchmarkCase.title), true,
+        `Expected relevant recommendation "${benchmarkCase.title}" for "${benchmarkCase.query}", received: ${response.results.map((item) => item.title).join(', ') || '(none)'}; references: ${response.similarityProfile?.references.map((ref) => `${ref.requestedTitle}=>${ref.resolvedTitle} (${ref.resolved})`).join(', ') || '(none)'}; sources: ${response.sourcesConsulted.map((source) => `${source.provider}:${source.resultCount}`).join(', ')}`);
+      const expectedRecommendation = response.results.find((item) => item.title === benchmarkCase.title)!;
+      assert.equal(expectedRecommendation.verifiedBySources, true, `Expected catalog verification for ${benchmarkCase.title}`);
+      benchmarkCase.checkIntent(response.interpretedIntent);
+      assert.ok(!response.results.some((item) => junkPages.some((junk) => junk.title === item.title)),
+        `Non-entertainment pages leaked for "${benchmarkCase.query}"`);
+
+      const titles = response.results.map((item) => item.title.toLowerCase());
+      assert.equal(new Set(titles).size, titles.length, `Duplicate titles for "${benchmarkCase.query}"`);
+      for (const result of response.results) {
+        assert.ok(benchmarkCase.category === 'everything' || matchesRequestedCategory(result.category, benchmarkCase.category),
+          `Category violation: ${result.title} (${result.category}) for "${benchmarkCase.query}"`);
+        assert.equal(result.verifiedBySources, isCrediblyVerifiedBySources(result.title, result.category, result.sources));
+        assert.ok(result.scoreBreakdown, `Missing evidence breakdown for ${result.title}`);
+        const breakdown = result.scoreBreakdown;
+        assert.equal(result.matchScore, sumMatchScoreBreakdown(breakdown));
+        const semanticScores = [
+          breakdown.premiseSimilarity,
+          breakdown.genreAlignment,
+          breakdown.narrativeSimilarity,
+          breakdown.characterSimilarity,
+          breakdown.moodAtmosphere,
+        ];
+        assert.equal(breakdown.evidenceCount, semanticScores.filter((score) => score > 0).length);
+        const semanticTotal = semanticScores.reduce((total, score) => total + score, 0);
+        const expectedConfidence = semanticTotal >= 62 && breakdown.evidenceCount >= 3
+          ? 'high'
+          : semanticTotal >= 36 && breakdown.evidenceCount >= 2
+            ? 'medium'
+            : semanticTotal >= 14 && breakdown.evidenceCount >= 1
+              ? 'low'
+              : 'insufficient';
+        assert.equal(breakdown.confidence, expectedConfidence);
+        for (const [index, score] of semanticScores.entries()) {
+          if (score > 0) {
+            assert.ok(
+              breakdown.evidenceDetails?.some((detail) => detail.dimension === ['premise', 'genre', 'narrative', 'character', 'mood'][index]),
+              `Positive score dimension ${index} has no explanation for ${result.title}`,
+            );
+          }
+        }
+        for (const detail of breakdown.evidenceDetails || []) {
+          const supportingField = detail.source === 'synopsis'
+            ? result.summary
+            : detail.source === 'genres'
+              ? result.genres.join(' ')
+              : detail.source === 'themes'
+                ? result.themes.join(' ')
+                : result.moods.join(' ');
+          const normalizeEvidenceText = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          assert.ok(
+            normalizeEvidenceText(supportingField).includes(normalizeEvidenceText(detail.excerpt)),
+            `Evidence excerpt is not traceable to ${detail.source} for ${result.title}`,
+          );
+        }
+        assert.ok(!/premise alignment|genre alignment|character archetype alignment/i.test(result.rationale));
+        assert.match(result.rationale, /Retrieved evidence:/);
+      }
+
+      if (benchmarkCase.mode === 'similar_to') {
+        const referenceTitles = benchmarkCase.query.includes('Reacher')
+          ? ['Reacher', 'Tracker']
+          : ['Spider-Man: Into the Spider-Verse'];
+        for (const reference of referenceTitles) {
+          assert.ok(!titles.includes(reference.toLowerCase()), `Repeated Similar To reference ${reference}`);
+        }
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
   }
+});
+
+test('Explicit media constraints narrow compatible filters and stop conflicting discovery modes', async () => {
+  assert.deepEqual(resolveMediaConstraint('movies, not shows', 'everything').category, 'movies');
+  assert.deepEqual(resolveMediaConstraint('anime with an overpowered hero', 'animated_series').category, 'anime');
+  assert.deepEqual(resolveMediaConstraint('movies about science', 'documentaries').category, 'documentaries');
+
+  const conflict = resolveMediaConstraint('movies, not shows, with a clever female villain', 'television_series');
+  assert.equal(conflict.category, 'television_series');
+  assert.match(conflict.conflict?.message || '', /requires movies.*selected filter is television series/i);
+
+  let providerCalls = 0;
+  const spySources: Partial<DiscoverySourceAdapters> = {
+    searchWikipedia: async () => {
+      providerCalls += 1;
+      return {
+        candidates: [],
+        status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'empty', resultCount: 0},
+      };
+    },
+  };
+  for (const mode of ['quick_picks', 'explore', 'similar_to'] as const) {
+    const response = await executeDiscoveryMode(
+      createMockEnv(),
+      'ws-test',
+      {
+        mode,
+        query: 'movies, not shows, with a clever female villain',
+        filters: {category: 'television_series'},
+      },
+      {sources: spySources, similarTo: createControlledAdapters()},
+    );
+    assert.equal(response.results.length, 0);
+    assert.equal(response.sourcesConsulted.length, 0);
+    assert.ok(response.mediaConstraintConflict);
+  }
+  assert.equal(providerCalls, 0, 'Conflicting hard constraints must stop before calling any provider.');
+
+  let similarToProviderCalls = 0;
+  const similarToAdapters: SimilaritySourceAdapters = {
+    ...createControlledAdapters(),
+    async searchTVMaze() {
+      similarToProviderCalls += 1;
+      return {
+        candidates: [],
+        status: {provider: 'TVMaze', category: 'structured_catalog', status: 'empty', resultCount: 0},
+      };
+    },
+  };
+  const similarToConflict = await executeSimilarToDiscovery(
+    createMockEnv(),
+    'ws-test',
+    {
+      query: 'movies, not shows, with a clever female villain',
+      filters: {category: 'television_series'},
+    },
+    similarToAdapters,
+  );
+  assert.ok(similarToConflict.mediaConstraintConflict);
+  assert.equal(similarToConflict.results.length, 0);
+  assert.equal(similarToProviderCalls, 0, 'Similar To must stop before contacting providers on conflict.');
+});
+
+test('Recommendation explanations quote candidate evidence for the scored dimension', () => {
+  const query = 'female-led action movies';
+  const intent = deterministicInterpretPrompt(query, 'movies', {category: 'movies'}, {});
+  const candidate = makeRawCandidate({
+    title: 'The Investigator',
+    categoryHint: 'movies',
+    genres: ['Action'],
+    themes: [],
+    moods: [],
+    description: 'An action feature film follows a capable female protagonist who uses investigative skills to expose corruption.',
+  });
+  const ctx: WorkspaceDiscoveryContext = {
+    workspaceId: 'ws-test',
+    positiveSignals: [],
+    negativeSignals: [],
+    exclusions: [],
+    hiddenItemKeys: new Set(),
+    watchedItemKeys: new Set(),
+    dislikedTitles: new Set(),
+    likedTitles: [],
+  };
+  const breakdown = computeEvidenceScore(candidate, query, intent, ctx, {category: 'movies'});
+  const rationale = evidenceRationale(breakdown);
+
+  assert.ok(breakdown.characterSimilarity > 0);
+  assert.match(rationale, /Synopsis evidence supports character/);
+  assert.match(rationale, /capable female protagonist/);
+  assert.ok(evidenceFitFactors(breakdown).some((factor) => /Character .*Synopsis.*capable female protagonist/.test(factor)));
+  assert.doesNotMatch(rationale, /nim|alignment/i);
 });
 
 test('15. Ambiguous superhero query does not invent format, setting, or pacing', () => {
@@ -948,7 +1414,10 @@ test('19. Unverified discovery leads never count as verified picks', () => {
     sources: [{source: 'Web Search', url: 'https://example.com/lead', verified: false}],
   });
   assert.equal(unverifiedCandidate.sources[0].verified, false);
-  assert.equal(isCrediblyVerifiedBySources(unverifiedCandidate.sources), false);
+  assert.equal(
+    isCrediblyVerifiedBySources(unverifiedCandidate.title, unverifiedCandidate.categoryHint, unverifiedCandidate.sources),
+    false,
+  );
 });
 
 
@@ -1006,14 +1475,14 @@ test('21. Verified results and discovery leads are partitioned for accurate UI a
 
 test('22. Only known structured entertainment catalogs can independently verify a candidate', () => {
   assert.equal(
-    isCrediblyVerifiedBySources([
+    isCrediblyVerifiedBySources('Example', 'movies', [
       {source: 'Web Search', url: 'https://one.example/story', verified: false},
       {source: 'Web Search', url: 'https://two.example/story', verified: false},
     ]),
     false,
   );
   assert.equal(
-    isCrediblyVerifiedBySources([
+    isCrediblyVerifiedBySources('Example', 'movies', [
       {source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Example', verified: true},
       {source: 'Wikipedia Summary', url: 'https://en.wikipedia.org/api/rest_v1/page/summary/Example', verified: true},
       {source: 'Wikidata', url: 'https://www.wikidata.org/wiki/Q1', verified: true},
@@ -1021,35 +1490,60 @@ test('22. Only known structured entertainment catalogs can independently verify 
     false,
   );
   assert.equal(
-    isCrediblyVerifiedBySources([
+    isCrediblyVerifiedBySources('Example', 'movies', [
       {source: 'Internet Archive', url: 'https://archive.org/details/example', verified: true},
       {source: 'YouTube', url: 'https://www.youtube.com/watch?v=example', verified: true},
     ]),
     false,
   );
   assert.equal(
-    isCrediblyVerifiedBySources([
-      {source: 'TMDB', url: 'https://www.themoviedb.org/movie/42', verified: true},
+    isCrediblyVerifiedBySources('Example Film', 'movies', [
+      {source: 'TMDB', url: 'https://www.themoviedb.org/movie/42', title: 'Example Film', verified: true},
     ]),
     true,
   );
   assert.equal(
-    isCrediblyVerifiedBySources([
-      {source: 'TVMaze', url: 'https://www.tvmaze.com/shows/42/example', verified: true},
+    isCrediblyVerifiedBySources('Example Show', 'television_series', [
+      {source: 'TVMaze', url: 'https://www.tvmaze.com/shows/42/example', title: 'Example Show', verified: true},
     ]),
     true,
   );
   assert.equal(
-    isCrediblyVerifiedBySources([
-      {source: 'TVMaze', url: 'https://attacker.example/shows/42/example', verified: true},
+    isCrediblyVerifiedBySources('Example Show', 'television_series', [
+      {source: 'TVMaze', url: 'https://attacker.example/shows/42/example', title: 'Example Show', verified: true},
     ]),
     false,
   );
   assert.equal(
-    isCrediblyVerifiedBySources([
-      {source: 'Jikan / MyAnimeList', url: 'https://myanimelist.net/anime/42/example', verified: true},
+    isCrediblyVerifiedBySources('Example Anime', 'anime', [
+      {source: 'Jikan / MyAnimeList', url: 'https://myanimelist.net/anime/42/example', title: 'Example Anime', verified: true},
     ]),
     true,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources('Impostor Show', 'television_series', [
+      {source: 'TVMaze', url: 'https://www.tvmaze.com/shows/42/example-show', title: 'Example Show', verified: true},
+    ]),
+    false,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources('Example Show', 'television_series', [
+      {source: 'TVMaze', url: 'https://www.tvmaze.com/search?q=example', title: 'Example Show', verified: true},
+    ]),
+    false,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources('Example Show', 'television_series', [
+      {source: 'TVMaze', url: 'https://tvmaze.com.attacker.example/shows/42/example', title: 'Example Show', verified: true},
+    ]),
+    false,
+  );
+  assert.equal(
+    isCrediblyVerifiedBySources('Example Show', 'movies', [
+      {source: 'TMDB', url: 'https://www.themoviedb.org/tv/42', title: 'Example Show', verified: true},
+    ]),
+    false,
+    'A trusted catalog record for a different media type cannot verify this candidate.',
   );
 });
 
@@ -1058,7 +1552,7 @@ test('23. Announcement wording inside a real entertainment synopsis is not a fal
     title: 'The Announcement',
     categoryHint: 'movies',
     description: 'A feature film about a public announcement that changes the lives of a close-knit community.',
-    sources: [{source: 'TMDB', url: 'https://www.themoviedb.org/movie/42', verified: true}],
+    sources: [{source: 'TMDB', url: 'https://www.themoviedb.org/movie/42', title: 'The Announcement', verified: true}],
   });
   const result = validateWatchableCandidate(candidate, {requestedCategory: 'movies'});
 
@@ -1162,20 +1656,20 @@ test('26. Deep Research persists an explicit movie-only request as its category'
           if (sql.toLowerCase().includes('insert into research_sessions')) {
             insertedSession = {
               id: params[0],
-              status: 'in_progress',
+              status: params[2],
               current_stage: 0,
-              stage_label: params[2],
-              query: params[3],
-              category: params[4],
-              custom_category_detail: params[5],
+              stage_label: params[3],
+              query: params[4],
+              category: params[5],
+              custom_category_detail: params[6],
               interpreted_intent_json: null,
               search_plan_json: null,
               sources_status_json: null,
               final_synthesis_json: null,
-              error_message: null,
+              error_message: params[9],
               subrequests_used: 0,
-              created_at: params[8],
-              updated_at: params[9],
+              created_at: params[10],
+              updated_at: params[11],
             };
           }
           return {success: true, meta: {}};
@@ -1192,10 +1686,19 @@ test('26. Deep Research persists an explicit movie-only request as its category'
   } as unknown as D1Database;
   const env = createMockEnv({DB: db});
 
-  const session = await startDeepResearch(env, 'ws-test', {
+  const compatibleSession = await startDeepResearch(env, 'ws-test', {
     query: 'movies, not shows, with a clever female villain',
     filters: {category: 'everything'},
   });
 
-  assert.equal(session.category, 'movies');
+  assert.equal(compatibleSession.category, 'movies');
+  assert.equal(compatibleSession.status, 'in_progress');
+
+  const conflictedSession = await startDeepResearch(env, 'ws-test', {
+    query: 'movies, not shows, with a clever female villain',
+    filters: {category: 'television_series'},
+  });
+  assert.equal(conflictedSession.category, 'television_series');
+  assert.equal(conflictedSession.status, 'failed');
+  assert.match(conflictedSession.mediaConstraintConflict?.message || '', /requires movies.*selected filter is television series/i);
 });

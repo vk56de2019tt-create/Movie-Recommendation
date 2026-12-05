@@ -3,6 +3,7 @@ import type {
   DiscoveredTitle,
   DiscoveryFilters,
   InterpretedIntent,
+  MatchEvidenceDetail,
   MatchScoreBreakdown,
   TemporaryOverrides,
 } from '../../shared/types';
@@ -248,6 +249,7 @@ export function deterministicInterpretPrompt(
     {pattern: /\bromance\b/i, genre: 'Romance'},
     {pattern: /\bthriller\b/i, genre: 'Thriller'},
     {pattern: /\bwestern\b/i, genre: 'Western'},
+    {pattern: /\b(?:documentar(?:y|ies)|docuseries)\b/i, genre: 'Documentary'},
   ]
     .filter(({pattern}) => pattern.test(lower))
     .map(({genre}) => genre);
@@ -315,7 +317,11 @@ export function deterministicInterpretPrompt(
         ? filters.animationStyle
         : undefined,
     characterArchetypes: [...new Set(characterArchetypes)],
-    preferredLength: filters.runtime && filters.runtime !== 'any' ? filters.runtime : undefined,
+    preferredLength: filters.runtime && filters.runtime !== 'any'
+      ? filters.runtime
+      : /\b(?:short|brief|quick)\b/i.test(lower)
+        ? 'short'
+        : undefined,
     releasePeriod: filters.releasePeriod,
     language: filters.language,
     obscurityTarget,
@@ -406,10 +412,11 @@ function scoreConceptPool(
   textBlob: string,
   anchorTokens: Set<string>,
   options: {exactWeight: number; conceptWeight: number; maxScore: number; ignoreBroadGenres?: boolean},
-): {score: number; hits: number} {
+): {score: number; hits: number; matchedTerms: string[]} {
   const seen = new Set<string>();
   let total = 0;
   let hits = 0;
+  const matchedTerms: string[] = [];
 
   for (const rawTerm of terms) {
     const clean = rawTerm.trim().toLowerCase();
@@ -424,13 +431,44 @@ function scoreConceptPool(
     if (match === 'exact') {
       total += options.exactWeight;
       hits += 1;
+      matchedTerms.push(rawTerm);
     } else if (match === 'concept') {
       total += options.conceptWeight;
       hits += 1;
+      matchedTerms.push(rawTerm);
     }
   }
 
-  return {score: Math.min(options.maxScore, total), hits};
+  return {score: Math.min(options.maxScore, total), hits, matchedTerms};
+}
+
+function extractEvidenceExcerpt(text: string, term: string): string | null {
+  const clean = term.trim();
+  if (!clean) return null;
+  const normalized = clean.toLowerCase();
+  const words = normalized.split(/[^a-z0-9]+/).filter((word) => word.length >= 4);
+  const sentences = text.split(/(?<=[.!?])\s+/);
+  const sentence = sentences.find((part) => {
+    const lower = part.toLowerCase();
+    return lower.includes(normalized) || (words.length >= 2 && words.filter((word) => lower.includes(word)).length >= 2);
+  });
+  if (sentence) return sentence.trim().slice(0, 180);
+  return text.toLowerCase().includes(normalized) ? text.trim().slice(0, 180) : null;
+}
+
+function evidenceDetail(
+  dimension: MatchEvidenceDetail['dimension'],
+  terms: string[],
+  fields: Array<{source: MatchEvidenceDetail['source']; text: string}>,
+): MatchEvidenceDetail | null {
+  for (const term of terms) {
+    for (const field of fields) {
+      if (phraseMatchesText(term, field.text, new Set()) === 'none') continue;
+      const excerpt = extractEvidenceExcerpt(field.text, term);
+      if (excerpt) return {dimension, source: field.source, excerpt};
+    }
+  }
+  return null;
 }
 
 export function computeEvidenceScore(
@@ -601,10 +639,40 @@ export function computeEvidenceScore(
   }
 
   const semanticEvidenceTotal = Math.round(cappedPremise + cappedGenre + cappedNarrative + cappedChar + cappedMood);
-  const rawTotal = Math.max(
-    0,
-    Math.min(98, semanticEvidenceTotal + cappedUserPref),
-  );
+  const evidenceDetails: MatchEvidenceDetail[] = [];
+  const detailSpecs: Array<{
+    dimension: MatchEvidenceDetail['dimension'];
+    score: number;
+    terms: string[];
+    fields: Array<{source: MatchEvidenceDetail['source']; text: string}>;
+  }> = [
+    {dimension: 'premise', score: cappedPremise, terms: premiseEval.matchedTerms, fields: [
+      {source: 'synopsis', text: c.description},
+      {source: 'themes', text: c.themes.join('. ')},
+    ]},
+    {dimension: 'genre', score: cappedGenre, terms: coreGenres, fields: [
+      {source: 'genres', text: c.genres.join('. ')},
+      {source: 'synopsis', text: c.description},
+    ]},
+    {dimension: 'narrative', score: cappedNarrative, terms: narrativeEval.matchedTerms, fields: [
+      {source: 'synopsis', text: c.description},
+      {source: 'themes', text: c.themes.join('. ')},
+    ]},
+    {dimension: 'character', score: cappedChar, terms: charEval.matchedTerms, fields: [
+      {source: 'synopsis', text: c.description},
+      {source: 'themes', text: c.themes.join('. ')},
+    ]},
+    {dimension: 'mood', score: cappedMood, terms: moodEval.matchedTerms, fields: [
+      {source: 'synopsis', text: c.description},
+      {source: 'moods', text: c.moods.join('. ')},
+      {source: 'themes', text: c.themes.join('. ')},
+    ]},
+  ];
+  for (const spec of detailSpecs) {
+    if (spec.score <= 0) continue;
+    const detail = evidenceDetail(spec.dimension, spec.terms, spec.fields);
+    if (detail) evidenceDetails.push(detail);
+  }
 
   // Taste preferences can adjust ranking, but cannot increase semantic confidence.
   let confidence: MatchScoreBreakdown['confidence'] = 'insufficient';
@@ -612,7 +680,7 @@ export function computeEvidenceScore(
     confidence = 'high';
   } else if (semanticEvidenceTotal >= 36 && evidenceDimensions >= 2) {
     confidence = 'medium';
-  } else if (semanticEvidenceTotal >= 16 && evidenceDimensions >= 1) {
+  } else if (semanticEvidenceTotal >= 14 && evidenceDimensions >= 1) {
     confidence = 'low';
   }
 
@@ -625,6 +693,7 @@ export function computeEvidenceScore(
     userPreferences: cappedUserPref,
     confidence,
     evidenceCount: evidenceDimensions,
+    evidenceDetails,
   };
 }
 
@@ -645,28 +714,64 @@ export function sumMatchScoreBreakdown(b: MatchScoreBreakdown): number {
   );
 }
 
+const EVIDENCE_LABELS: Record<MatchEvidenceDetail['dimension'], string> = {
+  premise: 'Premise',
+  genre: 'Genre',
+  narrative: 'Story structure',
+  character: 'Character',
+  mood: 'Tone',
+};
+
+const EVIDENCE_SOURCE_LABELS: Record<MatchEvidenceDetail['source'], string> = {
+  synopsis: 'Synopsis',
+  genres: 'Genre metadata',
+  themes: 'Theme metadata',
+  moods: 'Mood metadata',
+};
+
+function evidenceScoreForDimension(
+  breakdown: MatchScoreBreakdown,
+  dimension: MatchEvidenceDetail['dimension'],
+): number {
+  switch (dimension) {
+    case 'premise': return breakdown.premiseSimilarity;
+    case 'genre': return breakdown.genreAlignment;
+    case 'narrative': return breakdown.narrativeSimilarity;
+    case 'character': return breakdown.characterSimilarity;
+    case 'mood': return breakdown.moodAtmosphere;
+  }
+}
+
+function modelScoreForDimension(
+  model: ModelEvidenceScores,
+  dimension: MatchEvidenceDetail['dimension'],
+): number | undefined {
+  switch (dimension) {
+    case 'premise': return model.premiseSimilarity;
+    case 'genre': return model.genreAlignment;
+    case 'narrative': return model.narrativeSimilarity;
+    case 'character': return model.characterSimilarity;
+    case 'mood': return model.moodAtmosphere;
+  }
+}
+
+function maxScoreForDimension(dimension: MatchEvidenceDetail['dimension']): number {
+  return dimension === 'premise' ? 25 : dimension === 'genre' || dimension === 'narrative' ? 20 : 15;
+}
+
 export function evidenceFitFactors(breakdown: MatchScoreBreakdown): string[] {
-  const factors: string[] = [];
-  if (breakdown.premiseSimilarity >= 6) factors.push(`Premise alignment (+${breakdown.premiseSimilarity})`);
-  if (breakdown.genreAlignment >= 6) factors.push(`Genre alignment (+${breakdown.genreAlignment})`);
-  if (breakdown.narrativeSimilarity >= 5) factors.push(`Narrative & format (+${breakdown.narrativeSimilarity})`);
-  if (breakdown.characterSimilarity >= 5) factors.push(`Character archetype (+${breakdown.characterSimilarity})`);
-  if (breakdown.moodAtmosphere >= 5) factors.push(`Mood & atmosphere (+${breakdown.moodAtmosphere})`);
-  return factors;
+  return (breakdown.evidenceDetails || []).map((detail) =>
+    `${EVIDENCE_LABELS[detail.dimension]} (+${evidenceScoreForDimension(breakdown, detail.dimension)}): ${EVIDENCE_SOURCE_LABELS[detail.source]} — “${detail.excerpt}”`,
+  );
 }
 
 export function evidenceRationale(breakdown: MatchScoreBreakdown): string {
-  const dimensions = [
-    breakdown.premiseSimilarity > 0 && 'premise',
-    breakdown.genreAlignment > 0 && 'genre',
-    breakdown.narrativeSimilarity > 0 && 'narrative',
-    breakdown.characterSimilarity > 0 && 'character',
-    breakdown.moodAtmosphere > 0 && 'mood',
-  ].filter(Boolean);
-
-  return dimensions.length
-    ? `Retrieved candidate text supports ${dimensions.join(', ')} alignment.`
-    : 'Retrieved candidate text provides limited evidence of fit.';
+  const details = breakdown.evidenceDetails || [];
+  if (details.length === 0) return 'Retrieved records do not contain enough specific evidence to explain a fit.';
+  const reasons = details.map((detail) =>
+    `${EVIDENCE_SOURCE_LABELS[detail.source]} evidence supports ${EVIDENCE_LABELS[detail.dimension].toLowerCase()}: “${detail.excerpt.replace(/[.!?]+$/, '')}”`,
+  );
+  return `Retrieved evidence: ${reasons.join('; ')}.`;
 }
  
 export type ModelEvidenceScores = Partial<
@@ -697,6 +802,13 @@ export function constrainModelScoresToEvidence(
     userPreferences: evidence.userPreferences,
     confidence: 'insufficient',
     evidenceCount: 0,
+    evidenceDetails: evidence.evidenceDetails?.filter((detail) =>
+      capToObserved(
+        modelScoreForDimension(model, detail.dimension),
+        evidenceScoreForDimension(evidence, detail.dimension),
+        maxScoreForDimension(detail.dimension),
+      ) > 0,
+    ),
   };
 
   breakdown.evidenceCount = [
@@ -718,7 +830,7 @@ export function constrainModelScoresToEvidence(
       ? 'high'
       : semanticEvidenceTotal >= 36 && breakdown.evidenceCount >= 2
         ? 'medium'
-        : semanticEvidenceTotal >= 16 && breakdown.evidenceCount >= 1
+        : semanticEvidenceTotal >= 14 && breakdown.evidenceCount >= 1
           ? 'low'
           : 'insufficient';
 
@@ -800,7 +912,11 @@ export function deterministicScoreAndFormat(
       matchScore: total,
       confidence: breakdown.confidence,
       scoreBreakdown: breakdown,
-      verifiedBySources: isCrediblyVerifiedBySources(normalizedCandidate.sources),
+      verifiedBySources: isCrediblyVerifiedBySources(
+        normalizedCandidate.title,
+        normalizedCandidate.categoryHint,
+        normalizedCandidate.sources,
+      ),
     });
   }
 

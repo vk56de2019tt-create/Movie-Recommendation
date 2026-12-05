@@ -42,7 +42,11 @@ import {
   sumMatchScoreBreakdown,
   type WorkspaceDiscoveryContext,
 } from './contextBuilder';
-import {executeSimilarToDiscovery, inferRequestedCategoryFromQuery} from './similarityEngine';
+import {
+  executeSimilarToDiscovery,
+  resolveMediaConstraint,
+  type SimilaritySourceAdapters,
+} from './similarityEngine';
 
 export interface ModeRequestPayload {
   mode: Exclude<DiscoveryMode, 'deep_research'>;
@@ -50,6 +54,23 @@ export interface ModeRequestPayload {
   filters: DiscoveryFilters;
   overrides?: TemporaryOverrides;
   explorePreset?: string;
+}
+
+export interface DiscoverySourceAdapters {
+  searchInternetArchive: typeof searchInternetArchive;
+  searchJikan: typeof searchJikan;
+  searchOptionalTmdb: typeof searchOptionalTmdb;
+  searchOptionalYouTube: typeof searchOptionalYouTube;
+  searchTVMaze: typeof searchTVMaze;
+  searchWikidata: typeof searchWikidata;
+  searchWikipedia: typeof searchWikipedia;
+  investigateWikipediaPage: typeof investigateWikipediaPage;
+  searchWeb: WebSearchAdapter['search'];
+}
+
+export interface DiscoveryPipelineAdapters {
+  sources?: Partial<DiscoverySourceAdapters>;
+  similarTo?: SimilaritySourceAdapters;
 }
 
 const SURPRISE_SEEDS = [
@@ -361,7 +382,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       matchScore: rawScore,
       confidence,
       scoreBreakdown: breakdown,
-      verifiedBySources: isCrediblyVerifiedBySources(raw.sources),
+      verifiedBySources: isCrediblyVerifiedBySources(raw.title, classified, raw.sources),
     });
     if (groundedResults.length >= limit) break;
   }
@@ -398,10 +419,34 @@ export async function executeDiscoveryMode(
   env: WorkerEnv,
   workspaceId: string,
   payload: ModeRequestPayload,
+  adapters: DiscoveryPipelineAdapters = {},
 ): Promise<DiscoveryResponse> {
+  const mediaConstraint = resolveMediaConstraint(payload.query, payload.filters.category);
+  if (mediaConstraint.conflict) {
+    const now = new Date().toISOString();
+    return {
+      runId: crypto.randomUUID(),
+      mode: payload.mode,
+      query: payload.query,
+      interpretedIntent: deterministicInterpretPrompt(
+        payload.query,
+        payload.filters.category,
+        payload.filters,
+        payload.overrides || {},
+      ),
+      aiProviderUsed: 'not_run',
+      fallbackUsed: false,
+      sourcesConsulted: [],
+      results: [],
+      mediaConstraintConflict: mediaConstraint.conflict,
+      editorialNote: mediaConstraint.conflict.message,
+      createdAt: now,
+    };
+  }
+
   // Route Similar To through the dedicated multi-entity reference resolution & similarity engine
   if (payload.mode === 'similar_to') {
-    const inferredCategory = inferRequestedCategoryFromQuery(payload.query, payload.filters.category);
+    const inferredCategory = mediaConstraint.category;
     const filters =
       inferredCategory === payload.filters.category
         ? payload.filters
@@ -410,7 +455,7 @@ export async function executeDiscoveryMode(
       query: payload.query,
       filters,
       overrides: payload.overrides,
-    });
+    }, adapters.similarTo);
 
     await env.DB.prepare(
       `INSERT INTO discovery_runs
@@ -436,7 +481,7 @@ export async function executeDiscoveryMode(
     return response;
   }
 
-  const inferredCategory = inferRequestedCategoryFromQuery(payload.query, payload.filters.category);
+  const inferredCategory = mediaConstraint.category;
   const filters =
     inferredCategory === payload.filters.category
       ? payload.filters
@@ -445,6 +490,18 @@ export async function executeDiscoveryMode(
   const nim = new NimClient(env);
   const runtimeCfg = resolveRuntimeConfig(env);
   const webSearch = new WebSearchAdapter();
+  const sources: DiscoverySourceAdapters = {
+    searchInternetArchive,
+    searchJikan,
+    searchOptionalTmdb,
+    searchOptionalYouTube,
+    searchTVMaze,
+    searchWikidata,
+    searchWikipedia,
+    investigateWikipediaPage,
+    searchWeb: webSearch.search.bind(webSearch),
+    ...adapters.sources,
+  };
   const overrides = payload.overrides || {};
   const ctx = await loadWorkspaceDiscoveryContext(env.DB, workspaceId, overrides);
 
@@ -476,10 +533,10 @@ export async function executeDiscoveryMode(
     const randomSeed = SURPRISE_SEEDS[Math.floor(Math.random() * SURPRISE_SEEDS.length)];
     const seedQuery = payload.query.trim() ? `${payload.query.trim()} obscure` : randomSeed;
     const [ia, wiki, jikan, web] = await Promise.all([
-      searchInternetArchive(seedQuery, filters.category, env, budget, 6),
-      searchWikipedia(seedQuery, filters.category, env, budget, 6),
-      searchJikan(seedQuery, env, budget, 5),
-      webSearch.search(`${seedQuery} hidden gem`, filters.category, env, budget),
+      sources.searchInternetArchive(seedQuery, filters.category, env, budget, 6),
+      sources.searchWikipedia(seedQuery, filters.category, env, budget, 6),
+      sources.searchJikan(seedQuery, env, budget, 5),
+      sources.searchWeb(`${seedQuery} hidden gem`, filters.category, env, budget),
     ]);
     statuses.push(ia.status, wiki.status, jikan.status, ...web.statuses);
     rawPool = [...ia.candidates, ...wiki.candidates, ...jikan.candidates, ...web.candidates];
@@ -487,11 +544,11 @@ export async function executeDiscoveryMode(
   } else if (payload.mode === 'hidden_gems') {
     const q1 = intent.searchQueries[0] || effectiveQuery;
     const [ia, wd, wiki, jikan, web] = await Promise.all([
-      searchInternetArchive(q1, filters.category, env, budget, 6),
-      searchWikidata(`${q1} independent`, filters.category, env, budget, 6),
-      searchWikipedia(`${q1} independent film OR cult`, filters.category, env, budget, 6),
-      searchJikan(q1, env, budget, 5),
-      webSearch.search(`${q1} obscure underrated`, filters.category, env, budget),
+      sources.searchInternetArchive(q1, filters.category, env, budget, 6),
+      sources.searchWikidata(`${q1} independent`, filters.category, env, budget, 6),
+      sources.searchWikipedia(`${q1} independent film OR cult`, filters.category, env, budget, 6),
+      sources.searchJikan(q1, env, budget, 5),
+      sources.searchWeb(`${q1} obscure underrated`, filters.category, env, budget),
     ]);
     statuses.push(ia.status, wd.status, wiki.status, jikan.status, ...web.statuses);
     rawPool = [...ia.candidates, ...wd.candidates, ...wiki.candidates, ...jikan.candidates, ...web.candidates];
@@ -500,11 +557,11 @@ export async function executeDiscoveryMode(
     const moodTerms = [overrides.temporaryMood, filters.mood, ...intent.moods].filter(Boolean).join(' ');
     const moodQuery = `${moodTerms} ${intent.searchQueries[0] || effectiveQuery}`.trim();
     const [wiki, tv, jikan, tmdb, web] = await Promise.all([
-      searchWikipedia(moodQuery, filters.category, env, budget, 7),
-      searchTVMaze(moodTerms || effectiveQuery, env, budget, 6),
-      searchJikan(moodQuery, env, budget, 5),
-      searchOptionalTmdb(moodQuery, env, budget, 5),
-      webSearch.search(`${moodQuery} film OR series`, filters.category, env, budget),
+      sources.searchWikipedia(moodQuery, filters.category, env, budget, 7),
+      sources.searchTVMaze(moodTerms || effectiveQuery, env, budget, 6),
+      sources.searchJikan(moodQuery, env, budget, 5),
+      sources.searchOptionalTmdb(moodQuery, env, budget, 5),
+      sources.searchWeb(`${moodQuery} film OR series`, filters.category, env, budget),
     ]);
     statuses.push(wiki.status, tv.status, jikan.status, tmdb.status, ...web.statuses);
     rawPool = [...wiki.candidates, ...tv.candidates, ...jikan.candidates, ...tmdb.candidates, ...web.candidates];
@@ -520,11 +577,11 @@ export async function executeDiscoveryMode(
       .filter(Boolean)
       .join(' ');
     const [wiki, ia, tv, jikan, web] = await Promise.all([
-      searchWikipedia(facetQuery, filters.category, env, budget, 6),
-      searchInternetArchive(facetQuery, filters.category, env, budget, 6),
-      searchTVMaze(facetQuery, env, budget, 5),
-      searchJikan(facetQuery, env, budget, 5),
-      webSearch.search(facetQuery, filters.category, env, budget),
+      sources.searchWikipedia(facetQuery, filters.category, env, budget, 6),
+      sources.searchInternetArchive(facetQuery, filters.category, env, budget, 6),
+      sources.searchTVMaze(facetQuery, env, budget, 5),
+      sources.searchJikan(facetQuery, env, budget, 5),
+      sources.searchWeb(facetQuery, filters.category, env, budget),
     ]);
     statuses.push(wiki.status, ia.status, tv.status, jikan.status, ...web.statuses);
     rawPool = [...wiki.candidates, ...ia.candidates, ...tv.candidates, ...jikan.candidates, ...web.candidates];
@@ -536,13 +593,13 @@ export async function executeDiscoveryMode(
       filters.category,
     );
     const [wiki, tv, jikan, ia, tmdb, yt, web] = await Promise.all([
-      searchWikipedia(q, filters.category, env, budget, 7),
-      searchTVMaze(q, env, budget, 6),
-      searchJikan(q, env, budget, 5),
-      searchInternetArchive(q, filters.category, env, budget, 4),
-      searchOptionalTmdb(q, env, budget, 5),
+      sources.searchWikipedia(q, filters.category, env, budget, 7),
+      sources.searchTVMaze(q, env, budget, 6),
+      sources.searchJikan(q, env, budget, 5),
+      sources.searchInternetArchive(q, filters.category, env, budget, 4),
+      sources.searchOptionalTmdb(q, env, budget, 5),
       isCreatorCategory
-        ? searchOptionalYouTube(q, env, budget, 5)
+        ? sources.searchOptionalYouTube(q, env, budget, 5)
         : Promise.resolve({
             candidates: [],
             status: {
@@ -554,7 +611,7 @@ export async function executeDiscoveryMode(
             },
           }),
       runtimeCfg.serper.configured || isCreatorCategory
-        ? webSearch.search(q, filters.category, env, budget)
+        ? sources.searchWeb(q, filters.category, env, budget)
         : Promise.resolve({candidates: [], statuses: []}),
     ]);
     statuses.push(wiki.status, tv.status, jikan.status, ia.status, tmdb.status, yt.status, ...web.statuses);
@@ -571,7 +628,7 @@ export async function executeDiscoveryMode(
     if (tv.candidates.length === 0 && budget.canSpend(1)) {
       const tvKeyword = intent.genres[0] || intent.themes.find((t) => t.length >= 4) || intent.moods[0];
       if (tvKeyword) {
-        const extraTv = await searchTVMaze(tvKeyword, env, budget, 5);
+        const extraTv = await sources.searchTVMaze(tvKeyword, env, budget, 5);
         statuses.push(extraTv.status);
         rawPool.push(...extraTv.candidates);
       }
@@ -599,7 +656,7 @@ export async function executeDiscoveryMode(
     if (isWiki && needsLeadCheck && wikiChecks < 8 && budget.canSpend(1)) {
       wikiChecks += 1;
       const wikiSrc = next.sources.find((s) => s.source === 'Wikipedia');
-      const sum = await investigateWikipediaPage(wikiSrc?.title || next.title, env, budget);
+      const sum = await sources.investigateWikipediaPage(wikiSrc?.title || next.title, env, budget);
       if (sum?.extract) {
         next = {
           ...next,

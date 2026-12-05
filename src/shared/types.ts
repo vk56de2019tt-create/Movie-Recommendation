@@ -61,6 +61,13 @@ export interface MatchScoreBreakdown {
   userPreferences: number;
   confidence: 'high' | 'medium' | 'low' | 'insufficient';
   evidenceCount: number;
+  evidenceDetails?: MatchEvidenceDetail[];
+}
+
+export interface MatchEvidenceDetail {
+  dimension: 'premise' | 'genre' | 'narrative' | 'character' | 'mood';
+  source: 'synopsis' | 'genres' | 'themes' | 'moods';
+  excerpt: string;
 }
 
 export interface DiscoveredTitle {
@@ -182,8 +189,15 @@ export interface DiscoveryResponse {
   similarityProfile?: SimilarityProfile;
   sourcesConsulted: SourceProviderStatus[];
   results: DiscoveredTitle[];
+  mediaConstraintConflict?: MediaConstraintConflict;
   editorialNote?: string;
   createdAt: string;
+}
+
+export interface MediaConstraintConflict {
+  selectedCategory: string;
+  queryCategory: string;
+  message: string;
 }
 
 export interface InterpretedIntent {
@@ -263,6 +277,7 @@ export interface ResearchSessionView {
   stageLabel: string;
   query: string;
   category: string;
+  mediaConstraintConflict?: MediaConstraintConflict;
   customCategoryDetail?: string | null;
   interpretedIntent?: InterpretedIntent | null;
   searchPlan?: {

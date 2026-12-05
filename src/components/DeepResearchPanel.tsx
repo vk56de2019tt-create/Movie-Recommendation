@@ -7,6 +7,7 @@ import type {
   ResearchSessionView,
 } from '../shared/types';
 import {partitionDiscoveryResults} from '../shared/discoveryResults';
+import {MediaConstraintConflictNotice} from './MediaConstraintConflictNotice';
 import {ResultCard} from './ResultCard';
 
 interface DeepResearchPanelProps {
@@ -99,6 +100,9 @@ export function DeepResearchPanel({
   return (
     <section className="space-y-6">
       <div className="rounded-xl border border-white/10 bg-[#16181D] p-6 space-y-5">
+        {session.mediaConstraintConflict && (
+          <MediaConstraintConflictNotice conflict={session.mediaConstraintConflict} />
+        )}
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="space-y-1">
             <div className="flex items-center gap-3 text-xs text-[#9C9890]">

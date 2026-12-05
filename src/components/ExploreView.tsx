@@ -2,6 +2,7 @@ import {Compass, Loader2} from 'lucide-react';
 import {useState} from 'react';
 import type {CustomCollection, DiscoveredTitle, DiscoveryResponse, LibraryItem} from '../shared/types';
 import {partitionDiscoveryResults} from '../shared/discoveryResults';
+import {MediaConstraintConflictNotice} from './MediaConstraintConflictNotice';
 import {ResultCard} from './ResultCard';
 
 const ARCHIVAL_IMAGE = '/src/assets/images/explore_archival_animation_1796412409030.jpg';
@@ -198,6 +199,9 @@ export function ExploreView({
 
       {!loading && response && response.mode === 'explore' && (
         <div className="space-y-4">
+          {response.mediaConstraintConflict && (
+            <MediaConstraintConflictNotice conflict={response.mediaConstraintConflict} />
+          )}
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="font-display text-2xl font-medium text-[#F3F1EC]">
               {response.query}
@@ -206,9 +210,27 @@ export function ExploreView({
               {resultGroups.verified.length} verified · {resultGroups.discoveryLeads.length} leads
             </span>
           </div>
+          <div className="rounded-xl border border-white/10 bg-[#16181D] p-4 text-xs text-[#9C9890]">
+            <p>
+              Discovery provider: {response.diagnostics?.activeProvider || response.aiProviderUsed}
+              {response.diagnostics?.serperStatusCategory
+                ? ` · Web search: ${response.diagnostics.serperStatusCategory}`
+                : ''}
+            </p>
+            {response.fallbackUsed && (
+              <p className="mt-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-amber-200">
+                Deterministic fallback active: {response.fallbackReason || response.diagnostics?.fallbackReason || 'AI interpretation or ranking was unavailable.'}
+              </p>
+            )}
+            {response.editorialNote && !response.mediaConstraintConflict && (
+              <p className="mt-2 text-[#D7D4CC]">{response.editorialNote}</p>
+            )}
+          </div>
           {resultGroups.verified.length === 0 && resultGroups.discoveryLeads.length === 0 ? (
             <p className="rounded-xl border border-white/10 bg-[#16181D] p-6 text-sm text-[#9C9890]">
-              No titles matched those exact facets. Clear the country or era filter to broaden the thread.
+              {response.mediaConstraintConflict
+                ? 'No search was run because the category constraints conflict. Resolve the category conflict above and retry.'
+                : 'No titles matched those exact facets. Clear the country or era filter to broaden the thread.'}
             </p>
           ) : (
             <div className="space-y-6">

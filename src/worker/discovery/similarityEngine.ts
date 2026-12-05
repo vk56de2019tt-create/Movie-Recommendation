@@ -4,6 +4,7 @@ import type {
   DiscoveryFilters,
   DiscoveryResponse,
   InterpretedIntent,
+  MediaConstraintConflict,
   ProviderStatusCategory,
   ResolvedReferenceWork,
   SimilarityProfile,
@@ -664,10 +665,7 @@ export function extractCandidateMentionsFromSnippets(
   return Array.from(mentions).slice(0, 10);
 }
 
-export function inferRequestedCategoryFromQuery(query: string, explicitCategory: string): string {
-  if (explicitCategory && explicitCategory !== 'everything') {
-    return explicitCategory;
-  }
+function explicitCategoryFromQuery(query: string): string | null {
   const lower = query.trim().toLowerCase();
   const mentionsMovies = /\b(?:movies?|films?|feature films?)\b/.test(lower);
   const mentionsShows = /\b(?:tv shows?|television shows?|shows?|television series|series)\b/.test(lower);
@@ -679,10 +677,46 @@ export function inferRequestedCategoryFromQuery(query: string, explicitCategory:
   if (/\bweb series\b/.test(lower)) return 'web_series';
   if (/\b(?:miniseries|mini-series|limited series)\b/.test(lower)) return 'miniseries';
   if (/\banimated\s+(?:tv\s+)?shows?\b|\bcartoon\s+series\b/.test(lower)) return 'animated_series';
+  if (/\bcartoon(?:s)?\b/.test(lower) && mentionsShows) return 'cartoons';
+  if (/\bshort films?\b/.test(lower)) return 'short_films';
   if (mentionsMovies && !mentionsShows) return 'movies';
   if (mentionsShows && !mentionsMovies) return 'television_series';
 
-  return explicitCategory || 'everything';
+  return null;
+}
+
+function categoryLabel(category: string): string {
+  return category.replace(/_/g, ' ');
+}
+
+export interface MediaConstraintResolution {
+  category: string;
+  conflict?: MediaConstraintConflict;
+}
+
+export function resolveMediaConstraint(query: string, selectedCategory: string): MediaConstraintResolution {
+  const queryCategory = explicitCategoryFromQuery(query);
+  const selected = selectedCategory || 'everything';
+
+  if (!queryCategory) return {category: selected};
+  const queryFitsSelected = selected !== 'other' && matchesRequestedCategory(queryCategory, selected);
+  const selectedFitsQuery = selected !== 'other' && matchesRequestedCategory(selected, queryCategory);
+  if (selected !== 'everything' && !queryFitsSelected && !selectedFitsQuery) {
+    return {
+      category: selected,
+      conflict: {
+        selectedCategory: selected,
+        queryCategory,
+        message: `Your request requires ${categoryLabel(queryCategory)}, but the selected filter is ${categoryLabel(selected)}. Change the category filter or revise the request; no recommendations were searched.`,
+      },
+    };
+  }
+
+  return {category: queryFitsSelected ? queryCategory : selected};
+}
+
+export function inferRequestedCategoryFromQuery(query: string, explicitCategory: string): string {
+  return resolveMediaConstraint(query, explicitCategory).category;
 }
 
 function buildSimilarityCuesFromProfile(
@@ -734,11 +768,33 @@ export async function executeSimilarToDiscovery(
   },
   adapters: SimilaritySourceAdapters = createDefaultSimilarityAdapters(),
 ): Promise<DiscoveryResponse> {
+  const mediaConstraint = resolveMediaConstraint(payload.query, payload.filters.category);
+  if (mediaConstraint.conflict) {
+    return {
+      runId: crypto.randomUUID(),
+      mode: 'similar_to',
+      query: payload.query,
+      interpretedIntent: deterministicInterpretPrompt(
+        payload.query,
+        payload.filters.category,
+        payload.filters,
+        payload.overrides || {},
+      ),
+      aiProviderUsed: 'not_run',
+      fallbackUsed: false,
+      sourcesConsulted: [],
+      results: [],
+      mediaConstraintConflict: mediaConstraint.conflict,
+      editorialNote: mediaConstraint.conflict.message,
+      createdAt: new Date().toISOString(),
+    };
+  }
+
   const budget = new RequestBudget(42, 4);
   const nim = new NimClient(env);
   const runtimeCfg = resolveRuntimeConfig(env);
   const overrides = payload.overrides || {};
-  const effectiveCategory = inferRequestedCategoryFromQuery(payload.query, payload.filters.category);
+  const effectiveCategory = mediaConstraint.category;
   const effectiveFilters: DiscoveryFilters =
     effectiveCategory !== payload.filters.category
       ? {...payload.filters, category: effectiveCategory}
@@ -1131,23 +1187,29 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     ...refTitles,
     ...references.filter((r) => r.resolved).map((r) => r.resolvedTitle),
   ];
+  const queryIntent = deterministicInterpretPrompt(
+    payload.query,
+    effectiveFilters.category,
+    effectiveFilters,
+    overrides,
+  );
   const intent: InterpretedIntent = {
-    ...deterministicInterpretPrompt(payload.query, effectiveFilters.category, effectiveFilters, overrides),
-    genres: profile.sharedGenres,
-    themes: profile.themes.slice(0, 5),
-    narrativeStyle: profile.storyStructure,
-    characterArchetypes: profile.protagonistArchetypes,
-    moods: profile.atmosphere,
+    ...queryIntent,
+    genres: [...new Set([...queryIntent.genres, ...profile.sharedGenres])],
+    themes: [...new Set([...queryIntent.themes, ...profile.themes])].slice(0, 8),
+    narrativeStyle: [...new Set([...queryIntent.narrativeStyle, ...profile.storyStructure])],
+    characterArchetypes: [...new Set([...queryIntent.characterArchetypes, ...profile.protagonistArchetypes])],
+    moods: [...new Set([...queryIntent.moods, ...profile.atmosphere])],
     anchorTitles: [...new Set(anchorTitleList)],
     searchQueries: profile.searchAngles.map((a) => a.query),
   };
   const evidenceIntent: InterpretedIntent = {
-    ...deterministicInterpretPrompt(payload.query, effectiveFilters.category, effectiveFilters, overrides),
-    genres: evidenceProfile.sharedGenres,
-    themes: evidenceProfile.themes.slice(0, 5),
-    narrativeStyle: evidenceProfile.storyStructure,
-    characterArchetypes: evidenceProfile.protagonistArchetypes,
-    moods: evidenceProfile.atmosphere,
+    ...queryIntent,
+    genres: [...new Set([...queryIntent.genres, ...evidenceProfile.sharedGenres])],
+    themes: [...new Set([...queryIntent.themes, ...evidenceProfile.themes])].slice(0, 8),
+    narrativeStyle: [...new Set([...queryIntent.narrativeStyle, ...evidenceProfile.storyStructure])],
+    characterArchetypes: [...new Set([...queryIntent.characterArchetypes, ...evidenceProfile.protagonistArchetypes])],
+    moods: [...new Set([...queryIntent.moods, ...evidenceProfile.atmosphere])],
     anchorTitles: [...new Set(anchorTitleList)],
     searchQueries: evidenceProfile.searchAngles.map((a) => a.query),
   };
@@ -1315,7 +1377,7 @@ Candidates: ${JSON.stringify(compact)}`,
           matchScore: total,
           confidence,
           scoreBreakdown: breakdown,
-          verifiedBySources: isCrediblyVerifiedBySources(raw.sources),
+          verifiedBySources: isCrediblyVerifiedBySources(raw.title, cat, raw.sources),
         });
       }
       if (aiResults.length > 0) {

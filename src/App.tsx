@@ -4,6 +4,7 @@ import {api} from './api/client';
 import {AccountSyncModal} from './components/AccountSyncModal';
 import {DeepResearchPanel} from './components/DeepResearchPanel';
 import {ExploreView} from './components/ExploreView';
+import {MediaConstraintConflictNotice} from './components/MediaConstraintConflictNotice';
 import {LibraryView, libraryItemToDiscovered} from './components/LibraryView';
 import {OptionalFiltersDrawer} from './components/OptionalFiltersDrawer';
 import {ResultCard} from './components/ResultCard';
@@ -542,8 +543,11 @@ export default function App() {
                       </div>
                     )}
 
-                    {discoveryResponse.editorialNote && (
+                    {discoveryResponse.editorialNote && !discoveryResponse.mediaConstraintConflict && (
                       <p className="text-sm text-[#F3F1EC]">{discoveryResponse.editorialNote}</p>
+                    )}
+                    {discoveryResponse.mediaConstraintConflict && (
+                      <MediaConstraintConflictNotice conflict={discoveryResponse.mediaConstraintConflict} />
                     )}
 
                     {discoveryResponse.similarityProfile && (
@@ -650,10 +654,15 @@ export default function App() {
 
                   {discoveryResultGroups.verified.length === 0 && discoveryResultGroups.discoveryLeads.length === 0 ? (
                     <div className="rounded-xl border border-white/10 bg-[#16181D] p-8 text-center space-y-2">
-                      <p className="text-sm text-[#F3F1EC]">No candidates matched your active filters.</p>
+                      <p className="text-sm text-[#F3F1EC]">
+                        {discoveryResponse.mediaConstraintConflict
+                          ? 'No search was run because the category constraints conflict.'
+                          : 'No candidates matched your active filters.'}
+                      </p>
                       <p className="text-xs text-[#9C9890]">
-                        Try loosening runtime, country, or exclusion constraints—or run Deep Research to search more
-                        broadly.
+                        {discoveryResponse.mediaConstraintConflict
+                          ? 'Resolve the category conflict above, then submit the request again.'
+                          : 'Try loosening runtime, country, or exclusion constraints—or run Deep Research to search more broadly.'}
                       </p>
                     </div>
                   ) : (

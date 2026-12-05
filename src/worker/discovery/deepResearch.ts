@@ -44,7 +44,7 @@ import {
   loadWorkspaceDiscoveryContext,
   sumMatchScoreBreakdown,
 } from './contextBuilder';
-import {inferRequestedCategoryFromQuery} from './similarityEngine';
+import {resolveMediaConstraint} from './similarityEngine';
 
 const STAGE_LABELS: Record<number, string> = {
   0: 'Understanding request',
@@ -177,6 +177,7 @@ export async function getResearchSessionView(
     stageLabel: session.stage_label,
     query: session.query,
     category: session.category,
+    mediaConstraintConflict: resolveMediaConstraint(session.query, session.category).conflict,
     customCategoryDetail: session.custom_category_detail,
     interpretedIntent: safeJsonParse<InterpretedIntent | null>(session.interpreted_intent_json, null),
     searchPlan: safeJsonParse<ResearchSessionView['searchPlan']>(session.search_plan_json, null),
@@ -196,28 +197,33 @@ export async function startDeepResearch(
   workspaceId: string,
   payload: {query: string; filters: DiscoveryFilters; overrides?: TemporaryOverrides},
 ): Promise<ResearchSessionView> {
-  const inferredCategory = inferRequestedCategoryFromQuery(payload.query, payload.filters.category);
-  const filters =
-    inferredCategory === payload.filters.category
+  const mediaConstraint = resolveMediaConstraint(payload.query, payload.filters.category);
+  const filters = mediaConstraint.conflict
+    ? payload.filters
+    : mediaConstraint.category === payload.filters.category
       ? payload.filters
-      : {...payload.filters, category: inferredCategory};
+      : {...payload.filters, category: mediaConstraint.category};
   const sessionId = crypto.randomUUID();
   const now = new Date().toISOString();
+  const status = mediaConstraint.conflict ? 'failed' : 'in_progress';
+  const errorMessage = mediaConstraint.conflict?.message || null;
 
   await env.DB.prepare(
     `INSERT INTO research_sessions
-     (id, workspace_id, status, current_stage, stage_label, query, category, custom_category_detail, filters_json, overrides_json, subrequests_used, created_at, updated_at)
-     VALUES (?, ?, 'in_progress', 0, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+     (id, workspace_id, status, current_stage, stage_label, query, category, custom_category_detail, filters_json, overrides_json, error_message, subrequests_used, created_at, updated_at)
+     VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
   )
     .bind(
       sessionId,
       workspaceId,
+      status,
       STAGE_LABELS[0],
       payload.query.trim(),
       filters.category,
       filters.customCategoryDetail || null,
       JSON.stringify(filters),
       JSON.stringify(payload.overrides || {}),
+      errorMessage,
       now,
       now,
     )
@@ -670,7 +676,8 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         checkCandidateExcluded(rawLike, ctx, filters, intent.avoid) ||
         (!val.valid ? val.reason || 'Failed candidate validation' : null) ||
         categoryFail;
-      const isVerified = isCrediblyVerifiedBySources(sources) && Boolean((c.description || '').length >= 20);
+      const isVerified =
+        isCrediblyVerifiedBySources(c.title, c.category, sources) && Boolean((c.description || '').length >= 20);
       if (exclusionReason) {
         excludedCount += 1;
       } else if (isVerified) {
@@ -767,7 +774,13 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
 
     const evidenceIntent = deterministicInterpretPrompt(row.query, row.category, filters, overrides);
     const deterministic = deterministicScoreAndFormat(pool, row.query, evidenceIntent, ctx, filters, 'obscurity', 10);
-    const trustedCatalogCount = pool.filter((candidate) => isCrediblyVerifiedBySources(candidate.sources)).length;
+    const trustedCatalogCount = pool.filter((candidate) =>
+      isCrediblyVerifiedBySources(
+        candidate.title,
+        classifyMediaType(candidate.title, candidate.description, candidate.categoryHint),
+        candidate.sources,
+      ),
+    ).length;
     const poolLeadCount = pool.length - trustedCatalogCount;
     let finalResults: DiscoveredTitle[] = deterministic;
     let executiveSummary =
@@ -858,7 +871,11 @@ Candidates: ${JSON.stringify(compact)}`,
           }
           seen.add(item.index);
           const raw = rankPool[item.index];
-          const candidateVerified = isCrediblyVerifiedBySources(raw.sources);
+          const candidateVerified = isCrediblyVerifiedBySources(
+            raw.title,
+            classifyMediaType(raw.title, raw.description, raw.categoryHint),
+            raw.sources,
+          );
           const detBreak = computeEvidenceScore(raw, row.query, evidenceIntent, ctx, filters, 'obscurity');
 
           const breakdown = constrainModelScoresToEvidence(
