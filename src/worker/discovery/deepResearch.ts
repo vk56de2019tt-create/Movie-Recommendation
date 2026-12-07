@@ -28,11 +28,14 @@ import {
   searchWikipedia,
 } from '../sources/catalogSources';
 import {
+  classifyCandidateKind,
   classifyMediaType,
   isCrediblyVerifiedBySources,
   matchesRequestedCategory,
   validateWatchableCandidate,
 } from '../sources/candidateValidator';
+import {computeVerificationFields} from '../../shared/discoveryResults';
+import {REELMARK_RUBRIC_VERSION, buildDeepResearchRankingSystemPrompt} from './rubric';
 import {asStringArray} from '../../shared/coerce';
 import {mergeRawCandidates, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
@@ -925,7 +928,14 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         title: c.title,
         year: c.year,
         category: classifyMediaType(c.title, c.description, c.categoryHint),
+        candidateKind: classifyCandidateKind(c),
+        country: c.country,
+        language: c.language,
         creators: c.creators,
+        format: c.format,
+        genres: c.genres.slice(0, 6),
+        themes: c.themes.slice(0, 6),
+        moods: c.moods.slice(0, 6),
         sources: c.sources.map((s) => s.source),
         description: c.description.slice(0, 1500),
       }));
@@ -938,30 +948,12 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
           narrativeSimilarity?: number;
           characterSimilarity?: number;
           moodAtmosphere?: number;
+          superficialOnly?: boolean;
+          uncertaintyNote?: string;
         }>;
+        noFitReason?: string;
       }>(
-        `You are Reelmark's Deep Research lead analyst. Compare only the candidate records below and rank the best matches.
-Some records may be unverified discovery leads. Prefer candidates with independently verified source evidence, but never describe a lead as verified or invent corroboration.
-NEVER invent titles, years, facts, or URLs not grounded in the candidate descriptions.
-Score each dimension honestly based ONLY on evidence in the candidate record:
-- premiseSimilarity (0..25)
-- genreAlignment (0..20)
-- narrativeSimilarity (0..20)
-- characterSimilarity (0..15)
-- moodAtmosphere (0..15)
-Return ONLY valid JSON:
-{
-  "ranked": [
-    {
-      "index": number,
-      "premiseSimilarity": number,
-      "genreAlignment": number,
-      "narrativeSimilarity": number,
-      "characterSimilarity": number,
-      "moodAtmosphere": number
-    }
-  ]
-}`,
+        buildDeepResearchRankingSystemPrompt(),
         `User Query: ${row.query}
 Category: ${row.category}${row.custom_category_detail ? ` (${row.custom_category_detail})` : ''}
 Interpreted Intent: ${JSON.stringify(intent)}
@@ -977,7 +969,7 @@ Candidates: ${JSON.stringify(compact)}`,
       if (nimRes.statusCategory) {
         nimStatusCategory = nimRes.statusCategory;
       }
-      nimRoleAttempts.push({
+      const attemptEntry: NimRoleAttemptDiagnostic = {
         role: 'deep_research',
         primaryModel: nimRes.primaryModel || researchNim.modelName,
         modelUsed: nimRes.modelUsed,
@@ -985,17 +977,26 @@ Candidates: ${JSON.stringify(compact)}`,
         statusCategory: nimRes.statusCategory || (nimRes.ok ? 'ok' : 'invalid_response'),
         latencyMs: nimRes.latencyMs,
         attemptCount: nimRes.attemptCount ?? 1,
-        ok: Boolean(nimRes.ok && nimRes.data?.ranked?.length),
-      });
+        ok: nimRes.ok,
+      };
+      nimRoleAttempts.push(attemptEntry);
 
       if (nimRes.ok && nimRes.data?.ranked?.length) {
         const seen = new Set<number>();
+        let validIndexCount = 0;
         const nimRankedWithConstraintStatus: Array<{item: DiscoveredTitle; unverifiedCount: number}> = [];
         for (const item of nimRes.data.ranked) {
-          if (typeof item.index !== 'number' || item.index < 0 || item.index >= compact.length || seen.has(item.index)) {
+          if (
+            typeof item.index !== 'number' ||
+            !Number.isInteger(item.index) ||
+            item.index < 0 ||
+            item.index >= compact.length ||
+            seen.has(item.index)
+          ) {
             continue;
           }
           seen.add(item.index);
+          validIndexCount += 1;
           const raw = rankPool[item.index];
           const classified = classifyMediaType(raw.title, raw.description, raw.categoryHint);
           const constraintAssessment = assessHardConstraints(raw, hardConstraints);
@@ -1019,9 +1020,10 @@ Candidates: ${JSON.stringify(compact)}`,
 
           const unverified = constraintAssessment.unverified;
           const caveats = unverified.map((cItem) => `${cItem} not confirmed in retrieved metadata; hard constraint remains unverified.`);
+          const uncertaintyNote = typeof item.uncertaintyNote === 'string' && item.uncertaintyNote.trim() ? [item.uncertaintyNote.trim()] : [];
           const rationale = [evidenceRationale(breakdown), ...caveats].join(' ');
-          const fitFactors = [...evidenceFitFactors(breakdown), ...caveats];
-          const constraintVerified = unverified.length === 0;
+          const fitFactors = [...evidenceFitFactors(breakdown), ...caveats, ...uncertaintyNote];
+          const verification = computeVerificationFields(candidateVerified, unverified);
 
           nimRankedWithConstraintStatus.push({
             unverifiedCount: unverified.length,
@@ -1029,6 +1031,7 @@ Candidates: ${JSON.stringify(compact)}`,
               itemKey: raw.normalizedKey,
               title: raw.title,
               category: classified,
+              candidateKind: classifyCandidateKind(raw),
               year: raw.year ?? null,
               runtimeMinutes: raw.runtimeMinutes ?? null,
               country: raw.country ?? null,
@@ -1047,7 +1050,7 @@ Candidates: ${JSON.stringify(compact)}`,
               matchScore: rawScore,
               confidence,
               scoreBreakdown: breakdown,
-              verifiedBySources: constraintVerified && candidateVerified,
+              ...verification,
             },
           });
         }
@@ -1069,13 +1072,29 @@ Candidates: ${JSON.stringify(compact)}`,
             fallbackReason =
               fallbackReason || 'Request interpretation used the deterministic fallback before NIM ranking.';
           }
-        } else {
-          fallbackReason = 'NIM returned no valid candidate picks.';
+        } else if (validIndexCount === 0) {
+          nimStatusCategory = 'invalid_response';
+          attemptEntry.ok = false;
+          attemptEntry.statusCategory = 'invalid_response';
+          fallbackReason = 'NIM ranking returned only invalid or duplicate candidate indices.';
           nimErrorType = 'invalid_response';
+        } else {
+          nimStatusCategory = 'valid_model_response_all_candidates_rejected_by_evidence_gate';
+          attemptEntry.ok = true;
+          attemptEntry.statusCategory = 'valid_model_response_all_candidates_rejected_by_evidence_gate';
+          fallbackReason =
+            'NIM returned valid candidate picks, all of which failed Reelmark deterministic evidence or constraint thresholds.';
         }
-      } else {
+      } else if (!nimRes.ok) {
         fallbackReason = nimRes.errorMessage || 'NIM synthesis failed; deterministic scoring applied.';
         nimErrorType = nimRes.errorType || 'invalid_response';
+      } else {
+        nimStatusCategory = 'zero_results';
+        attemptEntry.ok = true;
+        attemptEntry.statusCategory = 'zero_results';
+        fallbackReason =
+          (typeof nimRes.data?.noFitReason === 'string' && nimRes.data.noFitReason.trim()) ||
+          'NVIDIA NIM returned a valid empty ranking: no candidate met its evidence bar.';
       }
     }
 
@@ -1119,6 +1138,7 @@ Candidates: ${JSON.stringify(compact)}`,
       toolsInvoked: [],
       stageTimingsMs,
       nimRoleAttempts,
+      rubricVersion: REELMARK_RUBRIC_VERSION,
     };
 
     const synthesis = {

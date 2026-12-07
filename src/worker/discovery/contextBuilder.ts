@@ -7,7 +7,13 @@ import type {
   MatchScoreBreakdown,
   TemporaryOverrides,
 } from '../../shared/types';
-import {isCrediblyVerifiedBySources, validateWatchableCandidate} from '../sources/candidateValidator';
+import {computeVerificationFields} from '../../shared/discoveryResults';
+import {normalizeTitleForMatch, titlesMatchEquivalently} from '../../shared/textNormalization';
+import {
+  classifyCandidateKind,
+  isCrediblyVerifiedBySources,
+  validateWatchableCandidate,
+} from '../sources/candidateValidator';
 import type {RawCandidate} from '../sources/types';
 
 export interface WorkspaceDiscoveryContext {
@@ -223,7 +229,7 @@ function filterYearLimits(releasePeriod: DiscoveryFilters['releasePeriod']): {mi
 
 function inferCountryFromQuery(lower: string): string | undefined {
   const rules: Array<[RegExp, string]> = [
-    [/\b(?:british|britain|great\s+britain|uk|u\.k\.|united\s+kingdom|england|english\s+(?:film|movie|series|drama|comedy|mystery|thriller|show))\b/i, 'United Kingdom'],
+    [/\b(?:british|britain|great\s+britain|uk|u\.k\.|united\s+kingdom|england)\b/i, 'United Kingdom'],
     [/\b(?:japanese|japan)\b/i, 'Japan'],
     [/\b(?:french|france)\b/i, 'France'],
     [/\b(?:korean|south\s+korea)\b/i, 'South Korea'],
@@ -248,7 +254,7 @@ function inferCountryFromQuery(lower: string): string | undefined {
 
 function inferLanguageFromQuery(lower: string): string | undefined {
   const rules: Array<[RegExp, string]> = [
-    [/\benglish[- ]language\b|\bin\s+english\b|\benglish\s+spoken\b/i, 'English'],
+    [/\benglish[- ]language\b|\bin\s+english\b|\benglish\s+spoken\b|\benglish\s+(?:film|movie|series|drama|comedy|mystery|thriller|show)s?\b/i, 'English'],
     [/\bjapanese[- ]language\b|\bin\s+japanese\b|\bjapanese\s+spoken\b/i, 'Japanese'],
     [/\bfrench[- ]language\b|\bin\s+french\b|\bfrench\s+spoken\b/i, 'French'],
     [/\bkorean[- ]language\b|\bin\s+korean\b|\bkorean\s+spoken\b/i, 'Korean'],
@@ -606,16 +612,15 @@ export function checkCandidateExcluded(
   }
 
   for (const anchor of anchorExclusions) {
-    const clean = anchor.trim().toLowerCase();
-    if (clean.length < 3) continue;
-    // Match the reference itself, including disambiguated forms like
-    // "The Office (British TV series)" for the anchor "The Office".
-    const normalizedTitle = titleLower.replace(/[^a-z0-9]+/g, ' ').trim();
-    const normalizedAnchor = clean.replace(/[^a-z0-9]+/g, ' ').trim();
-    if (normalizedTitle === normalizedAnchor) {
+    const normalizedAnchor = normalizeTitleForMatch(anchor);
+    if (normalizedAnchor.length < 3) continue;
+    // Match the reference itself across Unicode apostrophes/dashes and disambiguated forms
+    // such as "The Office (British TV series)" or "Pan’s Labyrinth".
+    if (titlesMatchEquivalently(candidate.title, anchor)) {
       return `Anchor title (${anchor})`;
     }
-    if (new RegExp(`^${normalizedAnchor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|:|-|\\(|$)`).test(normalizedTitle)) {
+    const normalizedTitle = normalizeTitleForMatch(candidate.title);
+    if (new RegExp(`^${normalizedAnchor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`).test(normalizedTitle)) {
       return `Anchor title (${anchor})`;
     }
   }
@@ -1502,14 +1507,7 @@ export function deduplicateDiscoveredTitles(results: DiscoveredTitle[]): Discove
   const seen = new Set<string>();
   const out: DiscoveredTitle[] = [];
   for (const item of results) {
-    const normalized = item.title
-      .toLowerCase()
-      .replace(
-        /\s*\((?:(?:american|british|canadian|australian|japanese|korean|south\s+korean|french|german|italian|spanish|indian|irish|danish|swedish|norwegian|mexican|brazilian|chinese)\s+)?(?:film|movie|tv series|television series|miniseries|web series|animated series|anime|documentary|short film|\d{4}[^)]*)\)\s*$/i,
-        '',
-      )
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim();
+    const normalized = normalizeTitleForMatch(item.title);
     if (!normalized || seen.has(normalized)) continue;
     seen.add(normalized);
     out.push(item);
@@ -1571,7 +1569,14 @@ export function deterministicScoreAndFormat(
     const unverified = constraintAssessment.unverified;
     const caveats = unverified.map((item) => `${item} not confirmed in retrieved metadata; hard constraint remains unverified.`);
     const rationale = [evidenceRationale(breakdown), ...caveats].join(' ');
-    const constraintVerified = unverified.length === 0;
+    const verification = computeVerificationFields(
+      isCrediblyVerifiedBySources(
+        normalizedCandidate.title,
+        normalizedCandidate.categoryHint,
+        normalizedCandidate.sources,
+      ),
+      unverified,
+    );
 
     const obscurityLabel: DiscoveredTitle['obscurityLabel'] =
       normalizedCandidate.popularityHint === 'mainstream'
@@ -1588,6 +1593,7 @@ export function deterministicScoreAndFormat(
         itemKey: normalizedCandidate.normalizedKey,
         title: normalizedCandidate.title,
         category: normalizedCandidate.categoryHint,
+        candidateKind: classifyCandidateKind(normalizedCandidate),
         year: normalizedCandidate.year ?? null,
         runtimeMinutes: normalizedCandidate.runtimeMinutes ?? null,
         country: normalizedCandidate.country ?? null,
@@ -1607,13 +1613,7 @@ export function deterministicScoreAndFormat(
         matchScore: total,
         confidence: breakdown.confidence,
         scoreBreakdown: breakdown,
-        verifiedBySources:
-          constraintVerified &&
-          isCrediblyVerifiedBySources(
-            normalizedCandidate.title,
-            normalizedCandidate.categoryHint,
-            normalizedCandidate.sources,
-          ),
+        ...verification,
       },
     });
   }

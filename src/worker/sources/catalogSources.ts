@@ -11,6 +11,7 @@ import {
 } from './types';
 
 import {classifyMediaType} from './candidateValidator';
+import {recordProviderOutcome, shouldSkipProvider} from './providerHealth';
 
 // Provider-specific timeouts: slow or strict endpoints get their own budget instead
 // of the shared default, so one sluggish catalog cannot starve the rest of a request.
@@ -19,11 +20,29 @@ const PROVIDER_TIMEOUTS = {
   wikipediaSummary: 8000,
   wikidata: 9000,
   tvmaze: 8000,
-  jikan: 2500,
+  jikan: 4000,
   internetArchive: 9000,
   tmdb: 7000,
   youtube: 7000,
 } as const;
+
+function catalogCooldownSkipped(
+  provider: string,
+  category: 'structured_catalog' | 'optional_api',
+  cooldownRemainingMs: number,
+): {candidates: RawCandidate[]; status: SourceProviderStatus} {
+  return {
+    candidates: [],
+    status: {
+      provider,
+      category,
+      status: 'not_run',
+      statusCategory: 'not_run',
+      resultCount: 0,
+      detail: `${provider} paused during ${Math.ceil(cooldownRemainingMs / 1000)}s health cooldown.`,
+    },
+  };
+}
 
 function catalogErrorStatus(
   provider: string,
@@ -65,6 +84,10 @@ export async function searchWikipedia(
   budget: RequestBudget,
   limit = 7,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const health = shouldSkipProvider('Wikipedia');
+  if (health.skip) {
+    return catalogCooldownSkipped('Wikipedia', 'structured_catalog', health.cooldownRemainingMs);
+  }
   const cacheKey = `cache:wiki:v4:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
@@ -97,9 +120,11 @@ export async function searchWikipedia(
   const resp = await budget.runFetch(url, {}, PROVIDER_TIMEOUTS.wikipedia);
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
+    const errStatus = catalogErrorStatus('Wikipedia', 'structured_catalog', resp, latencyMs, env);
+    recordProviderOutcome('Wikipedia', errStatus.statusCategory);
     return {
       candidates: [],
-      status: catalogErrorStatus('Wikipedia', 'structured_catalog', resp, latencyMs, env),
+      status: errStatus,
     };
   }
 
@@ -150,20 +175,23 @@ export async function searchWikipedia(
         };
       });
 
+    const outStatus: SourceProviderStatus = {
+      provider: 'Wikipedia',
+      category: 'structured_catalog',
+      status: candidates.length ? 'ok' : 'empty',
+      statusCategory: candidates.length ? 'ok' : 'zero_results',
+      resultCount: candidates.length,
+      httpStatus: resp.status,
+      latencyMs,
+    };
+    recordProviderOutcome('Wikipedia', outStatus.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
     return {
       candidates,
-      status: {
-        provider: 'Wikipedia',
-        category: 'structured_catalog',
-        status: candidates.length ? 'ok' : 'empty',
-        statusCategory: candidates.length ? 'ok' : 'zero_results',
-        resultCount: candidates.length,
-        httpStatus: resp.status,
-        latencyMs,
-      },
+      status: outStatus,
     };
   } catch {
+    recordProviderOutcome('Wikipedia', 'invalid_response');
     return {
       candidates: [],
       status: {
@@ -225,6 +253,10 @@ export async function searchWikidata(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const health = shouldSkipProvider('Wikidata');
+  if (health.skip) {
+    return catalogCooldownSkipped('Wikidata', 'structured_catalog', health.cooldownRemainingMs);
+  }
   const cacheKey = `cache:wd:v2:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
@@ -257,9 +289,11 @@ export async function searchWikidata(
   const resp = await budget.runFetch(url, {}, PROVIDER_TIMEOUTS.wikidata);
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
+    const errStatus = catalogErrorStatus('Wikidata', 'structured_catalog', resp, latencyMs, env);
+    recordProviderOutcome('Wikidata', errStatus.statusCategory);
     return {
       candidates: [],
-      status: catalogErrorStatus('Wikidata', 'structured_catalog', resp, latencyMs, env),
+      status: errStatus,
     };
   }
 
@@ -296,20 +330,23 @@ export async function searchWikidata(
       };
     });
 
+    const outStatus: SourceProviderStatus = {
+      provider: 'Wikidata',
+      category: 'structured_catalog',
+      status: candidates.length ? 'ok' : 'empty',
+      statusCategory: candidates.length ? 'ok' : 'zero_results',
+      resultCount: candidates.length,
+      httpStatus: resp.status,
+      latencyMs,
+    };
+    recordProviderOutcome('Wikidata', outStatus.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
     return {
       candidates,
-      status: {
-        provider: 'Wikidata',
-        category: 'structured_catalog',
-        status: candidates.length ? 'ok' : 'empty',
-        statusCategory: candidates.length ? 'ok' : 'zero_results',
-        resultCount: candidates.length,
-        httpStatus: resp.status,
-        latencyMs,
-      },
+      status: outStatus,
     };
   } catch {
+    recordProviderOutcome('Wikidata', 'invalid_response');
     return {
       candidates: [],
       status: {
@@ -331,6 +368,10 @@ export async function searchTVMaze(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const health = shouldSkipProvider('TVMaze');
+  if (health.skip) {
+    return catalogCooldownSkipped('TVMaze', 'structured_catalog', health.cooldownRemainingMs);
+  }
   const cacheKey = `cache:tvmaze:v2:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
@@ -362,9 +403,11 @@ export async function searchTVMaze(
   const resp = await budget.runFetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`, {}, PROVIDER_TIMEOUTS.tvmaze);
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
+    const errStatus = catalogErrorStatus('TVMaze', 'structured_catalog', resp, latencyMs, env);
+    recordProviderOutcome('TVMaze', errStatus.statusCategory);
     return {
       candidates: [],
-      status: catalogErrorStatus('TVMaze', 'structured_catalog', resp, latencyMs, env),
+      status: errStatus,
     };
   }
 
@@ -427,20 +470,23 @@ export async function searchTVMaze(
       };
     });
 
+    const outStatus: SourceProviderStatus = {
+      provider: 'TVMaze',
+      category: 'structured_catalog',
+      status: candidates.length ? 'ok' : 'empty',
+      statusCategory: candidates.length ? 'ok' : 'zero_results',
+      resultCount: candidates.length,
+      httpStatus: resp.status,
+      latencyMs,
+    };
+    recordProviderOutcome('TVMaze', outStatus.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
     return {
       candidates,
-      status: {
-        provider: 'TVMaze',
-        category: 'structured_catalog',
-        status: candidates.length ? 'ok' : 'empty',
-        statusCategory: candidates.length ? 'ok' : 'zero_results',
-        resultCount: candidates.length,
-        httpStatus: resp.status,
-        latencyMs,
-      },
+      status: outStatus,
     };
   } catch {
+    recordProviderOutcome('TVMaze', 'invalid_response');
     return {
       candidates: [],
       status: {
@@ -462,6 +508,10 @@ export async function searchJikan(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const health = shouldSkipProvider('Jikan (MAL)');
+  if (health.skip) {
+    return catalogCooldownSkipped('Jikan (MAL)', 'structured_catalog', health.cooldownRemainingMs);
+  }
   const cacheKey = `cache:jikan:v2:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
@@ -497,9 +547,11 @@ export async function searchJikan(
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
+    const errStatus = catalogErrorStatus('Jikan (MAL)', 'structured_catalog', resp, latencyMs, env);
+    recordProviderOutcome('Jikan (MAL)', errStatus.statusCategory);
     return {
       candidates: [],
-      status: catalogErrorStatus('Jikan (MAL)', 'structured_catalog', resp, latencyMs, env),
+      status: errStatus,
     };
   }
 
@@ -558,20 +610,23 @@ export async function searchJikan(
       };
     });
 
+    const outStatus: SourceProviderStatus = {
+      provider: 'Jikan (MAL)',
+      category: 'structured_catalog',
+      status: candidates.length ? 'ok' : 'empty',
+      statusCategory: candidates.length ? 'ok' : 'zero_results',
+      resultCount: candidates.length,
+      httpStatus: resp.status,
+      latencyMs,
+    };
+    recordProviderOutcome('Jikan (MAL)', outStatus.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
     return {
       candidates,
-      status: {
-        provider: 'Jikan (MAL)',
-        category: 'structured_catalog',
-        status: candidates.length ? 'ok' : 'empty',
-        statusCategory: candidates.length ? 'ok' : 'zero_results',
-        resultCount: candidates.length,
-        httpStatus: resp.status,
-        latencyMs,
-      },
+      status: outStatus,
     };
   } catch {
+    recordProviderOutcome('Jikan (MAL)', 'invalid_response');
     return {
       candidates: [],
       status: {
@@ -594,6 +649,10 @@ export async function searchInternetArchive(
   budget: RequestBudget,
   limit = 6,
 ): Promise<{candidates: RawCandidate[]; status: SourceProviderStatus}> {
+  const health = shouldSkipProvider('Internet Archive');
+  if (health.skip) {
+    return catalogCooldownSkipped('Internet Archive', 'structured_catalog', health.cooldownRemainingMs);
+  }
   const cacheKey = `cache:ia:v2:${await sha256Hex(`${query}|${limit}`)}`;
   const cached = await kvGetJson<RawCandidate[]>(env.CACHE_KV, cacheKey);
   if (cached) {
@@ -630,9 +689,11 @@ export async function searchInternetArchive(
   const resp = await budget.runFetch(url, {}, PROVIDER_TIMEOUTS.internetArchive);
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
+    const errStatus = catalogErrorStatus('Internet Archive', 'structured_catalog', resp, latencyMs, env);
+    recordProviderOutcome('Internet Archive', errStatus.statusCategory);
     return {
       candidates: [],
-      status: catalogErrorStatus('Internet Archive', 'structured_catalog', resp, latencyMs, env),
+      status: errStatus,
     };
   }
 
@@ -686,20 +747,23 @@ export async function searchInternetArchive(
         };
       });
 
+    const outStatus: SourceProviderStatus = {
+      provider: 'Internet Archive',
+      category: 'structured_catalog',
+      status: candidates.length ? 'ok' : 'empty',
+      statusCategory: candidates.length ? 'ok' : 'zero_results',
+      resultCount: candidates.length,
+      httpStatus: resp.status,
+      latencyMs,
+    };
+    recordProviderOutcome('Internet Archive', outStatus.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, candidates, 1800);
     return {
       candidates,
-      status: {
-        provider: 'Internet Archive',
-        category: 'structured_catalog',
-        status: candidates.length ? 'ok' : 'empty',
-        statusCategory: candidates.length ? 'ok' : 'zero_results',
-        resultCount: candidates.length,
-        httpStatus: resp.status,
-        latencyMs,
-      },
+      status: outStatus,
     };
   } catch {
+    recordProviderOutcome('Internet Archive', 'invalid_response');
     return {
       candidates: [],
       status: {
@@ -731,8 +795,13 @@ export async function searchOptionalTmdb(
         status: 'unconfigured',
         statusCategory: 'unconfigured',
         resultCount: 0,
+        detail: 'TMDB_API_KEY not configured; optional enrichment disabled.',
       },
     };
+  }
+  const health = shouldSkipProvider('TMDB (Optional)');
+  if (health.skip) {
+    return catalogCooldownSkipped('TMDB (Optional)', 'optional_api', health.cooldownRemainingMs);
   }
   if (!budget.canSpend(1)) {
     return {
@@ -755,9 +824,11 @@ export async function searchOptionalTmdb(
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
+    const errStatus = catalogErrorStatus('TMDB (Optional)', 'optional_api', resp, latencyMs, env);
+    recordProviderOutcome('TMDB (Optional)', errStatus.statusCategory);
     return {
       candidates: [],
-      status: catalogErrorStatus('TMDB (Optional)', 'optional_api', resp, latencyMs, env),
+      status: errStatus,
     };
   }
 
@@ -805,19 +876,22 @@ export async function searchOptionalTmdb(
         ],
       };
     });
+    const outStatus: SourceProviderStatus = {
+      provider: 'TMDB (Optional)',
+      category: 'optional_api',
+      status: candidates.length ? 'ok' : 'empty',
+      statusCategory: candidates.length ? 'ok' : 'zero_results',
+      resultCount: candidates.length,
+      httpStatus: resp.status,
+      latencyMs,
+    };
+    recordProviderOutcome('TMDB (Optional)', outStatus.statusCategory);
     return {
       candidates,
-      status: {
-        provider: 'TMDB (Optional)',
-        category: 'optional_api',
-        status: candidates.length ? 'ok' : 'empty',
-        statusCategory: candidates.length ? 'ok' : 'zero_results',
-        resultCount: candidates.length,
-        httpStatus: resp.status,
-        latencyMs,
-      },
+      status: outStatus,
     };
   } catch {
+    recordProviderOutcome('TMDB (Optional)', 'invalid_response');
     return {
       candidates: [],
       status: {
@@ -849,8 +923,13 @@ export async function searchOptionalYouTube(
         status: 'unconfigured',
         statusCategory: 'unconfigured',
         resultCount: 0,
+        detail: 'YOUTUBE_API_KEY not configured; optional creator search disabled.',
       },
     };
+  }
+  const health = shouldSkipProvider('YouTube Data API (Optional)');
+  if (health.skip) {
+    return catalogCooldownSkipped('YouTube Data API (Optional)', 'optional_api', health.cooldownRemainingMs);
   }
   if (!budget.canSpend(1)) {
     return {
@@ -873,9 +952,11 @@ export async function searchOptionalYouTube(
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
+    const errStatus = catalogErrorStatus('YouTube Data API (Optional)', 'optional_api', resp, latencyMs, env);
+    recordProviderOutcome('YouTube Data API (Optional)', errStatus.statusCategory);
     return {
       candidates: [],
-      status: catalogErrorStatus('YouTube Data API (Optional)', 'optional_api', resp, latencyMs, env),
+      status: errStatus,
     };
   }
 
@@ -922,19 +1003,22 @@ export async function searchOptionalYouTube(
           ],
         };
       });
+    const outStatus: SourceProviderStatus = {
+      provider: 'YouTube Data API (Optional)',
+      category: 'optional_api',
+      status: candidates.length ? 'ok' : 'empty',
+      statusCategory: candidates.length ? 'ok' : 'zero_results',
+      resultCount: candidates.length,
+      httpStatus: resp.status,
+      latencyMs,
+    };
+    recordProviderOutcome('YouTube Data API (Optional)', outStatus.statusCategory);
     return {
       candidates,
-      status: {
-        provider: 'YouTube Data API (Optional)',
-        category: 'optional_api',
-        status: candidates.length ? 'ok' : 'empty',
-        statusCategory: candidates.length ? 'ok' : 'zero_results',
-        resultCount: candidates.length,
-        httpStatus: resp.status,
-        latencyMs,
-      },
+      status: outStatus,
     };
   } catch {
+    recordProviderOutcome('YouTube Data API (Optional)', 'invalid_response');
     return {
       candidates: [],
       status: {

@@ -476,3 +476,57 @@ Zero automated failures across all 125 vague/typo queries (see Noise Audit above
 5. **Provision Optional Catalog Keys & Prune Hanging Web Indices (`src/worker/sources/webSearchAdapter.ts`):**
    - Configure `TMDB_API_KEY` (unblocks movie year/runtime/country verification and fixes `Shutter Island`, `The Prestige`, `Memento`, `The Lighthouse`, and `multi_constraint`), plus `YOUTUBE_API_KEY` for `youtube_videos` (`MCF009/093/096/097`).
    - Disable or short-circuit `DuckDuckGo` when consecutive timeouts exceed threshold (saves ~2.5s+ on `providerFetch`).
+
+---
+
+## Addendum — Post-Audit Engineering & AI Intelligence Experiment (2026-12-07)
+
+*Note: All numbers in Parts 1–4 above reflect the original unedited historical `after-120` / `full-1200` runs archived in [`hydrogen-review.zip`](./hydrogen-review.zip). No archived JSONL file was overwritten, and no 1,200-query live rerun was executed.*
+
+### A. AI Prompt & Role Audit Findings
+Inspected all system/role prompts and orchestration stages in `src/worker/discovery/similarityEngine.ts`, `src/worker/discovery/modes.ts`, `src/worker/discovery/contextBuilder.ts`, `src/worker/discovery/deepResearch.ts`, and `src/worker/nim.ts`:
+- **Similarity vs. Mode Ranking Split:** Similarity profile generation accurately requests story mechanics and character dynamics, yet candidate compression (`formatCandidateForModel`) previously omitted richer premise/character/tone signals and ranking prompts under-enforced anti-superficial-match discipline, allowing shared genres or single keywords to drive high confidence.
+- **Multi-Reference Blending Gap:** Multi-reference prompts did not force explicit separation of *shared narrative DNA* vs. *unique-to-one-reference* traits or explicitly preserve cross-medium target constraints (e.g., TV shows in the spirit of two films).
+- **Evidence-Gate Mislabeling (`modes.ts` & `nim.ts`):** When NIM returned valid JSON picks whose deterministic evidence scores fell below threshold, `rankingStatusCategory` previously collapsed that outcome into `invalid_response` (`66` queries in `full-1200`), obscuring true technical failures (`18` total: `15` parse errors + `3` timeouts) vs. low-evidence candidate rejection (`114` total across `full-1200` including `48` previously unlabeled empties).
+- **Uncertainty Expression:** Added explicit low-evidence / uncertainty reporting so models never invent metadata, runtime, or catalog verification claims when snippets lack direct evidence.
+
+### B. Versioned Recommendation Rubric (`src/worker/discovery/rubric.ts`, `2026-12-07.v1`)
+- Formalized strict priority hierarchy: (1) Premise similarity, (2) Narrative & story-structure similarity, (3) Character archetypes, motivations & relationships, (4) Tone & atmosphere, (5) Themes & ideas, (6) Genre compatibility (never sufficient alone), (7) Originality & diversity.
+- Enforces `SUPERFICIAL_MATCH_SCORE_CAP = 28` for genre/setting/keyword-only matches without premise/character/tone evidence, multi-reference shared-DNA extraction vs. unique-trait separation (`buildMultiRefGuidance`), and explicit `similarityEngine.ts` + `modes.ts` + `deepResearch.ts` rubric integration.
+
+### C. Alternative NIM Model Investigation & A/B Framework (`scripts/ab-eval-models.mjs`)
+- Kept existing production defaults in `src/worker/nim.ts` unchanged (`nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` primary / `nvidia/nemotron-3.5-lightning-30b-a3b` fallback).
+- Built an A/B evaluation harness (`CANDIDATE_MODEL_MATRIX`) comparing control against `nvidia/nemotron-3.5-lightning-30b-a3b` (analysis/ranking latency), `qwen/qwen2.5-72b-instruct` (long-context semantic & deep-research reasoning), and `meta/llama-3.3-70b-instruct` (JSON schema & cross-medium comparison) on 6 fixed identical-pool trap cases (`AB01..AB06`: genre/keyword decoys, multi-reference shared DNA, cross-medium translation, modifier balancing) scored by an independent deterministic grader (`scoreAbPredictions`).
+- `--dry-run` verified cleanly (`historical_keyword_bias_baseline_fixture`: Top-2 precision `0.667`, superficial trap rate `0.333`, cap compliance `0.25`; `rubric_v1_target_fixture`: `1.000`, `0.000`, `1.000`). **Live NIM model-vs-model `--live` A/B results remain `N/A`** pending dedicated live benchmarking with `NVIDIA_NIM_API_KEY`.
+
+### D. Core Fixes Implemented & Verified (`npm test`: `67 / 67`)
+1. **Candidate Validation & Text Normalization (`src/shared/textNormalization.ts`, `src/worker/sources/candidateValidator.ts`):**
+   - Rejected social/forum embeds, listicles/numbered countdowns (including colon/hash-prefixed headlines), retail book/ISBN pages, fan wikis, `:: <Publisher>` B2B/trade press releases, video game guides/walkthroughs, and `"Watch ... Full ... Movie"` / `1080p` piracy/release bundles.
+   - Protected legitimate numeric titles (`1917`, `12 Angry Men`, `2001: A Space Odyssey`), creator categories, and valid web discovery leads; exempted domain compounds (`film editing`, `film history`, `film criticism`, `film theory`) from triggering `movies` conflicts when `youtube_videos` is selected (`MCF092`).
+2. **Similar-To Parsing & Multi-Reference Fixes (`src/worker/discovery/similarityEngine.ts`):**
+   - Added `in\s+the\s+spirit\s+of` to lead-in extraction, normalized Unicode curly quotes/apostrophes (`Pan’s Labyrinth` -> `Pan's Labyrinth`), stripped trailing punctuation/dashes, decoupled reference resolution from target-category overrides so cross-medium works resolve cleanly, and excluded canonical/alias references from final results.
+3. **Provider Resilience & Bounded Fan-Out (`src/worker/sources/providerHealth.ts`, `src/worker/sources/webSearchAdapter.ts`, `src/worker/sources/catalogSources.ts`):**
+   - Added circuit-breaker cooldowns for timed-out/rate-limited web providers, `AbortController`-bounded deadline fan-out canceling slow keyless endpoints while keeping clean leads, raised Jikan timeout from `2500ms` to `4000ms`, and preserved strict `SERPER_API_KEY` last-resort behavior (`< 3` clean free leads).
+4. **Honest Split Verification & UI (`src/shared/discoveryResults.ts`, `src/shared/types.ts`, `src/components/ResultCard.tsx`, `src/components/DeepResearchPanel.tsx`):**
+   - Split `catalogVerified`, `constraintsVerified` (`boolean | null`), `unverifiedConstraints`, and four-state `verificationStatus` (`fully_verified`, `catalog_verified_unverified_constraints`, `constraints_verified_discovery_lead`, `unverified_discovery_lead`), reserving `verifiedBySources: true` exclusively for `catalogVerified`.
+5. **Oracle & Evaluator Overhaul (`tests/fixtures/benchmark-dataset-v2.json`, `tests/fixtures/human-judgments-v1.json`, `scripts/evaluate-recommender.mjs`):**
+   - Fixed false-conflict benchmark oracle `CA047` (`"documentaries only about chess"`, filter `movies` -> `expectConflict: false`, `allowedCategories: ["documentaries"]`).
+   - Built a 64-pair stratified human-judgment fixture (`human-judgments-v1.json`, `0–3` rubric) across all 9 category groups.
+   - Rebuilt `evaluate-recommender.mjs` with zero-network `--replay`, strict integrity vs. lexical vs. human-judged separation (`N/A` when unjudged or rank coverage `< k`), non-title junk detection, ECE/Brier calibration (`deterministic_match_score_is_not_a_calibrated_probability`), and distinct NIM evidence-gate vs. technical-failure taxonomy.
+
+### E. Offline Replay Summary on Archived Historical Runs
+| Metric | `after-120` (Historical v2 -> Revised Replay) | `full-1200` (Historical v2 -> Revised Replay) |
+|---|---|---|
+| Integrity Pass + Empty OK | `118/120` (`98.3%`) -> **`105/120` (`87.5%`)** | `1,091/1,200` (`90.9%`) -> **`1,001/1,200` (`83.4%`)** |
+| Grade Diffs (`v2->revised`) | `14` `pass->fail` (junk leakage), `1` `fail->pass` | `103` `pass->fail` (junk leakage), `13` `fail->pass` (incl. `CA047`) |
+| Suspicious Junk Leakage | `14` queries flagged | `103` queries flagged |
+| NIM Taxonomy | `101` valid picks, `9` evidence-gate rejected, `0` technical fail | `939` valid picks, `114` evidence-gate rejected, `18` technical fail (`15` parse, `3` timeout), `15` budget-skipped, `19` skipped-no-candidates, `21` valid-empty (`95` unlogged empty/fallback pre-refactor) |
+| Human-Judged Precision (`>= 2`) | `17/26` (`0.654`), `P@3=0.917` (4 full queries), `P@5=N/A` | `37/56` (`0.661`), `P@3=0.714` (7 full queries), `P@5=N/A` |
+| Calibration (on judged items) | `ECE=0.304`, `Brier=0.319` | `ECE=0.311`, `Brier=0.321` |
+
+### F. Verification Run After Final Code Edits
+- `npm run lint` (`tsc --noEmit`): passed (`0` errors).
+- `npm test`: `67 / 67` passed across `tests/{coercion,constraints,dataset,evaluator,nim,providers,similarity,validation}.test.ts`.
+- `npm run build` (`vite build`): succeeded (server & client bundles).
+- Targeted live localhost worker sanity check (`/api/discover` on restarted dev server): confirmed `CA047` returns chess documentaries cleanly (`conflict=false`), `MCF092` resolves `youtube_videos` (`conflict=false`), `CA080` blocks contradictory runtimes (`121m > 44m`, `0` provider calls), and `MRS013` returns `MINDHUNTER` (`fully_verified`) without repeating *True Detective*.
+

@@ -20857,7 +20857,15 @@
         "category": "movies"
       },
       "expect": {
-        "expectConflict": true
+        "expectConflict": false,
+        "allowedCategories": [
+          "documentaries"
+        ],
+        "terms": [
+          "chess",
+          "documentary"
+        ],
+        "strictHardConstraints": true
       }
     },
     {

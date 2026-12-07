@@ -139,3 +139,143 @@ test('NimClient handles 401 circuit breaker, 404 model fallback, 5xx retry, and 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Discovery pipeline distinguishes evidence-gate-rejected valid picks from empty picks and invalid JSON', async () => {
+  const {executeDiscoveryMode} = await import('../src/worker/discovery/modes.ts');
+  const {evaluateQuery} = await import('../scripts/evaluate-recommender.mjs');
+  const originalFetch = globalThis.fetch;
+
+  const unrelatedCandidate = {
+    normalizedKey: 'unrelated-film::2021',
+    title: 'Unrelated Film',
+    categoryHint: 'movies' as const,
+    year: 2021,
+    runtimeMinutes: 98,
+    country: 'Canada',
+    language: 'English',
+    creators: 'Director',
+    format: 'live_action' as const,
+    genres: ['Comedy'],
+    moods: [],
+    themes: [],
+    popularityHint: 'cult_indie' as const,
+    description: 'A lighthearted bakery competition in Toronto.',
+    sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Unrelated_Film', title: 'Unrelated Film', verified: true}],
+  };
+
+  let rankBody = JSON.stringify({
+    picks: [{index: 0, premiseSimilarity: 25, genreAlignment: 20, narrativeSimilarity: 20, characterSimilarity: 15, moodAtmosphere: 15}],
+  });
+
+  globalThis.fetch = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as {messages?: Array<{content?: string}>};
+    const prompt = body.messages?.[1]?.content || '';
+    if (prompt.startsWith('Mode:')) {
+      return new Response(
+        JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                moods: ['dread'],
+                genres: ['Horror'],
+                themes: ['submarine conspiracy'],
+                narrativeStyle: [],
+                characterArchetypes: [],
+                obscurityTarget: 'any',
+                avoid: [],
+                anchorTitles: [],
+                searchQueries: ['submarine horror'],
+              }),
+            },
+          }],
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    return new Response(
+      JSON.stringify({choices: [{message: {content: rankBody}}]}),
+      {status: 200, headers: {'Content-Type': 'application/json'}},
+    );
+  }) as typeof fetch;
+
+  const db = {
+    prepare: () => ({
+      bind() { return this; },
+      async all() { return {results: [], success: true, meta: {}}; },
+      async first() { return null; },
+      async run() { return {success: true, meta: {}}; },
+    }),
+  } as never;
+  const env = {
+    DB: db,
+    NVIDIA_NIM_API_KEY: 'test-key',
+    NVIDIA_NIM_MODEL: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    NVIDIA_NIM_BASE_URL: 'https://integrate.api.nvidia.com/v1',
+  } as never;
+  const emptyStatus = (provider: string) => ({
+    candidates: [],
+    status: {provider, category: 'structured_catalog' as const, status: 'empty' as const, statusCategory: 'zero_results' as const, resultCount: 0},
+  });
+  const unconfiguredStatus = (provider: string) => ({
+    candidates: [],
+    status: {provider, category: 'optional_api' as const, status: 'unconfigured' as const, statusCategory: 'unconfigured' as const, resultCount: 0},
+  });
+  const adapters = {
+    sources: {
+      searchWikipedia: async () => ({
+        candidates: [unrelatedCandidate],
+        status: {provider: 'Wikipedia', category: 'structured_catalog' as const, status: 'ok' as const, statusCategory: 'ok' as const, resultCount: 1},
+      }),
+      searchTVMaze: async () => emptyStatus('TVMaze'),
+      searchJikan: async () => emptyStatus('Jikan (MAL)'),
+      searchInternetArchive: async () => emptyStatus('Internet Archive'),
+      searchOptionalTmdb: async () => unconfiguredStatus('TMDB (Optional)'),
+      searchOptionalYouTube: async () => unconfiguredStatus('YouTube Data API (Optional)'),
+      searchWeb: async () => ({candidates: [], statuses: []}),
+      investigateWikipediaPage: async () => null,
+    },
+  };
+
+  try {
+    // 1) Valid index + zero evidence overlap -> valid_model_response_all_candidates_rejected_by_evidence_gate (NOT invalid_response!)
+    const evGateRes = await executeDiscoveryMode(
+      env,
+      'ws-ev',
+      {mode: 'quick_picks', query: 'bleak submarine conspiracy horror', filters: {category: 'movies'}},
+      adapters,
+    );
+    assert.equal(evGateRes.diagnostics?.rankingStatusCategory, 'valid_model_response_all_candidates_rejected_by_evidence_gate');
+    assert.equal(evGateRes.diagnostics?.nimRoleAttempts?.find((a) => a.role === 'ranking')?.ok, true);
+    const evalEvGate = evaluateQuery(
+      {id: 'E1', categoryGroup: 'plot_genre_taste', mode: 'quick_picks', query: 'bleak submarine conspiracy horror', filters: {category: 'movies'}, expect: {}},
+      {ok: true, status: 200, latencyMs: 100, data: evGateRes},
+      {nimConfigured: true},
+      90000,
+    );
+    assert.equal(evalEvGate.automatedIntegrity.nimTechnicalFailure, false);
+    assert.equal(evalEvGate.automatedIntegrity.evidenceGateRejectedAllCandidates, true);
+
+    // 2) Valid empty picks -> zero_results
+    rankBody = JSON.stringify({picks: [], noFitReason: 'None match submarine horror'});
+    const emptyRes = await executeDiscoveryMode(
+      env,
+      'ws-empty',
+      {mode: 'quick_picks', query: 'bleak submarine conspiracy horror', filters: {category: 'movies'}},
+      adapters,
+    );
+    assert.equal(emptyRes.diagnostics?.rankingStatusCategory, 'zero_results');
+
+    // 3) Out-of-range index -> invalid_response (actual technical failure)
+    rankBody = JSON.stringify({picks: [{index: 99, premiseSimilarity: 20}]});
+    const invalidIdxRes = await executeDiscoveryMode(
+      env,
+      'ws-bad',
+      {mode: 'quick_picks', query: 'bleak submarine conspiracy horror', filters: {category: 'movies'}},
+      adapters,
+    );
+    assert.equal(invalidIdxRes.diagnostics?.rankingStatusCategory, 'invalid_response');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

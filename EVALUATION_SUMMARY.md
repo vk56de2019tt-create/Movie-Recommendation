@@ -1,6 +1,8 @@
 # Reelmark Recommender — Automated Evaluation Summary
 
-**Date:** December 5, 2026
+> **Historical Note:** The `110`-query snapshot below documents the **December 5, 2026** pre-v2 evaluation run against commit `38409cd`. See the **Post-Audit Update (December 7, 2026)** section at the bottom for the subsequent `1,200`-query audit (`TEST_REPORT.md`), offline replay under the v3 evaluator, recommendation rubric (`2026-12-07.v1`), and `67/67` automated tests.
+
+**Historical Run Date:** December 5, 2026
 **Environment:** Cloudflare Worker (Vite dev), NVIDIA NIM configured (analysis: `nvidia/nemotron-3.5-lightning-30b-a3b`, ranking: `z-ai/glm-5.3-flash`), Serper configured and live (key held server-side in `.dev.vars`, never committed); TMDB/YouTube/Brave/Tavily/SearXNG unset. Free keyless providers (Wikipedia, Wikisource/MediaWiki, TVMaze, Jikan, Internet Archive, HN Algolia, DuckDuckGo, Reddit) are now the **primary** web-search path; keyed providers are only consulted when free results are insufficient (`not_run` status otherwise).
 **Queries executed:** 110 (30 specific, 25 similar-to, 25 casual, 25 edge cases, 5 explore presets)
 **Concurrency:** 3, batched 15/workspace
@@ -66,3 +68,13 @@ Raw per-query artifacts: `eval_results.json`, `eval_report.md` (regenerate with 
 - Configure TMDB (and optionally YouTube) keys to fix celebrity-name and filmography queries.
 - Raise TVMaze/Jikan timeouts or move to a queued job model for deep research.
 - Consider a cheaper ranking model or two-stage (Nemotron shortlist → GLM tie-break) to recover latency.
+
+---
+
+## Post-Audit Update (December 7, 2026)
+
+- **Full 1,200-Query Benchmark & Forensic Addendum:** Detailed findings and per-bucket breakdowns for the 120-query baseline (`after-120`) and 1,200-query run (`full-1200`) live in [`TEST_REPORT.md`](./TEST_REPORT.md).
+- **Revised v3 Evaluator & Offline Replay:** Rebuilt `scripts/evaluate-recommender.mjs` with zero-network `--replay`, explicit separation between `automatedIntegrity`, `lexicalDiagnostics` (`N/A` on empty terms), and `humanJudgedRelevance` (`tests/fixtures/human-judgments-v1.json`, 64 stratified pairs). Offline replay surfaced `103` previously masked non-title junk leakages in `full-1200` (`14` in `after-120`), revised integrity pass+empty to `105/120` (`87.5%`) and `1,001/1,200` (`83.4%`), fixed the `CA047` false-conflict oracle, and separated `114` NIM evidence-gate rejections from `18` actual technical failures.
+- **Recommendation Rubric & NIM A/B Framework:** Added versioned rubric [`src/worker/discovery/rubric.ts`](./src/worker/discovery/rubric.ts) (`2026-12-07.v1`) and offline/live A/B harness [`scripts/ab-eval-models.mjs`](./scripts/ab-eval-models.mjs) without changing production model defaults.
+- **Automated Verification:** `npm test` now runs **`67 / 67`** passing tests across 8 test files; `npm run lint` and `npm run build` pass cleanly.
+

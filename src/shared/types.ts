@@ -73,10 +73,43 @@ export interface MatchEvidenceDetail {
   sourceUrl: string;
 }
 
+export type VerificationStatus =
+  | 'fully_verified'
+  | 'catalog_verified_partial_constraints'
+  | 'constraints_verified_discovery_lead'
+  | 'discovery_lead';
+
+export type CandidateKind =
+  | 'film'
+  | 'television_series'
+  | 'miniseries'
+  | 'documentary'
+  | 'anime'
+  | 'animated_series'
+  | 'short_film'
+  | 'web_series'
+  | 'creator_content'
+  | 'social_media_post'
+  | 'news_article'
+  | 'trade_announcement'
+  | 'listicle'
+  | 'review_recap'
+  | 'retail_book_listing'
+  | 'comic_or_novel'
+  | 'video_game_listing'
+  | 'fan_wiki_page'
+  | 'individual_episode'
+  | 'person_biography'
+  | 'encyclopedia_concept'
+  | 'search_directory_page'
+  | 'raw_video_upload'
+  | 'unknown';
+
 export interface DiscoveredTitle {
   itemKey: string;
   title: string;
   category: string;
+  candidateKind?: CandidateKind;
   year?: number | null;
   runtimeMinutes?: number | null;
   country?: string | null;
@@ -97,6 +130,12 @@ export interface DiscoveredTitle {
   confidence?: 'high' | 'medium' | 'low' | 'insufficient';
   scoreBreakdown?: MatchScoreBreakdown;
   verifiedBySources: boolean;
+  /** True when matched to a title-specific record in a trusted structured entertainment catalog. */
+  catalogVerified?: boolean;
+  /** True when all explicit hard constraints were confirmed; null when constraint metadata is missing. */
+  constraintsVerified?: boolean | null;
+  verificationStatus?: VerificationStatus;
+  unverifiedConstraints?: string[];
 }
 
 export interface ResolvedReferenceWork {
@@ -150,6 +189,14 @@ export interface SimilarityProfile {
   analysisSource: 'nim_tool_agent' | 'nim_analysis' | 'deterministic_metadata_analysis';
   /** Natural-language modifiers explicitly requested (e.g. "darker", "British"). */
   modifiers?: string[];
+  referenceResolutionStatus?:
+    | 'explicit_standalone'
+    | 'extracted_references'
+    | 'ambiguous_query'
+    | 'extraction_failed'
+    | 'none';
+  referenceResolutionMessage?: string;
+  uncertaintyNotes?: string[];
 }
 
 export type ProviderStatusCategory =
@@ -160,8 +207,10 @@ export type ProviderStatusCategory =
   | 'rate_limited'
   | 'timeout'
   | 'unreachable'
+  | 'aborted'
   | 'server_error'
   | 'invalid_response'
+  | 'valid_model_response_all_candidates_rejected_by_evidence_gate'
   | 'budget_skipped'
   /** Provider was deliberately not consulted this request (e.g. free providers already sufficed). */
   | 'not_run';
@@ -220,6 +269,7 @@ export interface AiDiagnostics {
   stageTimingsMs?: StageTimingsMs;
   nimRoleAttempts?: NimRoleAttemptDiagnostic[];
   exclusionCounts?: ExclusionDiagnosticCounts;
+  rubricVersion?: string;
 }
 
 export interface DiscoveryResponse {

@@ -1,15 +1,17 @@
 # REELMARK — LIVE BENCHMARK & QUALITY EVALUATION REPORT
 
-**Target Model:** NVIDIA Nemotron-3-Nano-Omni-30b-A3b Reasoning (`nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`)  
+> **Historical Note:** Sections 1–5 below record the initial **12-query** evaluation snapshot from early December 2026. For the full **1,200-query** forensic audit, offline replay metrics (`after-120` & `full-1200`), recommendation rubric (`2026-12-07.v1`), NIM model A/B harness, and current `67/67` automated test suite, see [Section 6](#6-post-audit-update-december-7-2026) and [`TEST_REPORT.md`](../TEST_REPORT.md).
+
+**Historical Target Model:** NVIDIA Nemotron-3-Nano-Omni-30b-A3b Reasoning (`nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`)  
 **Search Provider:** Serper Web Search / Structured Catalogs (TVMaze, Wikipedia, Wikidata, Internet Archive)  
-**Evaluation Date:** December 2026  
+**Historical Evaluation Date:** December 2026  
 **Runtime Environment:** Cloudflare Worker / Node.js Test Isolate (AI Studio Build)
 
 ---
 
-## 1. Executive Summary & Stage Overview
+## 1. Executive Summary & Stage Overview (Historical 12-Query Snapshot)
 
-This report documents the rigorous quality inspection, architectural fixes, 12-query live benchmark evaluation, and regression test results for **Reelmark**.
+This report documents the initial quality inspection, architectural fixes, 12-query live benchmark evaluation, and initial regression test results for **Reelmark**.
 
 ### Key Systemic Fixes Implemented:
 1. **Intent Interpretation Fidelity:** Eliminated unwarranted expansion heuristics (e.g., preventing queries like `superhero with girls being cool` from forcing unrequested animation, urban settings, or restrictive format assumptions). Explicit constraints are cleanly separated from unknown preferences.
@@ -91,3 +93,12 @@ All 14 automated tests in the test suite (`tests/similarity.test.ts`) executed a
 ## 5. Remaining Limitations
 - **API Latency:** Live calls to NVIDIA NIM and Serper depend on upstream network response times in the serverless isolate environment.
 - **Catalog Coverage:** Very obscure archival works rely on Internet Archive metadata and web search extraction rather than commercial VOD APIs.
+
+---
+
+## 6. Post-Audit Update (December 7, 2026)
+
+- **1,200-Query Forensic Audit & Offline Replay:** Full historical breakdown and post-audit addendum are documented in [`TEST_REPORT.md`](../TEST_REPORT.md). Replaying the archived `after-120` (`120` queries) and `full-1200` (`1,200` queries) runs through the revised v3 evaluator (`scripts/evaluate-recommender.mjs`) measured `105/120` (`87.5%`) and `1,001/1,200` (`83.4%`) integrity pass rates after catching `14` (`after-120`) and `103` (`full-1200`) previously masked non-title/social/listicle junk leakages, fixing false-conflict oracle `CA047`, and evaluating 64 stratified human-judged pairs (`P@3=0.917` on `after-120`, `P@3=0.714` on `full-1200`, `P@5=N/A`).
+- **AI Rubric & Model Experiment (`2026-12-07.v1`):** Added [`src/worker/discovery/rubric.ts`](../src/worker/discovery/rubric.ts) prioritizing premise, structure, character archetypes, tone, and themes ahead of genre (`SUPERFICIAL_MATCH_SCORE_CAP = 28`), explicit multi-reference shared-DNA vs. unique-trait rules, and A/B harness [`scripts/ab-eval-models.mjs`](../scripts/ab-eval-models.mjs) (production defaults preserved pending `--live` comparison).
+- **Hardened Verification & Resilience:** Split `catalogVerified` vs. `constraintsVerified` (`verificationStatus`), added `providerHealth.ts` circuit breakers and abort-bounded keyless fan-out, normalized curly quotes and `"in the spirit of"` lead-ins in `similarityEngine.ts`, and expanded `npm test` to **`67 / 67`** passing tests (`npm run lint` and `npm run build` clean).
+

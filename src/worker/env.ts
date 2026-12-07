@@ -50,8 +50,13 @@ export class RequestBudget {
     return this.used + n <= this.maxSubrequests;
   }
 
-  async runFetch(url: string, init: RequestInit = {}, timeoutMs = 6500): Promise<Response | null> {
-    if (!this.canSpend(1)) {
+  async runFetch(
+    url: string,
+    init: RequestInit = {},
+    timeoutMs = 6500,
+    externalSignal?: AbortSignal,
+  ): Promise<Response | null> {
+    if (!this.canSpend(1) || externalSignal?.aborted) {
       return null;
     }
     let parsed: URL;
@@ -65,8 +70,16 @@ export class RequestBudget {
     }
 
     await this.acquireSlot();
+    if (externalSignal?.aborted) {
+      this.releaseSlot();
+      return null;
+    }
     this.used += 1;
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, {once: true});
+    }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(parsed.toString(), {
@@ -82,6 +95,9 @@ export class RequestBudget {
       return null;
     } finally {
       clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
       this.releaseSlot();
     }
   }

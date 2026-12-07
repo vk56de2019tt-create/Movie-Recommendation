@@ -77,20 +77,64 @@ export function ResultCard({
           <div className="flex items-baseline justify-between gap-4">
             <div className="flex flex-wrap items-baseline gap-2.5 min-w-0">
               <h3 className="font-display text-xl font-medium tracking-tight text-[#F3F1EC]">{item.title}</h3>
-              <span
-                className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[10px] ${
-                  item.verifiedBySources
-                    ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
-                    : 'border-amber-400/30 bg-amber-500/10 text-amber-200'
-                }`}
-                title={
-                  item.verifiedBySources
-                    ? 'Matched to a title-specific record on a trusted entertainment catalog.'
-                    : 'This title has not been matched to a title-specific trusted catalog record.'
-                }
-              >
-                {item.verifiedBySources ? 'Catalog verified' : 'Discovery lead'}
-              </span>
+              {(() => {
+                const status =
+                  item.verificationStatus ||
+                  (item.verifiedBySources
+                    ? 'fully_verified'
+                    : item.catalogVerified
+                      ? 'catalog_verified_partial_constraints'
+                      : 'discovery_lead');
+                const unverifiedList = item.unverifiedConstraints || [];
+                const isCatalogMatch =
+                  status === 'fully_verified' ||
+                  status === 'catalog_verified_partial_constraints' ||
+                  item.catalogVerified === true;
+                const catalogLabel = isCatalogMatch ? 'Catalog verified' : 'Discovery lead';
+                const catalogTitle = isCatalogMatch
+                  ? 'Matched to a title-specific record on a trusted entertainment catalog.'
+                  : 'Discovered via web or community leads; not matched to a trusted title-specific catalog record.';
+                const catalogStyle = isCatalogMatch
+                  ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
+                  : 'border-amber-400/30 bg-amber-500/10 text-amber-200';
+                const constraintBadge =
+                  status === 'fully_verified' && item.constraintsVerified === true
+                    ? {
+                        label: 'Constraints verified',
+                        style: 'border-sky-400/30 bg-sky-500/10 text-sky-200',
+                        title: 'Explicit hard constraints were confirmed in retrieved metadata.',
+                      }
+                    : status === 'catalog_verified_partial_constraints' ||
+                        unverifiedList.length > 0 ||
+                        item.constraintsVerified === null
+                      ? {
+                          label: 'Partially verified',
+                          style: 'border-amber-400/30 bg-amber-500/10 text-amber-200',
+                          title: unverifiedList.length
+                            ? `Missing metadata for: ${unverifiedList.join(', ')}. Missing metadata is neither confirmed nor violated.`
+                            : 'Some explicit hard-constraint metadata was not retrieved.',
+                        }
+                      : null;
+
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[10px] ${catalogStyle}`}
+                      title={catalogTitle}
+                    >
+                      {catalogLabel}
+                    </span>
+                    {constraintBadge && (
+                      <span
+                        className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[10px] ${constraintBadge.style}`}
+                        title={constraintBadge.title}
+                      >
+                        {constraintBadge.label}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
             <span
               className="font-mono-tabular shrink-0 text-xs text-[#E5A93C]"

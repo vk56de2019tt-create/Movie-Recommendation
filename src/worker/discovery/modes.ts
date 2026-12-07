@@ -16,11 +16,18 @@ import {resolveRuntimeConfig} from '../config';
 import {RequestBudget, type WorkerEnv} from '../env';
 import {NimClient, type NimErrorType} from '../nim';
 import {
+  classifyCandidateKind,
   classifyMediaType,
   isCrediblyVerifiedBySources,
   matchesRequestedCategory,
   validateWatchableCandidate,
 } from '../sources/candidateValidator';
+import {computeVerificationFields} from '../../shared/discoveryResults';
+import {
+  REELMARK_RUBRIC_VERSION,
+  buildDiscoveryAnalysisSystemPrompt,
+  buildDiscoveryRankingSystemPrompt,
+} from './rubric';
 import {asStringArray} from '../../shared/coerce';
 import {
   investigateWikipediaPage,
@@ -202,26 +209,7 @@ async function interpretWithNimOrFallback(
           .join(', ')}.`
       : 'No active learned taste affinities.';
 
-  const systemPrompt = `You are Reelmark's search & intent interpreter. Analyze the user's watch request and return ONLY valid JSON matching this schema:
-{
-  "moods": string[],
-  "genres": string[],
-  "themes": string[],
-  "narrativeStyle": string[],
-  "pacing": string,
-  "atmosphere": string,
-  "animationStyle": string,
-  "setting": string,
-  "characterArchetypes": string[],
-  "preferredLength": string,
-  "releasePeriod": string,
-  "language": string,
-  "obscurityTarget": "any" | "mainstream" | "cult_indie" | "obscure_deep_cut",
-  "avoid": string[],
-  "anchorTitles": string[],
-  "searchQueries": string[]
-}
-Generate 3 concise, plain-keyword searchQueries (2-6 words each) for Wikipedia, TVMaze, Internet Archive, anime, and web search. NEVER include "List of", "site:", URLs, or "under X minutes" operators in searchQueries, and never invent titles unless they are anchorTitles explicitly named by the user.`;
+  const systemPrompt = buildDiscoveryAnalysisSystemPrompt();
 
   const userPrompt = `Mode: ${mode}
 Category: ${filters.category}${filters.customCategoryDetail ? ` (${filters.customCategoryDetail})` : ''}
@@ -367,38 +355,21 @@ async function rankWithNimOrFallback(
     title: c.title,
     year: c.year,
     category: classifyMediaType(c.title, c.description, c.categoryHint),
+    candidateKind: classifyCandidateKind(c),
     runtimeMinutes: c.runtimeMinutes,
+    country: c.country,
+    language: c.language,
     creators: c.creators,
+    format: c.format,
     genres: c.genres.slice(0, 6),
+    themes: c.themes.slice(0, 6),
+    moods: c.moods.slice(0, 6),
     popularityHint: c.popularityHint,
     sources: c.sources.map((s) => s.source),
     description: c.description.slice(0, 1200),
   }));
 
-  const systemPrompt = `You are Reelmark's grounded curator. Evaluate ONLY from the provided candidates by their numeric "index".
-CRITICAL GROUNDING RULES:
-- NEVER invent titles, years, creators, ratings, or URLs.
-- Only select candidate indices present in the input array.
-- Score each dimension honestly based ONLY on evidence in the candidate description & metadata:
-  - premiseSimilarity (0..25)
-  - genreAlignment (0..20)
-  - narrativeSimilarity (0..20)
-  - characterSimilarity (0..15)
-  - moodAtmosphere (0..15)
-- Never inflate weak or unrelated candidates.
-- Return valid JSON:
-{
-  "picks": [
-    {
-      "index": number,
-      "premiseSimilarity": number,
-      "genreAlignment": number,
-      "narrativeSimilarity": number,
-      "characterSimilarity": number,
-      "moodAtmosphere": number
-    }
-  ]
-}`;
+  const systemPrompt = buildDiscoveryRankingSystemPrompt();
 
   const userPrompt = `Discovery Mode: ${mode}
 User Request: ${query}
@@ -414,7 +385,10 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       narrativeSimilarity?: number;
       characterSimilarity?: number;
       moodAtmosphere?: number;
+      superficialOnly?: boolean;
+      uncertaintyNote?: string;
     }>;
+    noFitReason?: string;
   }>(systemPrompt, userPrompt, budget, {temperature: 0.25, maxTokens: 8192, timeoutMs: 24000});
 
   const nimAttempt: NimRoleAttemptDiagnostic = {
@@ -425,7 +399,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     statusCategory: res.statusCategory || (res.ok ? 'ok' : 'invalid_response'),
     latencyMs: res.latencyMs,
     attemptCount: res.attemptCount ?? 1,
-    ok: Boolean(res.ok && res.data?.picks?.length),
+    ok: res.ok,
   };
 
   if (!res.ok) {
@@ -445,7 +419,9 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
   }
 
   if (!res.data?.picks?.length) {
-    const reason = 'NVIDIA NIM returned a valid empty ranking: no candidate met its evidence bar.';
+    const reason =
+      (typeof res.data?.noFitReason === 'string' && res.data.noFitReason.trim()) ||
+      'NVIDIA NIM returned a valid empty ranking: no candidate met its evidence bar.';
     return {
       results: deterministic,
       editorialNote: `Ranked via deterministic evidence scoring (${reason}).`,
@@ -455,16 +431,18 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       latencyMs: res.latencyMs,
       fallbackUsed: true,
       fallbackReason: reason,
-      nimAttempt,
+      nimAttempt: {...nimAttempt, ok: true, statusCategory: 'zero_results'},
     };
   }
 
   const seenIndices = new Set<number>();
+  let validIndexCount = 0;
   const groundedWithConstraintStatus: Array<{item: DiscoveredTitle; unverifiedCount: number}> = [];
 
   for (const pick of res.data.picks) {
     if (
       typeof pick.index !== 'number' ||
+      !Number.isInteger(pick.index) ||
       pick.index < 0 ||
       pick.index >= compactCandidates.length ||
       seenIndices.has(pick.index)
@@ -472,6 +450,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       continue;
     }
     seenIndices.add(pick.index);
+    validIndexCount += 1;
     const raw = rankPool[pick.index];
     const classified = classifyMediaType(raw.title, raw.description, raw.categoryHint);
     const constraintAssessment = assessHardConstraints(raw, constraints);
@@ -493,9 +472,13 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
 
     const unverified = constraintAssessment.unverified;
     const caveats = unverified.map((item) => `${item} not confirmed in retrieved metadata; hard constraint remains unverified.`);
+    const uncertaintyNote = typeof pick.uncertaintyNote === 'string' && pick.uncertaintyNote.trim() ? [pick.uncertaintyNote.trim()] : [];
     const rationale = [evidenceRationale(breakdown), ...caveats].join(' ');
-    const fitFactors = [...evidenceFitFactors(breakdown), ...caveats];
-    const constraintVerified = unverified.length === 0;
+    const fitFactors = [...evidenceFitFactors(breakdown), ...caveats, ...uncertaintyNote];
+    const verification = computeVerificationFields(
+      isCrediblyVerifiedBySources(raw.title, classified, raw.sources),
+      unverified,
+    );
 
     groundedWithConstraintStatus.push({
       unverifiedCount: unverified.length,
@@ -503,6 +486,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
         itemKey: raw.normalizedKey,
         title: raw.title,
         category: classified,
+        candidateKind: classifyCandidateKind(raw),
         year: raw.year ?? null,
         runtimeMinutes: raw.runtimeMinutes ?? null,
         country: raw.country ?? null,
@@ -529,7 +513,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
         matchScore: rawScore,
         confidence,
         scoreBreakdown: breakdown,
-        verifiedBySources: constraintVerified && isCrediblyVerifiedBySources(raw.title, classified, raw.sources),
+        ...verification,
       },
     });
   }
@@ -548,18 +532,38 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     ),
   );
   if (finalGrounded.length === 0) {
-    const reason = 'NIM ranking returned no verified picks above minimum confidence threshold.';
+    if (validIndexCount === 0) {
+      const reason = 'NIM ranking returned only invalid or duplicate candidate indices.';
+      return {
+        results: deterministic,
+        editorialNote: `Ranked via deterministic evidence scoring (${reason}).`,
+        providerLabel: 'deterministic-metadata-fallback',
+        rankingSuccess: false,
+        statusCategory: 'invalid_response',
+        latencyMs: res.latencyMs,
+        fallbackUsed: true,
+        fallbackReason: reason,
+        nimErrorType: 'invalid_response',
+        nimAttempt: {...nimAttempt, ok: false, statusCategory: 'invalid_response'},
+      };
+    }
+    const reason =
+      'NIM returned valid candidate picks, all of which failed Reelmark deterministic evidence or constraint thresholds.';
     return {
       results: deterministic,
       editorialNote: `Ranked via deterministic evidence scoring (${reason}).`,
       providerLabel: 'deterministic-metadata-fallback',
       rankingSuccess: false,
-      statusCategory: 'invalid_response',
+      statusCategory: 'valid_model_response_all_candidates_rejected_by_evidence_gate',
       latencyMs: res.latencyMs,
       fallbackUsed: true,
       fallbackReason: reason,
-      nimErrorType: 'invalid_response',
-      nimAttempt: {...nimAttempt, ok: false, statusCategory: 'invalid_response'},
+      // Local rejection of a valid model response is NOT a technical NIM error.
+      nimAttempt: {
+        ...nimAttempt,
+        ok: true,
+        statusCategory: 'valid_model_response_all_candidates_rejected_by_evidence_gate',
+      },
     };
   }
 
@@ -571,7 +575,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     statusCategory: res.statusCategory || 'ok',
     latencyMs: res.latencyMs,
     fallbackUsed: false,
-    nimAttempt,
+    nimAttempt: {...nimAttempt, ok: true, statusCategory: res.statusCategory || 'ok'},
   };
 }
 
@@ -843,8 +847,8 @@ export async function executeDiscoveryMode(
             status: {
               provider: 'YouTube Data API (Optional)',
               category: 'optional_api' as const,
-              status: 'unconfigured' as const,
-              statusCategory: 'unconfigured' as const,
+              status: runtimeCfg.youtube.configured ? ('not_run' as const) : ('unconfigured' as const),
+              statusCategory: runtimeCfg.youtube.configured ? ('not_run' as const) : ('unconfigured' as const),
               resultCount: 0,
             },
           }),
@@ -1104,11 +1108,17 @@ export async function executeDiscoveryMode(
     configSource: runtimeCfg.nim.source,
     fallbackUsed,
     fallbackReason,
-    nimErrorType: ranked.nimErrorType || intentOutcome.errorType,
+    nimErrorType:
+      ranked.nimErrorType ||
+      (ranked.statusCategory === 'valid_model_response_all_candidates_rejected_by_evidence_gate' ||
+      ranked.statusCategory === 'zero_results'
+        ? undefined
+        : intentOutcome.errorType),
     toolsInvoked: [],
     stageTimingsMs,
     nimRoleAttempts,
     exclusionCounts,
+    rubricVersion: REELMARK_RUBRIC_VERSION,
   };
 
   return {

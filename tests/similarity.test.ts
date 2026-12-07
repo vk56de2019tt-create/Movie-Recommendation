@@ -1999,3 +1999,123 @@ test('30. WebSearchAdapter uses SERPER_API_KEY strictly as a last resort when pr
   }
 });
 
+test('31. Similar-To parses in-the-spirit-of, Unicode quotes/apostrophes, cross-medium DNA, extraction failure status, and multi-ref balance', async () => {
+  // Parser: "in the spirit of", curly quotes/apostrophes, modifiers, and apostrophe-protected splits
+  assert.deepEqual(extractReferenceTitles('TV shows in the spirit of Ex Machina meets Her'), ['Ex Machina', 'Her']);
+  assert.deepEqual(extractReferenceTitles('movies like Pan’s Labyrinth and Schindler’s List'), [
+    "Pan's Labyrinth",
+    "Schindler's List",
+  ]);
+  assert.deepEqual(extractReferenceTitles('“Spider-Man: Into the Spider-Verse” — but darker'), [
+    'Spider-Man: Into the Spider-Verse',
+  ]);
+  assert.deepEqual(extractReferenceTitles('shows like Fleabag with sharp humor'), ['Fleabag']);
+  assert.deepEqual(extractReferenceTitles('Reacher and Tracker, but with more humor'), ['Reacher', 'Tracker']);
+
+  // Reference resolution decouples targetCategory during cross-medium query ("TV shows in the spirit of Ex Machina and Her")
+  const env = createMockEnv();
+  const base = createControlledAdapters({
+    extraWikiCandidates: [
+      makeRawCandidate({
+        title: 'Ex Machina',
+        categoryHint: 'movies',
+        year: 2014,
+        genres: ['Sci-Fi', 'Drama', 'Thriller'],
+        description: 'A programmer tests the consciousness of a humanoid AI created by a reclusive founder.',
+        sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Ex_Machina_(film)', title: 'Ex Machina', verified: true}],
+      }),
+      makeRawCandidate({
+        title: 'Her',
+        categoryHint: 'movies',
+        year: 2013,
+        genres: ['Sci-Fi', 'Romance', 'Drama'],
+        description: 'A lonely writer develops an intimate relationship with an intelligent AI operating system.',
+        sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Her_(2013_film)', title: 'Her', verified: true}],
+      }),
+    ],
+    extraTvCandidates: [
+      makeRawCandidate({
+        title: 'Humans',
+        categoryHint: 'television_series',
+        year: 2015,
+        genres: ['Sci-Fi', 'Drama'],
+        themes: ['artificial intelligence', 'consciousness'],
+        description: 'Synthetic humanoid servants confront consciousness, intimacy, and free will inside ordinary households.',
+      }),
+      makeRawCandidate({
+        title: 'Devs',
+        categoryHint: 'television_series',
+        year: 2020,
+        genres: ['Sci-Fi', 'Mystery', 'Drama'],
+        themes: ['technology', 'determinism'],
+        description: 'A software engineer investigates a secretive tech founder developing a deterministic AI quantum system.',
+      }),
+    ],
+  });
+
+  const crossMed = await executeSimilarToDiscovery(
+    env,
+    'ws-cross',
+    {
+      query: 'TV shows in the spirit of Ex Machina and Her',
+      filters: {category: 'television_series'},
+    },
+    base,
+  );
+  assert.equal(crossMed.similarityProfile?.referenceResolutionStatus, 'extracted_references');
+  assert.ok(crossMed.similarityProfile?.references.some((r) => r.resolvedTitle === 'Ex Machina' && r.resolved));
+  assert.ok(crossMed.similarityProfile?.references.some((r) => r.resolvedTitle === 'Her' && r.resolved));
+  assert.ok(crossMed.results.every((r) => r.category === 'television_series'));
+  assert.ok(crossMed.results.some((r) => r.title === 'Humans' || r.title === 'Devs'));
+
+  // Failure to extract references NEVER fabricates raw query string as a fake title
+  const unparsed = await executeSimilarToDiscovery(
+    env,
+    'ws-ambig',
+    {
+      query: 'i want something smart for a rainy Sunday night',
+      filters: {category: 'movies'},
+    },
+    base,
+  );
+  assert.equal(unparsed.similarityProfile?.references.length, 0);
+  assert.ok(
+    unparsed.similarityProfile?.referenceResolutionStatus === 'extraction_failed' ||
+      unparsed.similarityProfile?.referenceResolutionStatus === 'ambiguous_query',
+  );
+  assert.match(unparsed.similarityProfile?.referenceResolutionMessage || '', /without an explicit reference title|could not|extract/i);
+
+  // Unicode apostrophe anchor exclusion ensures "Pan's Labyrinth" is excluded even when formatted as "Pan’s Labyrinth"
+  const panExcluded = await executeSimilarToDiscovery(
+    env,
+    'ws-pan',
+    {
+      query: 'movies like Pan’s Labyrinth',
+      filters: {category: 'movies'},
+    },
+    createControlledAdapters({
+      includeStandardCatalogs: false,
+      extraWikiCandidates: [
+        makeRawCandidate({
+          title: "Pan's Labyrinth",
+          categoryHint: 'movies',
+          year: 2006,
+          genres: ['Fantasy', 'Drama'],
+          description: 'A young girl enters a dark mythic labyrinth in Francoist Spain.',
+          sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Pan%27s_Labyrinth', title: "Pan's Labyrinth", verified: true}],
+        }),
+        makeRawCandidate({
+          title: 'The Devil’s Backbone',
+          categoryHint: 'movies',
+          year: 2001,
+          genres: ['Horror', 'Drama', 'Fantasy'],
+          description: 'During the Spanish Civil War, a boy at a remote orphanage discovers dark haunting secrets.',
+          sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/The_Devil%27s_Backbone', title: "The Devil's Backbone", verified: true}],
+        }),
+      ],
+    }),
+  );
+  assert.equal(panExcluded.results.some((r) => r.title.toLowerCase().includes('labyrinth')), false);
+});
+
+

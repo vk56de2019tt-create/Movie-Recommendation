@@ -45,6 +45,7 @@ const PROGRESS_MILESTONES = [
 
 function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): DiscoveredTitle {
   const score = Math.round(c.matchScore || 0);
+  const unverifiedNotes = c.fitFactors.some((f) => /remains unverified|not confirmed in retrieved metadata/i.test(f));
   return {
     itemKey: c.normalizedKey,
     title: c.title,
@@ -54,10 +55,10 @@ function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): 
     country: c.country,
     language: c.language,
     creators: c.creators,
-    format: 'unknown',
-    genres: [],
-    moods: [],
-    themes: [],
+    format: c.format || 'unknown',
+    genres: c.genres || [],
+    moods: c.moods || [],
+    themes: c.themes || [],
     summary: c.description || 'Investigated across independent entertainment records.',
     rationale:
       c.matchRationale ||
@@ -73,6 +74,13 @@ function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): 
     sources: c.sources,
     matchScore: score,
     verifiedBySources: c.verified,
+    catalogVerified: c.verified,
+    constraintsVerified: unverifiedNotes ? null : c.verified ? true : null,
+    verificationStatus: c.verified
+      ? unverifiedNotes
+        ? 'catalog_verified_partial_constraints'
+        : 'fully_verified'
+      : 'discovery_lead',
   };
 }
 

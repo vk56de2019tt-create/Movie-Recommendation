@@ -525,3 +525,52 @@ test('Defect B: missing hard-constraint metadata cannot be marked verifiedBySour
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Split catalog/constraint verification status distinguishes partial states and treats "english film" as language', async () => {
+  const {computeVerificationFields} = await import('../src/shared/discoveryResults.ts');
+  const {resolveMediaConstraint} = await import('../src/worker/discovery/similarityEngine.ts');
+
+  // Split verification statuses
+  assert.deepEqual(computeVerificationFields(true, []), {
+    catalogVerified: true,
+    constraintsVerified: true,
+    verificationStatus: 'fully_verified',
+    verifiedBySources: true,
+    unverifiedConstraints: [],
+  });
+  assert.deepEqual(computeVerificationFields(true, ['runtime']), {
+    catalogVerified: true,
+    constraintsVerified: null,
+    verificationStatus: 'catalog_verified_partial_constraints',
+    verifiedBySources: false,
+    unverifiedConstraints: ['runtime'],
+  });
+  assert.deepEqual(computeVerificationFields(false, []), {
+    catalogVerified: false,
+    constraintsVerified: true,
+    verificationStatus: 'constraints_verified_discovery_lead',
+    verifiedBySources: false,
+    unverifiedConstraints: [],
+  });
+  assert.deepEqual(computeVerificationFields(false, ['country']), {
+    catalogVerified: false,
+    constraintsVerified: null,
+    verificationStatus: 'discovery_lead',
+    verifiedBySources: false,
+    unverifiedConstraints: ['country'],
+  });
+
+  // CA047: documentaries under movies narrows cleanly without false conflict
+  const ca047 = resolveMediaConstraint('documentaries only about chess', 'movies');
+  assert.equal(ca047.conflict, undefined);
+  assert.equal(ca047.category, 'documentaries');
+
+  // "english film" infers language=English rather than country=United Kingdom; "British mystery" preserves UK
+  const englishFilm = resolveHardConstraints('quiet english film about family', {category: 'movies'});
+  assert.equal(englishFilm.language, 'English');
+  assert.equal(englishFilm.country, undefined);
+
+  const britishFilm = resolveHardConstraints('quiet British film about family', {category: 'movies'});
+  assert.equal(britishFilm.country, 'United Kingdom');
+});
+

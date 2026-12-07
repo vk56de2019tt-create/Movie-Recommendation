@@ -2,7 +2,16 @@ import type {ProviderStatusCategory, SourceProviderStatus} from '../../shared/ty
 import {resolveRuntimeConfig, sanitizeDiagnosticDetail} from '../config';
 import {kvGetJson, kvPutJson, sha256Hex} from '../db';
 import type {RequestBudget, WorkerEnv} from '../env';
-import {classifyMediaType, isListicleOrArticleTitle} from './candidateValidator';
+import {
+  classifyMediaType,
+  isCleanWebSearchLead,
+  isListicleOrArticleTitle,
+} from './candidateValidator';
+import {
+  getProviderHealthSnapshot,
+  recordProviderOutcome,
+  shouldSkipProvider,
+} from './providerHealth';
 import {extractYearFromText, normalizeTitleKey, sanitizeHttpUrl, stripHtml, type RawCandidate} from './types';
 
 export interface WebSearchResultItem {
@@ -46,13 +55,55 @@ function inferCategoryFromWebResult(title: string, url: string, snippet: string)
   return classifyMediaType(title, `${url} ${snippet}`, 'unknown');
 }
 
+const PRIMARY_FANOUT_DEADLINE_MS = 2800;
+const CLEAN_LEADS_GRACE_MS = 350;
+
+function cooldownSkippedResult(
+  provider: string,
+  cooldownRemainingMs: number,
+): {items: WebSearchResultItem[]; status: SourceProviderStatus} {
+  return {
+    items: [],
+    status: {
+      provider,
+      category: 'web_search',
+      status: 'not_run',
+      statusCategory: 'not_run',
+      resultCount: 0,
+      detail: `${provider} skipped during ${Math.ceil(cooldownRemainingMs / 1000)}s health cooldown.`,
+    },
+  };
+}
+
+function abortedResult(
+  provider: string,
+  latencyMs = 0,
+): {items: WebSearchResultItem[]; status: SourceProviderStatus} {
+  return {
+    items: [],
+    status: {
+      provider,
+      category: 'web_search',
+      status: 'not_run',
+      statusCategory: 'aborted',
+      resultCount: 0,
+      latencyMs,
+      detail: `${provider} aborted cleanly after fan-out deadline or sufficient primary leads.`,
+    },
+  };
+}
+
 function classifyHttpFailure(
   provider: string,
   resp: Response | null,
   latencyMs: number,
   env: WorkerEnv,
+  externalSignal?: AbortSignal,
 ): {items: WebSearchResultItem[]; status: SourceProviderStatus} {
   if (!resp) {
+    if (externalSignal?.aborted) {
+      return abortedResult(provider, latencyMs);
+    }
     return {
       items: [],
       status: {
@@ -103,13 +154,15 @@ async function queryBraveSearch(
   query: string,
   env: WorkerEnv,
   budget: RequestBudget,
+  externalSignal?: AbortSignal,
 ): Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}> {
+  const provider = 'Brave Web Search';
   const cfg = resolveRuntimeConfig(env).braveSearch;
   if (!cfg.configured) {
     return {
       items: [],
       status: {
-        provider: 'Brave Web Search',
+        provider,
         category: 'web_search',
         status: 'unconfigured',
         statusCategory: 'unconfigured',
@@ -118,15 +171,23 @@ async function queryBraveSearch(
     };
   }
 
+  const health = shouldSkipProvider(provider);
+  if (health.skip) {
+    return cooldownSkippedResult(provider, health.cooldownRemainingMs);
+  }
+
   const cacheKey = `cache:brave:v2:${await sha256Hex(query)}`;
   const cached = await kvGetJson<{items: WebSearchResultItem[]; status: SourceProviderStatus}>(env.CACHE_KV, cacheKey);
   if (cached) return cached;
 
+  if (externalSignal?.aborted) {
+    return abortedResult(provider);
+  }
   if (!budget.canSpend(1)) {
     return {
       items: [],
       status: {
-        provider: 'Brave Web Search',
+        provider,
         category: 'web_search',
         status: 'budget_skipped',
         statusCategory: 'budget_skipped',
@@ -139,12 +200,15 @@ async function queryBraveSearch(
   const resp = await budget.runFetch(
     `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=8`,
     {headers: {'X-Subscription-Token': cfg.apiKey, Accept: 'application/json'}},
-    webTimeout('Brave Web Search'),
+    webTimeout(provider),
+    externalSignal,
   );
   const latencyMs = Date.now() - started;
 
   if (!resp || !resp.ok) {
-    return classifyHttpFailure('Brave Web Search', resp, latencyMs, env);
+    const failed = classifyHttpFailure(provider, resp, latencyMs, env, externalSignal);
+    recordProviderOutcome(provider, failed.status.statusCategory);
+    return failed;
   }
   try {
     const json = (await resp.json()) as {
@@ -154,13 +218,13 @@ async function queryBraveSearch(
     for (const r of json.web?.results || []) {
       const safeUrl = sanitizeHttpUrl(r.url);
       if (safeUrl && r.title) {
-        items.push({title: r.title, url: safeUrl, snippet: stripHtml(r.description), provider: 'Brave Web Search'});
+        items.push({title: r.title, url: safeUrl, snippet: stripHtml(r.description), provider});
       }
     }
     const out = {
       items,
       status: {
-        provider: 'Brave Web Search',
+        provider,
         category: 'web_search' as const,
         status: (items.length ? 'ok' : 'empty') as 'ok' | 'empty',
         statusCategory: (items.length ? 'ok' : 'zero_results') as ProviderStatusCategory,
@@ -169,21 +233,24 @@ async function queryBraveSearch(
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, out.status.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, out, 900);
     return out;
   } catch {
-    return {
+    const invalid = {
       items: [],
       status: {
-        provider: 'Brave Web Search',
-        category: 'web_search',
-        status: 'unavailable',
-        statusCategory: 'invalid_response',
+        provider,
+        category: 'web_search' as const,
+        status: 'unavailable' as const,
+        statusCategory: 'invalid_response' as const,
         resultCount: 0,
         latencyMs,
         detail: 'Brave Search returned malformed JSON.',
       },
     };
+    recordProviderOutcome(provider, invalid.status.statusCategory);
+    return invalid;
   }
 }
 
@@ -191,13 +258,15 @@ async function queryTavilySearch(
   query: string,
   env: WorkerEnv,
   budget: RequestBudget,
+  externalSignal?: AbortSignal,
 ): Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}> {
+  const provider = 'Tavily Web Search';
   const cfg = resolveRuntimeConfig(env).tavily;
   if (!cfg.configured) {
     return {
       items: [],
       status: {
-        provider: 'Tavily Web Search',
+        provider,
         category: 'web_search',
         status: 'unconfigured',
         statusCategory: 'unconfigured',
@@ -206,15 +275,23 @@ async function queryTavilySearch(
     };
   }
 
+  const health = shouldSkipProvider(provider);
+  if (health.skip) {
+    return cooldownSkippedResult(provider, health.cooldownRemainingMs);
+  }
+
   const cacheKey = `cache:tavily:v2:${await sha256Hex(query)}`;
   const cached = await kvGetJson<{items: WebSearchResultItem[]; status: SourceProviderStatus}>(env.CACHE_KV, cacheKey);
   if (cached) return cached;
 
+  if (externalSignal?.aborted) {
+    return abortedResult(provider);
+  }
   if (!budget.canSpend(1)) {
     return {
       items: [],
       status: {
-        provider: 'Tavily Web Search',
+        provider,
         category: 'web_search',
         status: 'budget_skipped',
         statusCategory: 'budget_skipped',
@@ -224,15 +301,22 @@ async function queryTavilySearch(
   }
 
   const started = Date.now();
-  const resp = await budget.runFetch('https://api.tavily.com/search', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({api_key: cfg.apiKey, query, search_depth: 'basic', max_results: 8}),
-  }, webTimeout('Tavily Web Search'));
+  const resp = await budget.runFetch(
+    'https://api.tavily.com/search',
+    {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({api_key: cfg.apiKey, query, search_depth: 'basic', max_results: 8}),
+    },
+    webTimeout(provider),
+    externalSignal,
+  );
   const latencyMs = Date.now() - started;
 
   if (!resp || !resp.ok) {
-    return classifyHttpFailure('Tavily Web Search', resp, latencyMs, env);
+    const failed = classifyHttpFailure(provider, resp, latencyMs, env, externalSignal);
+    recordProviderOutcome(provider, failed.status.statusCategory);
+    return failed;
   }
   try {
     const json = (await resp.json()) as {
@@ -242,13 +326,13 @@ async function queryTavilySearch(
     for (const r of json.results || []) {
       const safeUrl = sanitizeHttpUrl(r.url);
       if (safeUrl && r.title) {
-        items.push({title: r.title, url: safeUrl, snippet: stripHtml(r.content), provider: 'Tavily Web Search'});
+        items.push({title: r.title, url: safeUrl, snippet: stripHtml(r.content), provider});
       }
     }
     const out = {
       items,
       status: {
-        provider: 'Tavily Web Search',
+        provider,
         category: 'web_search' as const,
         status: (items.length ? 'ok' : 'empty') as 'ok' | 'empty',
         statusCategory: (items.length ? 'ok' : 'zero_results') as ProviderStatusCategory,
@@ -257,21 +341,24 @@ async function queryTavilySearch(
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, out.status.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, out, 900);
     return out;
   } catch {
-    return {
+    const invalid = {
       items: [],
       status: {
-        provider: 'Tavily Web Search',
-        category: 'web_search',
-        status: 'unavailable',
-        statusCategory: 'invalid_response',
+        provider,
+        category: 'web_search' as const,
+        status: 'unavailable' as const,
+        statusCategory: 'invalid_response' as const,
         resultCount: 0,
         latencyMs,
         detail: 'Tavily returned malformed JSON.',
       },
     };
+    recordProviderOutcome(provider, invalid.status.statusCategory);
+    return invalid;
   }
 }
 
@@ -280,12 +367,13 @@ export async function querySerperSearch(
   env: WorkerEnv,
   budget: RequestBudget,
 ): Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}> {
+  const provider = 'Serper Web Search';
   const cfg = resolveRuntimeConfig(env).serper;
   if (!cfg.configured) {
     return {
       items: [],
       status: {
-        provider: 'Serper Web Search',
+        provider,
         category: 'web_search',
         status: 'unconfigured',
         statusCategory: 'unconfigured',
@@ -293,6 +381,11 @@ export async function querySerperSearch(
         detail: 'SERPER_API_KEY not visible to runtime.',
       },
     };
+  }
+
+  const health = shouldSkipProvider(provider);
+  if (health.skip) {
+    return cooldownSkippedResult(provider, health.cooldownRemainingMs);
   }
 
   // Only cache valid 'ok' or 'empty' Serper responses, keyed safely without any raw secret
@@ -306,7 +399,7 @@ export async function querySerperSearch(
     return {
       items: [],
       status: {
-        provider: 'Serper Web Search',
+        provider,
         category: 'web_search',
         status: 'budget_skipped',
         statusCategory: 'budget_skipped',
@@ -320,11 +413,13 @@ export async function querySerperSearch(
     method: 'POST',
     headers: {'Content-Type': 'application/json', 'X-API-KEY': cfg.apiKey},
     body: JSON.stringify({q: query, num: 15}),
-  }, webTimeout('Serper Web Search'));
+  }, webTimeout(provider));
   const latencyMs = Date.now() - started;
 
   if (!resp || !resp.ok) {
-    return classifyHttpFailure('Serper Web Search', resp, latencyMs, env);
+    const failed = classifyHttpFailure(provider, resp, latencyMs, env);
+    recordProviderOutcome(provider, failed.status.statusCategory);
+    return failed;
   }
 
   try {
@@ -332,32 +427,34 @@ export async function querySerperSearch(
       organic?: Array<{title?: string; link?: string; snippet?: string}>;
     };
     if (!json || typeof json !== 'object' || (json.organic !== undefined && !Array.isArray(json.organic))) {
-      return {
+      const invalid = {
         items: [],
         status: {
-          provider: 'Serper Web Search',
-          category: 'web_search',
-          status: 'unavailable',
-          statusCategory: 'invalid_response',
+          provider,
+          category: 'web_search' as const,
+          status: 'unavailable' as const,
+          statusCategory: 'invalid_response' as const,
           resultCount: 0,
           httpStatus: resp.status,
           latencyMs,
           detail: 'Serper returned unexpected payload schema.',
         },
       };
+      recordProviderOutcome(provider, invalid.status.statusCategory);
+      return invalid;
     }
 
     const items: WebSearchResultItem[] = [];
     for (const r of json.organic || []) {
       const safeUrl = sanitizeHttpUrl(r.link);
       if (safeUrl && r.title) {
-        items.push({title: r.title, url: safeUrl, snippet: stripHtml(r.snippet), provider: 'Serper Web Search'});
+        items.push({title: r.title, url: safeUrl, snippet: stripHtml(r.snippet), provider});
       }
     }
     const out = {
       items,
       status: {
-        provider: 'Serper Web Search',
+        provider,
         category: 'web_search' as const,
         status: (items.length ? 'ok' : 'empty') as 'ok' | 'empty',
         statusCategory: (items.length ? 'ok' : 'zero_results') as ProviderStatusCategory,
@@ -366,23 +463,26 @@ export async function querySerperSearch(
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, out.status.statusCategory);
     // Cache ONLY verified successful / empty responses; errors are never cached
     await kvPutJson(env.CACHE_KV, cacheKey, out, 900);
     return out;
   } catch {
-    return {
+    const invalid = {
       items: [],
       status: {
-        provider: 'Serper Web Search',
-        category: 'web_search',
-        status: 'unavailable',
-        statusCategory: 'invalid_response',
+        provider,
+        category: 'web_search' as const,
+        status: 'unavailable' as const,
+        statusCategory: 'invalid_response' as const,
         resultCount: 0,
         httpStatus: resp.status,
         latencyMs,
         detail: 'Serper returned unparseable JSON.',
       },
     };
+    recordProviderOutcome(provider, invalid.status.statusCategory);
+    return invalid;
   }
 }
 
@@ -390,13 +490,15 @@ async function querySearxngSearch(
   query: string,
   env: WorkerEnv,
   budget: RequestBudget,
+  externalSignal?: AbortSignal,
 ): Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}> {
+  const provider = 'SearXNG Instance';
   const cfg = resolveRuntimeConfig(env).searxng;
   if (!cfg.configured) {
     return {
       items: [],
       status: {
-        provider: 'SearXNG Instance',
+        provider,
         category: 'web_search',
         status: 'unconfigured',
         statusCategory: 'unconfigured',
@@ -404,11 +506,18 @@ async function querySearxngSearch(
       },
     };
   }
+  const health = shouldSkipProvider(provider);
+  if (health.skip) {
+    return cooldownSkippedResult(provider, health.cooldownRemainingMs);
+  }
+  if (externalSignal?.aborted) {
+    return abortedResult(provider);
+  }
   if (!budget.canSpend(1)) {
     return {
       items: [],
       status: {
-        provider: 'SearXNG Instance',
+        provider,
         category: 'web_search',
         status: 'budget_skipped',
         statusCategory: 'budget_skipped',
@@ -417,10 +526,17 @@ async function querySearxngSearch(
     };
   }
   const started = Date.now();
-  const resp = await budget.runFetch(`${cfg.baseUrl}/search?q=${encodeURIComponent(query)}&format=json`, {}, webTimeout('SearXNG Instance'));
+  const resp = await budget.runFetch(
+    `${cfg.baseUrl}/search?q=${encodeURIComponent(query)}&format=json`,
+    {},
+    webTimeout(provider),
+    externalSignal,
+  );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
-    return classifyHttpFailure('SearXNG Instance', resp, latencyMs, env);
+    const failed = classifyHttpFailure(provider, resp, latencyMs, env, externalSignal);
+    recordProviderOutcome(provider, failed.status.statusCategory);
+    return failed;
   }
   try {
     const json = (await resp.json()) as {
@@ -433,30 +549,34 @@ async function querySearxngSearch(
         items.push({title: r.title, url: safeUrl, snippet: stripHtml(r.content), provider: 'SearXNG'});
       }
     }
-    return {
+    const out = {
       items: items.slice(0, 8),
       status: {
-        provider: 'SearXNG Instance',
-        category: 'web_search',
-        status: items.length ? 'ok' : 'empty',
-        statusCategory: items.length ? 'ok' : 'zero_results',
+        provider,
+        category: 'web_search' as const,
+        status: (items.length ? 'ok' : 'empty') as 'ok' | 'empty',
+        statusCategory: (items.length ? 'ok' : 'zero_results') as ProviderStatusCategory,
         resultCount: Math.min(items.length, 8),
         httpStatus: resp.status,
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, out.status.statusCategory);
+    return out;
   } catch {
-    return {
+    const invalid = {
       items: [],
       status: {
-        provider: 'SearXNG Instance',
-        category: 'web_search',
-        status: 'unavailable',
-        statusCategory: 'invalid_response',
+        provider,
+        category: 'web_search' as const,
+        status: 'unavailable' as const,
+        statusCategory: 'invalid_response' as const,
         resultCount: 0,
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, invalid.status.statusCategory);
+    return invalid;
   }
 }
 
@@ -464,16 +584,26 @@ async function queryDuckDuckGoLite(
   query: string,
   env: WorkerEnv,
   budget: RequestBudget,
+  externalSignal?: AbortSignal,
 ): Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}> {
+  const provider = 'DuckDuckGo Web';
+  const health = shouldSkipProvider(provider);
+  if (health.skip) {
+    return cooldownSkippedResult(provider, health.cooldownRemainingMs);
+  }
+
   const cacheKey = `cache:ddg:v2:${await sha256Hex(query)}`;
   const cached = await kvGetJson<{items: WebSearchResultItem[]; status: SourceProviderStatus}>(env.CACHE_KV, cacheKey);
   if (cached) return cached;
 
+  if (externalSignal?.aborted) {
+    return abortedResult(provider);
+  }
   if (!budget.canSpend(1)) {
     return {
       items: [],
       status: {
-        provider: 'DuckDuckGo Web',
+        provider,
         category: 'web_search',
         status: 'budget_skipped',
         statusCategory: 'budget_skipped',
@@ -482,12 +612,17 @@ async function queryDuckDuckGoLite(
     };
   }
   const started = Date.now();
-  const resp = await budget.runFetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
-    headers: {Accept: 'text/html'},
-  }, webTimeout('DuckDuckGo Web'));
+  const resp = await budget.runFetch(
+    `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+    {headers: {Accept: 'text/html'}},
+    webTimeout(provider),
+    externalSignal,
+  );
   const latencyMs = Date.now() - started;
   if (!resp || resp.status !== 200) {
-    return classifyHttpFailure('DuckDuckGo Web', resp, latencyMs, env);
+    const failed = classifyHttpFailure(provider, resp, latencyMs, env, externalSignal);
+    recordProviderOutcome(provider, failed.status.statusCategory);
+    return failed;
   }
   try {
     const html = await resp.text();
@@ -507,13 +642,13 @@ async function queryDuckDuckGoLite(
       const safeUrl = sanitizeHttpUrl(rawUrl);
       const title = stripHtml(match[2]);
       if (safeUrl && title && !safeUrl.includes('duckduckgo.com')) {
-        items.push({title, url: safeUrl, snippet: '', provider: 'DuckDuckGo Web'});
+        items.push({title, url: safeUrl, snippet: '', provider});
       }
     }
     const out = {
       items,
       status: {
-        provider: 'DuckDuckGo Web',
+        provider,
         category: 'web_search' as const,
         status: (items.length ? 'ok' : 'empty') as 'ok' | 'empty',
         statusCategory: (items.length ? 'ok' : 'zero_results') as ProviderStatusCategory,
@@ -522,20 +657,23 @@ async function queryDuckDuckGoLite(
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, out.status.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, out, 900);
     return out;
   } catch {
-    return {
+    const invalid = {
       items: [],
       status: {
-        provider: 'DuckDuckGo Web',
-        category: 'web_search',
-        status: 'unavailable',
-        statusCategory: 'invalid_response',
+        provider,
+        category: 'web_search' as const,
+        status: 'unavailable' as const,
+        statusCategory: 'invalid_response' as const,
         resultCount: 0,
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, invalid.status.statusCategory);
+    return invalid;
   }
 }
 
@@ -543,16 +681,26 @@ async function queryRedditOpenSearch(
   query: string,
   env: WorkerEnv,
   budget: RequestBudget,
+  externalSignal?: AbortSignal,
 ): Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}> {
+  const provider = 'Community Web Index (Reddit)';
+  const health = shouldSkipProvider(provider);
+  if (health.skip) {
+    return cooldownSkippedResult(provider, health.cooldownRemainingMs);
+  }
+
   const cacheKey = `cache:reddit:v2:${await sha256Hex(query)}`;
   const cached = await kvGetJson<{items: WebSearchResultItem[]; status: SourceProviderStatus}>(env.CACHE_KV, cacheKey);
   if (cached) return cached;
 
+  if (externalSignal?.aborted) {
+    return abortedResult(provider);
+  }
   if (!budget.canSpend(1)) {
     return {
       items: [],
       status: {
-        provider: 'Community Web Index (Reddit)',
+        provider,
         category: 'web_search',
         status: 'budget_skipped',
         statusCategory: 'budget_skipped',
@@ -564,11 +712,14 @@ async function queryRedditOpenSearch(
   const resp = await budget.runFetch(
     `https://www.reddit.com/search.json?q=${encodeURIComponent(query)}&limit=6&sort=relevance`,
     {headers: {Accept: 'application/json'}},
-    webTimeout('Community Web Index (Reddit)'),
+    webTimeout(provider),
+    externalSignal,
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
-    return classifyHttpFailure('Community Web Index (Reddit)', resp, latencyMs, env);
+    const failed = classifyHttpFailure(provider, resp, latencyMs, env, externalSignal);
+    recordProviderOutcome(provider, failed.status.statusCategory);
+    return failed;
   }
   try {
     const json = (await resp.json()) as {
@@ -600,7 +751,7 @@ async function queryRedditOpenSearch(
     const out = {
       items,
       status: {
-        provider: 'Community Web Index (Reddit)',
+        provider,
         category: 'web_search' as const,
         status: (items.length ? 'ok' : 'empty') as 'ok' | 'empty',
         statusCategory: (items.length ? 'ok' : 'zero_results') as ProviderStatusCategory,
@@ -609,20 +760,23 @@ async function queryRedditOpenSearch(
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, out.status.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, out, 900);
     return out;
   } catch {
-    return {
+    const invalid = {
       items: [],
       status: {
-        provider: 'Community Web Index (Reddit)',
-        category: 'web_search',
-        status: 'unavailable',
-        statusCategory: 'invalid_response',
+        provider,
+        category: 'web_search' as const,
+        status: 'unavailable' as const,
+        statusCategory: 'invalid_response' as const,
         resultCount: 0,
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, invalid.status.statusCategory);
+    return invalid;
   }
 }
 
@@ -630,16 +784,26 @@ async function queryHackerNewsAlgolia(
   query: string,
   env: WorkerEnv,
   budget: RequestBudget,
+  externalSignal?: AbortSignal,
 ): Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}> {
+  const provider = 'HN Web Index (Algolia)';
+  const health = shouldSkipProvider(provider);
+  if (health.skip) {
+    return cooldownSkippedResult(provider, health.cooldownRemainingMs);
+  }
+
   const cacheKey = `cache:hn:v2:${await sha256Hex(query)}`;
   const cached = await kvGetJson<{items: WebSearchResultItem[]; status: SourceProviderStatus}>(env.CACHE_KV, cacheKey);
   if (cached) return cached;
 
+  if (externalSignal?.aborted) {
+    return abortedResult(provider);
+  }
   if (!budget.canSpend(1)) {
     return {
       items: [],
       status: {
-        provider: 'HN Web Index (Algolia)',
+        provider,
         category: 'web_search',
         status: 'budget_skipped',
         statusCategory: 'budget_skipped',
@@ -651,11 +815,14 @@ async function queryHackerNewsAlgolia(
   const resp = await budget.runFetch(
     `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(query)}&tags=story&hitsPerPage=6`,
     {},
-    webTimeout('HN Web Index (Algolia)'),
+    webTimeout(provider),
+    externalSignal,
   );
   const latencyMs = Date.now() - started;
   if (!resp || !resp.ok) {
-    return classifyHttpFailure('HN Web Index (Algolia)', resp, latencyMs, env);
+    const failed = classifyHttpFailure(provider, resp, latencyMs, env, externalSignal);
+    recordProviderOutcome(provider, failed.status.statusCategory);
+    return failed;
   }
   try {
     const json = (await resp.json()) as {
@@ -676,7 +843,7 @@ async function queryHackerNewsAlgolia(
     const out = {
       items,
       status: {
-        provider: 'HN Web Index (Algolia)',
+        provider,
         category: 'web_search' as const,
         status: (items.length ? 'ok' : 'empty') as 'ok' | 'empty',
         statusCategory: (items.length ? 'ok' : 'zero_results') as ProviderStatusCategory,
@@ -685,57 +852,106 @@ async function queryHackerNewsAlgolia(
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, out.status.statusCategory);
     await kvPutJson(env.CACHE_KV, cacheKey, out, 900);
     return out;
   } catch {
-    return {
+    const invalid = {
       items: [],
       status: {
-        provider: 'HN Web Index (Algolia)',
-        category: 'web_search',
-        status: 'unavailable',
-        statusCategory: 'invalid_response',
+        provider,
+        category: 'web_search' as const,
+        status: 'unavailable' as const,
+        statusCategory: 'invalid_response' as const,
         resultCount: 0,
         latencyMs,
       },
     };
+    recordProviderOutcome(provider, invalid.status.statusCategory);
+    return invalid;
   }
 }
 
 /**
  * General-purpose WebSearchAdapter for discovering content outside structured entertainment catalogs.
- * Caches successful per-provider results cleanly so error/unconfigured states never poison subsequent runs.
+ * Prioritizes healthy primary channels, bounds tail latency via AbortController deadlines,
+ * isolates provider failures via cooldowns, and reserves SERPER_API_KEY strictly for insufficient clean leads.
  */
 export class WebSearchAdapter {
   async searchRawSnippets(
     query: string,
     env: WorkerEnv,
     budget: RequestBudget,
+    options: {fanoutDeadlineMs?: number; cleanLeadGraceMs?: number} = {},
   ): Promise<{items: WebSearchResultItem[]; statuses: SourceProviderStatus[]}> {
     const cfg = resolveRuntimeConfig(env);
     const statuses: SourceProviderStatus[] = [];
     const allItems: WebSearchResultItem[] = [];
+    const fanoutDeadlineMs = options.fanoutDeadlineMs ?? PRIMARY_FANOUT_DEADLINE_MS;
+    const cleanLeadGraceMs = options.cleanLeadGraceMs ?? CLEAN_LEADS_GRACE_MS;
 
-    // 1. Query non-Serper search channels + free keyless public indices first.
-    // SERPER_API_KEY is reserved strictly as a last resort when primary channels yield too few results.
-    const primaryTasks: Array<Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}>> = [
-      queryDuckDuckGoLite(query, env, budget),
-      queryRedditOpenSearch(query, env, budget),
-      queryHackerNewsAlgolia(query, env, budget),
-    ];
-    if (cfg.braveSearch.configured) primaryTasks.unshift(queryBraveSearch(query, env, budget));
-    if (cfg.tavily.configured) primaryTasks.unshift(queryTavilySearch(query, env, budget));
-    if (cfg.searxng.configured) primaryTasks.unshift(querySearxngSearch(query, env, budget));
+    type PrimaryProviderDef = {
+      name: string;
+      run: (signal: AbortSignal) => Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}>;
+    };
 
-    const primaryResults = await Promise.all(primaryTasks);
-    for (const res of primaryResults) {
-      statuses.push(res.status);
-      allItems.push(...res.items);
+    const candidates: PrimaryProviderDef[] = [];
+    if (cfg.tavily.configured) candidates.push({name: 'Tavily Web Search', run: (s) => queryTavilySearch(query, env, budget, s)});
+    if (cfg.braveSearch.configured) candidates.push({name: 'Brave Web Search', run: (s) => queryBraveSearch(query, env, budget, s)});
+    if (cfg.searxng.configured) candidates.push({name: 'SearXNG Instance', run: (s) => querySearxngSearch(query, env, budget, s)});
+    candidates.push(
+      {name: 'HN Web Index (Algolia)', run: (s) => queryHackerNewsAlgolia(query, env, budget, s)},
+      {name: 'DuckDuckGo Web', run: (s) => queryDuckDuckGoLite(query, env, budget, s)},
+      {name: 'Community Web Index (Reddit)', run: (s) => queryRedditOpenSearch(query, env, budget, s)},
+    );
+
+    // Prioritize healthy providers ahead of providers with prior failures, and skip providers in cooldown.
+    const healthByName = new Map(getProviderHealthSnapshot().map((entry) => [entry.provider, entry]));
+    const activeDefs: PrimaryProviderDef[] = [];
+    for (const def of candidates) {
+      const check = shouldSkipProvider(def.name);
+      if (check.skip) {
+        statuses.push(cooldownSkippedResult(def.name, check.cooldownRemainingMs).status);
+      } else {
+        activeDefs.push(def);
+      }
+    }
+    activeDefs.sort((a, b) => {
+      const aFail = healthByName.get(a.name)?.consecutiveFailures ?? 0;
+      const bFail = healthByName.get(b.name)?.consecutiveFailures ?? 0;
+      return aFail - bFail;
+    });
+
+    if (activeDefs.length > 0) {
+      const fanOutController = new AbortController();
+      let cleanLeadCount = 0;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const hardTimer = setTimeout(() => fanOutController.abort(), fanoutDeadlineMs);
+
+      const tracked = activeDefs.map((def) =>
+        def
+          .run(fanOutController.signal)
+          .catch(() => abortedResult(def.name))
+          .then((res) => {
+            statuses.push(res.status);
+            allItems.push(...res.items);
+            cleanLeadCount = allItems.filter(isCleanWebSearchLead).length;
+            if (cleanLeadCount >= 3 && !graceTimer && !fanOutController.signal.aborted) {
+              graceTimer = setTimeout(() => fanOutController.abort(), cleanLeadGraceMs);
+            }
+            return res;
+          }),
+      );
+
+      await Promise.allSettled(tracked);
+      clearTimeout(hardTimer);
+      if (graceTimer) clearTimeout(graceTimer);
     }
 
-    // 2. Last-resort Serper fallback ONLY when primary + keyless search returns < 3 snippets.
+    // Last-resort Serper fallback ONLY when primary channels fail to deliver >= 3 CLEAN discovery leads.
+    const cleanLeadCount = allItems.filter(isCleanWebSearchLead).length;
     if (cfg.serper.configured) {
-      if (allItems.length < 3) {
+      if (cleanLeadCount < 3) {
         const serperRes = await querySerperSearch(query, env, budget);
         statuses.push(serperRes.status);
         allItems.push(...serperRes.items);
@@ -746,7 +962,7 @@ export class WebSearchAdapter {
           status: 'not_run',
           statusCategory: 'not_run',
           resultCount: 0,
-          detail: 'Serper reserved as last resort; primary search channels returned sufficient results.',
+          detail: `Serper reserved as last resort; primary search channels returned ${cleanLeadCount} clean discovery leads.`,
         });
       }
     } else {
@@ -765,14 +981,14 @@ export class WebSearchAdapter {
 
   async search(
     query: string,
-    categoryHint: string,
+    _categoryHint: string,
     env: WorkerEnv,
     budget: RequestBudget,
   ): Promise<{candidates: RawCandidate[]; statuses: SourceProviderStatus[]}> {
     const {items: allItems, statuses} = await this.searchRawSnippets(query, env, budget);
 
     const candidates: RawCandidate[] = allItems
-      .filter((item) => item.title.length >= 3 && !isListicleOrArticleTitle(item.title))
+      .filter((item) => item.title.length >= 3 && !isListicleOrArticleTitle(item.title) && isCleanWebSearchLead(item))
       .slice(0, 24)
       .map((item) => {
         const cleanTitle = cleanWebCandidateTitle(item.title);

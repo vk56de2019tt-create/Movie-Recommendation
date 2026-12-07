@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import test from 'node:test';
+import {resolveHardConstraints} from '../src/worker/discovery/contextBuilder.ts';
+import {resolveMediaConstraint} from '../src/worker/discovery/similarityEngine.ts';
+import type {DiscoveryFilters} from '../src/shared/types.ts';
 
 interface BenchmarkCase {
   id: string;
@@ -97,5 +100,51 @@ test('benchmark-dataset-v2.json contains 1,200 distinct cases with exact categor
   assert.equal(baselineCount, 120);
   for (const [group, expected] of Object.entries(EXPECTED_CATEGORY_COUNTS)) {
     assert.equal(counts[group], expected, `expected ${expected} cases in ${group}, got ${counts[group]}`);
+  }
+});
+
+test('benchmark-dataset-v2.json conflict expectations stay consistent with Reelmark subtype & constraint semantics', () => {
+  const datasetPath = resolve(process.cwd(), 'tests/fixtures/benchmark-dataset-v2.json');
+  const dataset = JSON.parse(readFileSync(datasetPath, 'utf8')) as BenchmarkDataset;
+
+  const ca047 = dataset.cases.find((item) => item.id === 'CA047');
+  assert.ok(ca047, 'CA047 must exist');
+  assert.equal(ca047.expect.expectConflict, false, 'CA047 documentaries under movies must not expect a conflict');
+  assert.deepEqual(ca047.expect.allowedCategories, ['documentaries']);
+
+  for (const item of dataset.cases) {
+    const filters = item.filters as unknown as DiscoveryFilters;
+    const category = typeof filters.category === 'string' ? filters.category : 'everything';
+    const mediaResolution = resolveMediaConstraint(item.query, category);
+    const hardResolution = resolveHardConstraints(item.query, {
+      ...filters,
+      category,
+    });
+    const hasEngineConflict = Boolean(mediaResolution.conflict || hardResolution.conflict);
+
+    if (item.expect.expectConflict === true) {
+      assert.equal(
+        hasEngineConflict,
+        true,
+        `${item.id} expects a conflict ("${item.query}", filters=${JSON.stringify(item.filters)}), but the constraint resolver accepted it cleanly`,
+      );
+    } else if (item.expect.expectConflict === false) {
+      assert.equal(
+        hasEngineConflict,
+        false,
+        `${item.id} expects NO conflict ("${item.query}", filters=${JSON.stringify(item.filters)}), but got conflict: ${mediaResolution.conflict?.message || hardResolution.conflict}`,
+      );
+    }
+
+    if (
+      item.expect.runtimeMin !== undefined &&
+      item.expect.runtimeMaxExclusive !== undefined &&
+      !item.expect.expectConflict
+    ) {
+      assert.ok(
+        Number(item.expect.runtimeMin) < Number(item.expect.runtimeMaxExclusive),
+        `runtimeMin >= runtimeMaxExclusive on non-conflict case ${item.id}`,
+      );
+    }
   }
 });

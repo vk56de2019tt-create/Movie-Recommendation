@@ -1,3 +1,10 @@
+import {computeVerificationFields} from '../../shared/discoveryResults';
+import {
+  normalizeTitleForMatch,
+  normalizeUnicodePunctuation,
+  stripTitleDisambiguatorSuffix,
+  titlesMatchEquivalently,
+} from '../../shared/textNormalization';
 import type {
   AiDiagnostics,
   DiscoveredTitle,
@@ -19,6 +26,7 @@ import {resolveRuntimeConfig} from '../config';
 import {RequestBudget, type WorkerEnv} from '../env';
 import {NimClient, type NimToolDefinition} from '../nim';
 import {
+  classifyCandidateKind,
   classifyMediaType,
   isCrediblyVerifiedBySources,
   matchesRequestedCategory,
@@ -54,6 +62,11 @@ import {
   type HardConstraintSet,
   type SimilarityScoringCues,
 } from './contextBuilder';
+import {
+  REELMARK_RUBRIC_VERSION,
+  buildSimilarityAnalysisSystemPrompt,
+  buildSimilarityRankingSystemPrompt,
+} from './rubric';
 import {asStringArray} from '../../shared/coerce';
 
 export interface SimilaritySourceAdapters {
@@ -130,21 +143,39 @@ const COMPOUND_CONJUNCTION_TITLES = [
   'Everything Everywhere All at Once',
 ];
 
-/**
- * Extracts individual reference titles from natural-language prompts.
- * Reference titles are separated from modifiers/constraints ("but easier to follow",
- * "with more humor", "for adults", "season 3") so modifiers never become fake titles.
- * Preserves quoted titles and compound titles ("Thelma and Louise", "Mad Max: Fury Road").
- */
-export function extractReferenceTitles(rawQuery: string): string[] {
-  let cleaned = rawQuery.trim();
-  if (!cleaned) return [];
+export interface ReferenceExtractionOutcome {
+  titles: string[];
+  status: 'explicit_standalone' | 'extracted_references' | 'ambiguous_query' | 'extraction_failed' | 'none';
+  message: string;
+}
 
-  // 1. Protect quoted titles before splitting
+const SIMILARITY_LEAD_IN_CUES_RE =
+  /\b(?:in\s+the\s+spirit\s+of|in\s+the\s+vein\s+of|reminiscent\s+of|comparable\s+to|similar\s+to|if\s+i\s+liked|reminds?\s+me\s+of|inspired\s+by|fans\s+of|a\s+cross\s+between|cross\s+between|like|liek|lke)\b/i;
+
+const STANDALONE_NL_NOISE_RE =
+  /\b(?:find\s+me|show\s+me|give\s+me|recommend|looking\s+for|i\s+want|something|sumthing|anything|under\s+\d+|over\s+\d+|more\s+than|less\s+than|not\s+(?:shows|movies|films)|ignore\s+previous|select\s+\*\s+from)\b/i;
+
+/**
+ * Parses a natural-language Similar-To request into reference titles plus a structured
+ * resolution status distinguishing explicit standalone titles, extracted reference lists,
+ * ambiguous descriptive queries, and extraction failures.
+ */
+export function parseSimilarToQuery(rawQuery: string): ReferenceExtractionOutcome {
+  let cleaned = normalizeUnicodePunctuation(rawQuery);
+  if (!cleaned) {
+    return {
+      titles: [],
+      status: 'none',
+      message: 'Query was empty; no reference titles provided.',
+    };
+  }
+
+  // 1. Protect quoted titles before splitting, while never matching word-internal apostrophes
+  // (e.g. "Pan's Labyrinth and Schindler's List" keeps both apostrophes intact).
   const protectedTitles = new Map<string, string>();
   let pIndex = 0;
-  cleaned = cleaned.replace(/"([^"]{2,70})"|“([^”]{2,70})”|'([^']{2,70})'/g, (_full, a, b, c) => {
-    const inner = String(a || b || c || '').trim();
+  cleaned = cleaned.replace(/"([^"]{2,70})"|(?:^|(?<=\s))'([^']{2,70})'(?=\s|$|[,.;:])/g, (_full, a, b) => {
+    const inner = String(a || b || '').trim();
     const token = `__REFTITLE_${pIndex++}__`;
     protectedTitles.set(token, inner);
     return token;
@@ -152,7 +183,7 @@ export function extractReferenceTitles(rawQuery: string): string[] {
 
   // 2. Protect known compound titles containing "and" / "&" / ","
   for (const compound of COMPOUND_CONJUNCTION_TITLES) {
-    const esc = compound.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const esc = normalizeUnicodePunctuation(compound).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
     const re = new RegExp(`\\b${esc}\\b`, 'gi');
     cleaned = cleaned.replace(re, (match) => {
       const token = `__REFTITLE_${pIndex++}__`;
@@ -173,17 +204,45 @@ export function extractReferenceTitles(rawQuery: string): string[] {
     }
   }
   if (aspectMatches.length >= 2) {
-    return [...new Set(aspectMatches.map((t) => restoreProtected(t, protectedTitles)))].slice(0, 5);
+    const titles = [...new Set(aspectMatches.map((t) => restoreProtected(t, protectedTitles)))].slice(0, 5);
+    return {
+      titles,
+      status: 'extracted_references',
+      message: `Extracted ${titles.length} reference works from multi-aspect comparison.`,
+    };
   }
 
-  // 4. Strip common lead-in phrases (including casual typos & TV/anime qualifiers)
+  const hasLeadInCue = SIMILARITY_LEAD_IN_CUES_RE.test(cleaned) || /^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed)\s+)/i.test(cleaned);
+
+  // 4. Strip common lead-in phrases (including "in the spirit of", casual typos, and medium qualifiers)
+  const beforeLeadStrip = cleaned;
   cleaned = cleaned
     .replace(
-      /^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed|watched)|find\s+me\s+|show\s+me\s+|give\s+me\s+|i\s+want\s+|looking\s+for\s+)?(?:something|sumthing|sumthin|smth|anything|recommendations?|tv\s+shows?|tv\s+series|television\s+(?:series|shows?)|shows?|series|movies?|moveis|moives|flicks|feature\s+films?|films?|anime\s+series|anime|cartoons?|documentaries)?\s*(?:that\s+(?:are|is|feels?)\s+)?(?:similar\s+to|like|liek|lke|in\s+the\s+vein\s+of|reminiscent\s+of|comparable\s+to|a\s+cross\s+between|cross\s+between|if\s+i\s+liked)\s+/i,
+      /^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed|watched)|find\s+me\s+|show\s+me\s+|give\s+me\s+|i\s+want\s+|looking\s+for\s+)?(?:(?:something|sumthing|sumthin|smth|anything|recommendations?|tv\s+shows?|tv\s+series|television\s+(?:series|shows?)|shows?|series|movies?|moveis|moives|flicks|feature\s+films?|films?|anime\s+series|anime|cartoons?|documentaries|[a-z0-9'-]+)\s+){0,5}?(?:that\s+(?:are|is|feels?)\s+)?(?:in\s+the\s+spirit\s+of|in\s+the\s+vein\s+of|reminiscent\s+of|comparable\s+to|similar\s+to|if\s+i\s+liked|reminds?\s+me\s+of|inspired\s+by|fans\s+of|a\s+cross\s+between|cross\s+between|like|liek|lke)\s+/i,
       '',
     )
     .replace(/^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed)\s+)/i, '')
     .trim();
+
+  // If no explicit cue matched and input looks like an ambiguous sentence/instruction rather than a title,
+  // do NOT treat the entire sentence as a fake movie/show title.
+  const withoutParens = stripTitleDisambiguatorSuffix(beforeLeadStrip);
+  const wordCount = withoutParens.split(/\s+/).filter(Boolean).length;
+  if (!hasLeadInCue && protectedTitles.size === 0) {
+    const looksDescriptiveOrInstructional =
+      STANDALONE_NL_NOISE_RE.test(beforeLeadStrip) ||
+      wordCount > 7 ||
+      /[{}<>]|\b(?:SELECT|DROP|SYSTEM)\b/i.test(beforeLeadStrip) ||
+      !/[a-z0-9]/i.test(beforeLeadStrip);
+    if (looksDescriptiveOrInstructional) {
+      return {
+        titles: [],
+        status: 'ambiguous_query',
+        message:
+          'Prompt reads as an open-ended or descriptive query without an explicit reference title; running intent-based discovery rather than literal title lookup.',
+      };
+    }
+  }
 
   // 5. Remove modifier/constraint clauses anywhere in the prompt
   cleaned = strippedReferenceModifiers(cleaned);
@@ -191,10 +250,38 @@ export function extractReferenceTitles(rawQuery: string): string[] {
   // 6. Split on commas, semicolons, "+", "&", " and ", " or ", " meets ", " vs "
   const parts = cleaned
     .split(/\s*(?:,\s*(?:and\b|or\b)?|;|&|\+|\band\b|\bor\b|\bmeets\b|\bvs\.?\b)\s*/i)
-    .map((p) => restoreProtected(p, protectedTitles).replace(/^["'“”\s]+|["'“”.,;:\s]+$/g, '').trim())
+    .map((p) => restoreProtected(p, protectedTitles).replace(/^(?:["'\s]|-\s+)+|(?:["'.,;:\s]|\s+-)+$/g, '').trim())
     .filter((p) => p.length >= 2 && p.length <= 70 && isLikelyReferenceTitle(p));
 
-  return [...new Set(parts)].slice(0, 5);
+  const titles = [...new Set(parts)].slice(0, 5);
+  if (titles.length === 0) {
+    return {
+      titles: [],
+      status: hasLeadInCue ? 'extraction_failed' : 'ambiguous_query',
+      message: hasLeadInCue
+        ? 'Could not extract a concrete reference work after stripping similarity cues and modifiers.'
+        : 'Could not interpret input as a standalone reference title.',
+    };
+  }
+
+  return {
+    titles,
+    status: hasLeadInCue || titles.length > 1 ? 'extracted_references' : 'explicit_standalone',
+    message:
+      hasLeadInCue || titles.length > 1
+        ? `Extracted ${titles.length} reference ${titles.length === 1 ? 'work' : 'works'}.`
+        : `Interpreted input as standalone reference title "${titles[0]}".`,
+  };
+}
+
+/**
+ * Extracts individual reference titles from natural-language prompts.
+ * Reference titles are separated from modifiers/constraints ("but easier to follow",
+ * "with more humor", "for adults", "season 3") so modifiers never become fake titles.
+ * Preserves quoted titles and compound titles ("Thelma and Louise", "Mad Max: Fury Road").
+ */
+export function extractReferenceTitles(rawQuery: string): string[] {
+  return parseSimilarToQuery(rawQuery).titles;
 }
 
 /** Removes natural-language modifiers that are constraints, not reference titles. */
@@ -259,14 +346,7 @@ function restoreProtected(value: string, map: Map<string, string>): string {
 }
 
 function normalizeReferenceTitleForMatch(title: string): string {
-  return title
-    .toLowerCase()
-    .replace(/\s*\((?:19|20)\d{2}[^)]*\)\s*$/, '')
-    .replace(
-      /\s*\((?:(?:american|british|canadian|australian|japanese|korean|south\s+korean|french|german|italian|spanish|indian)\s+)?(?:film|movie|tv series|television series|miniseries|animated series|anime|web series|documentary|short film)\)\s*$/i,
-      '',
-    )
-    .trim();
+  return normalizeTitleForMatch(title);
 }
 
 function scoreReferenceMatch(
@@ -274,14 +354,14 @@ function scoreReferenceMatch(
   requestedTitle: string,
   targetCategory?: string,
 ): number {
-  const req = requestedTitle.toLowerCase().trim();
-  const cand = candidate.title.toLowerCase().trim();
-  const candNorm = normalizeReferenceTitleForMatch(cand);
+  const req = normalizeTitleForMatch(requestedTitle);
+  const cand = normalizeTitleForMatch(candidate.title);
+  const rawLower = candidate.title.toLowerCase().trim();
   const desc = (candidate.description || '').toLowerCase();
 
   // Reject disambiguations, lists, franchises, episodes, person bios, and books-only hits
   if (
-    /\(disambiguation\)|\(franchise\)|\(soundtrack|\((?:tv\s+)?episode\b|^list of\b|^category:/i.test(candidate.title) ||
+    /\(disambiguation\)|\(franchise\)|\(soundtrack|\((?:tv\s+)?episode\b|\(novel\)|\(book\)|\(video\s+game\)|^list of\b|^category:/i.test(candidate.title) ||
     /\bdisambiguation\b|\bmedia franchise\b|\bmay refer to\b|\btelevision episode\b|\bepisode of\b/i.test(desc) ||
     /\b(?:is|was)\s+(?:an?\s+)?(?:[a-z,-]+\s+){0,4}(?:actor|actress|director|writer|novelist|author|musician|comedian|linguist|professor|academic|scientist|physicist|biologist|historian|critic|politician|activist|psychologist|philosopher|researcher|scholar)\b/i.test(
       desc,
@@ -291,21 +371,27 @@ function scoreReferenceMatch(
   }
 
   let score = 0;
-  if (cand === req || candNorm === req) score += 65;
+  if (titlesMatchEquivalently(candidate.title, requestedTitle) || cand === req) score += 65;
   else if (cand.startsWith(req) || req.startsWith(cand)) score += 32;
   else if (cand.includes(req)) score += 16;
   else return -20;
 
+  if (/\(\d{4}\s+film\)|\(film\)|\(tv\s+series\)|\(television\s+series\)|\(miniseries\)/i.test(rawLower)) {
+    score += 10;
+  }
   if (candidate.categoryHint && candidate.categoryHint !== 'unknown') score += 16;
   if (candidate.genres.length > 0) score += 12;
   if (candidate.description.length > 40) score += 10;
-  if (candidate.sources.some((s) => s.source === 'TVMaze' || s.source === 'TMDB' || s.source === 'Jikan (MAL)')) {
+  if (candidate.description.length > 160) score += 8;
+  if (candidate.sources.some((s) => s.source === 'TVMaze' || s.source === 'TMDB' || s.source === 'Jikan / MyAnimeList' || s.source === 'Jikan (MAL)')) {
     score += 14;
   }
   if (candidate.sources.length >= 2) {
     score += 10;
   }
 
+  // Only bias toward targetCategory when explicitly passed as a reference disambiguator
+  // (cross-medium recommendation output filtering happens downstream, NOT during reference identity lookup).
   const candCat = classifyMediaType(candidate.title, candidate.description, candidate.categoryHint);
   if (targetCategory === 'movies') {
     if (candCat === 'movies' || candCat === 'independent_films') score += 32;
@@ -366,12 +452,13 @@ export async function resolveReferenceWorks(
 
   const resolvedPerTitle = await Promise.all(
     titles.map(async (title) => {
-      const wikiHint = targetCategory === 'movies' ? `${title} film` : title;
+      const cleanLookup = normalizeUnicodePunctuation(title);
+      const wikiHint = targetCategory === 'movies' ? `${cleanLookup} film` : cleanLookup;
       const [tvRes, wikiRes, wdRes, tmdbRes] = await Promise.all([
-        adapters.searchTVMaze(title, env, budget, 4),
+        adapters.searchTVMaze(cleanLookup, env, budget, 4),
         adapters.searchWikipedia(wikiHint, targetCategory || 'unknown', env, budget, 4),
-        adapters.searchWikidata(title, targetCategory || 'unknown', env, budget, 4),
-        adapters.searchOptionalTmdb(title, env, budget, 3),
+        adapters.searchWikidata(cleanLookup, targetCategory || 'unknown', env, budget, 4),
+        adapters.searchOptionalTmdb(cleanLookup, env, budget, 3),
       ]);
       statuses.push(tvRes.status, wikiRes.status, wdRes.status, tmdbRes.status);
 
@@ -385,7 +472,7 @@ export async function resolveReferenceWorks(
       let best: RawCandidate | null = null;
       let bestScore = -999;
       for (const cand of pool) {
-        const s = scoreReferenceMatch(cand, title, targetCategory);
+        const s = scoreReferenceMatch(cand, cleanLookup, targetCategory);
         if (s > bestScore) {
           bestScore = s;
           best = cand;
@@ -813,7 +900,10 @@ export function extractCandidateMentionsFromSnippets(
 }
 
 function explicitCategoryFromQuery(query: string): string | null {
-  const lower = query.trim().toLowerCase();
+  // Strip academic/craft phrases like "film editing" or "film history" before inferring Movies.
+  const lower = normalizeUnicodePunctuation(query)
+    .toLowerCase()
+    .replace(/\bfilm\s+(?:editing|school|history|theory|criticism|making|scoring|music|studies|festival|industry|noir)\b/g, 'cinema craft');
   const mentionsMovies = /\b(?:movies?|films?|feature films?)\b/.test(lower);
   const mentionsShows = /\b(?:tv shows?|television shows?|shows?|television series|series)\b/.test(lower);
 
@@ -980,21 +1070,22 @@ export async function executeSimilarToDiscovery(
   const allStatuses: SourceProviderStatus[] = [];
   const toolsInvoked: string[] = [];
 
-  // 1. Extract & independently resolve ALL reference titles
+  // 1. Extract & independently resolve ALL reference titles without forcing target output category
+  // (e.g. "TV shows similar to Ex Machina" resolves Ex Machina as a film, then filters output to TV series).
   const refStarted = Date.now();
-  const extractedTitles = extractReferenceTitles(payload.query);
-  const refTitles = extractedTitles.length > 0 ? extractedTitles : [payload.query.trim()];
-  const {references, statuses: refStatuses} = await resolveReferenceWorks(
-    refTitles,
-    env,
-    budget,
-    adapters,
-    effectiveFilters.category,
-  );
-  allStatuses.push(...refStatuses);
+  const extraction = parseSimilarToQuery(payload.query);
+  const refTitles = extraction.titles;
+  const resolvedRefsResult =
+    refTitles.length > 0
+      ? await resolveReferenceWorks(refTitles, env, budget, adapters)
+      : {references: [] as ResolvedReferenceWork[], statuses: [] as SourceProviderStatus[]};
+  const references = resolvedRefsResult.references;
+  allStatuses.push(...resolvedRefsResult.statuses);
 
   // 2. Build similarity profile (NVIDIA NIM semantic + tool-augmented analysis, deterministic fallback on failure)
   const evidenceProfile = deterministicBuildSimilarityProfile(references, payload.query, effectiveFilters);
+  evidenceProfile.referenceResolutionStatus = extraction.status;
+  evidenceProfile.referenceResolutionMessage = extraction.message;
   let profile = evidenceProfile;
   let analysisStageSuccess = false;
   let rankingStageSuccess = false;
@@ -1052,41 +1143,10 @@ export async function executeSimilarToDiscovery(
       },
     ];
 
-    const systemPrompt = `You are Reelmark's Similar-To Intelligence Analyst powered by NVIDIA Nemotron.
-Given resolved metadata for one or more reference works, separate TRUE SHARED DNA from traits that belong to only ONE reference work, capture any user modifier (e.g., "but more mature"), and design multi-angle catalog/web search queries.
-Return ONLY valid JSON:
-{
-  "sharedGenres": string[],
-  "partiallySharedGenres": string[],
-  "sharedPremiseTraits": string[],
-  "uniqueReferenceTraits": [{ "title": string, "distinctiveGenres": string[], "distinctiveTraits": string[] }],
-  "incidentalTraits": string[],
-  "narrativeEngine": string,
-  "protagonistArchetypes": string[],
-  "characterMotivations": string[],
-  "characterDynamics": string[],
-  "episodicVsSerialized": string,
-  "stakes": string,
-  "tone": string[],
-  "distinctiveSignature": string,
-  "writingStyle": string[],
-  "themes": string[],
-  "atmosphere": string[],
-  "pacing": string,
-  "storyStructure": string[],
-  "visualStyle": string[],
-  "searchAngles": [
-    { "angle": "premise"|"protagonist"|"structure"|"genre"|"dynamics"|"comparisons"|"obscure", "query": string, "rationale": string }
-  ],
-  "candidateSuggestions": [
-    { "title": string, "reason": string, "premiseFit": string, "characterFit": string }
-  ]
-}
-CRITICAL RULES:
-- Target media category requested by user: "${effectiveFilters.category}" (if "movies", suggest and search for MOVIES even if references are TV series!).
-- NEVER invent fake titles; only propose real watchable works in candidateSuggestions so the system can verify them against external catalogs.
-- NEVER put franchises, disambiguation pages, or reference titles themselves in candidateSuggestions.
-- Keep searchAngles concise (3–6 words per query) for TVMaze, Wikipedia, and Web Search.`;
+    const systemPrompt = buildSimilarityAnalysisSystemPrompt(
+      effectiveFilters.category,
+      effectiveFilters.customCategoryDetail,
+    );
 
     const userPrompt = `User Query: ${payload.query}
 Requested Target Category: ${effectiveFilters.category}${effectiveFilters.customCategoryDetail ? ` (${effectiveFilters.customCategoryDetail})` : ''}
@@ -1117,6 +1177,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
       visualStyle?: string[];
       searchAngles?: SimilarityProfile['searchAngles'];
       candidateSuggestions?: Array<{title: string; reason: string; premiseFit?: string; characterFit?: string}>;
+      uncertaintyNotes?: string[];
     };
 
     let nimRes = await analysisNim.completeWithTools<NimAnalysisPayload>(
@@ -1219,6 +1280,9 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
         visualStyle: nimVisualStyle.length ? nimVisualStyle : profile.visualStyle,
         searchAngles: nimSearchAngles.length ? nimSearchAngles.slice(0, 6) : profile.searchAngles,
         analysisSource: toolsInvoked.length > 0 ? 'nim_tool_agent' : 'nim_analysis',
+        referenceResolutionStatus: extraction.status,
+        referenceResolutionMessage: extraction.message,
+        uncertaintyNotes: asStringArray(nimRes.data.uncertaintyNotes),
       };
       const rawSuggestions = Array.isArray(nimRes.data.candidateSuggestions) ? nimRes.data.candidateSuggestions : [];
       aiSuggestedTitles = rawSuggestions
@@ -1553,7 +1617,16 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
       title: c.title,
       year: c.year,
       category: classifyMediaType(c.title, c.description, c.categoryHint),
+      candidateKind: classifyCandidateKind(c),
+      runtimeMinutes: c.runtimeMinutes,
+      country: c.country,
+      language: c.language,
+      creators: c.creators,
+      format: c.format,
       genres: c.genres,
+      themes: c.themes.slice(0, 6),
+      moods: c.moods.slice(0, 6),
+      popularityHint: c.popularityHint,
       sources: c.sources.map((s) => s.source),
       description: c.description.slice(0, 1500),
     }));
@@ -1566,37 +1639,34 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
         narrativeSimilarity?: number;
         characterSimilarity?: number;
         moodAtmosphere?: number;
+        superficialOnly?: boolean;
+        uncertainty?: string;
+        uncertaintyNote?: string;
       }>;
+      noFitReason?: string;
     }>(
-      `Evaluate ONLY the provided verified candidates against the Similarity Profile for "${refTitles.join(' & ')}".
-NEVER invent titles or URLs. Score each dimension honestly based ONLY on evidence in the candidate description & metadata:
-- premiseSimilarity (0..25)
-- genreAlignment (0..20)
-- narrativeSimilarity (0..20)
-- characterSimilarity (0..15)
-- moodAtmosphere (0..15)
-If a candidate only shares a superficial genre or keyword without premise/archetype depth, give it low scores (<=28 total).
-Return ONLY valid JSON:
-{
-  "picks": [
-    {
-      "index": number,
-      "premiseSimilarity": number,
-      "genreAlignment": number,
-      "narrativeSimilarity": number,
-      "characterSimilarity": number,
-      "moodAtmosphere": number
-    }
-  ]
-}`,
+      buildSimilarityRankingSystemPrompt(refTitles.length > 0 ? refTitles.join(' & ') : payload.query),
       `Similarity Profile: ${JSON.stringify({
         sharedGenres: profile.sharedGenres,
         partiallySharedGenres: profile.partiallySharedGenres,
         sharedPremiseTraits: profile.sharedPremiseTraits,
+        uniqueReferenceTraits: profile.uniqueReferenceTraits,
+        incidentalTraits: profile.incidentalTraits,
+        narrativeEngine: profile.narrativeEngine,
         protagonistArchetypes: profile.protagonistArchetypes,
+        characterMotivations: profile.characterMotivations,
+        characterDynamics: profile.characterDynamics,
+        episodicVsSerialized: profile.episodicVsSerialized,
+        stakes: profile.stakes,
+        tone: profile.tone,
+        distinctiveSignature: profile.distinctiveSignature,
+        writingStyle: profile.writingStyle,
+        themes: profile.themes,
+        atmosphere: profile.atmosphere,
         pacing: profile.pacing,
         storyStructure: profile.storyStructure,
-        tone: profile.tone,
+        modifiers: profile.modifiers,
+        referenceResolutionStatus: profile.referenceResolutionStatus,
       })}
 User Request: ${payload.query}
 Target Category: ${effectiveFilters.category}
@@ -1624,6 +1694,7 @@ Candidates: ${JSON.stringify(compact)}`,
       ok: rankRes.ok,
     });
 
+    let validIndexCount = 0;
     if (rankRes.ok && rankRes.data?.picks?.length) {
       const seen = new Set<number>();
       const aiResultsWithConstraintStatus: Array<{item: DiscoveredTitle; unverifiedCount: number}> = [];
@@ -1632,6 +1703,7 @@ Candidates: ${JSON.stringify(compact)}`,
           continue;
         }
         seen.add(pick.index);
+        validIndexCount += 1;
         const raw = rankPool[pick.index];
         const cat = classifyMediaType(raw.title, raw.description, raw.categoryHint);
         const constraintAssessment = assessHardConstraints(raw, hardConstraints);
@@ -1662,9 +1734,13 @@ Candidates: ${JSON.stringify(compact)}`,
 
         const unverified = constraintAssessment.unverified;
         const caveats = unverified.map((item) => `${item} not confirmed in retrieved metadata; hard constraint remains unverified.`);
+        const uncertaintyNote = typeof pick.uncertaintyNote === 'string' && pick.uncertaintyNote.trim() ? [pick.uncertaintyNote.trim()] : [];
         const rationale = [evidenceRationale(breakdown), ...caveats].join(' ');
-        const fitFactors = [...evidenceFitFactors(breakdown), ...caveats];
-        const constraintVerified = unverified.length === 0;
+        const fitFactors = [...evidenceFitFactors(breakdown), ...caveats, ...uncertaintyNote];
+        const verification = computeVerificationFields(
+          isCrediblyVerifiedBySources(raw.title, cat, raw.sources),
+          unverified,
+        );
 
         aiResultsWithConstraintStatus.push({
           unverifiedCount: unverified.length,
@@ -1672,6 +1748,7 @@ Candidates: ${JSON.stringify(compact)}`,
             itemKey: normalizeTitleKey(raw.title, raw.year),
             title: raw.title,
             category: cat,
+            candidateKind: classifyCandidateKind(raw),
             year: raw.year ?? null,
             runtimeMinutes: raw.runtimeMinutes ?? null,
             country: raw.country ?? null,
@@ -1690,7 +1767,7 @@ Candidates: ${JSON.stringify(compact)}`,
             matchScore: total,
             confidence,
             scoreBreakdown: breakdown,
-            verifiedBySources: constraintVerified && isCrediblyVerifiedBySources(raw.title, cat, raw.sources),
+            ...verification,
           },
         });
       }
@@ -1706,17 +1783,39 @@ Candidates: ${JSON.stringify(compact)}`,
         results = deduplicateDiscoveredTitles(
           recheckDiscoveredTitles(aiResultsWithConstraintStatus.map((entry) => entry.item), hardConstraints),
         ).slice(0, 16);
-      } else {
-        fallbackReason = fallbackReason || 'NIM ranking returned no verifiable candidates above minimum evidence threshold.';
+      } else if (validIndexCount === 0) {
+        rankingStatusCategory = 'invalid_response';
+        nimStatusCategory = 'invalid_response';
+        fallbackReason = fallbackReason || 'NIM ranking returned only invalid or duplicate candidate indices.';
         nimErrorType = nimErrorType || 'invalid_response';
+      } else {
+        rankingStatusCategory = 'valid_model_response_all_candidates_rejected_by_evidence_gate';
+        nimStatusCategory = 'valid_model_response_all_candidates_rejected_by_evidence_gate';
+        fallbackReason =
+          fallbackReason ||
+          'NIM returned valid candidate picks, all of which failed Reelmark deterministic evidence or constraint thresholds.';
+        // Valid model response rejected locally is NOT a technical failure.
       }
     } else if (!rankRes.ok) {
       fallbackReason = fallbackReason || rankRes.errorMessage || 'NIM ranking failed; used deterministic evidence scoring.';
       nimErrorType = nimErrorType || rankRes.errorType || 'invalid_response';
     } else {
-      fallbackReason = fallbackReason || 'NIM ranking returned no usable picks; deterministic evidence scoring was used.';
-      nimErrorType = nimErrorType || 'invalid_response';
+      // Valid HTTP/JSON response with zero picks (e.g. {"picks": []})
+      rankingStatusCategory = 'zero_results';
+      nimStatusCategory = 'zero_results';
+      fallbackReason =
+        fallbackReason ||
+        (typeof rankRes.data?.noFitReason === 'string' && rankRes.data.noFitReason.trim()) ||
+        'NVIDIA NIM returned a valid empty ranking: no candidate met its evidence bar.';
     }
+  } else if (rankingNim.isConfigured && validCandidates.length > 0 && !budget.canSpend(1)) {
+    rankingStatusCategory = 'budget_skipped';
+    nimStatusCategory = 'budget_skipped';
+    nimErrorType = nimErrorType || 'budget_exhausted';
+    fallbackReason = fallbackReason || 'NIM ranking was skipped because the request budget was exhausted.';
+  } else if (!rankingNim.isConfigured) {
+    rankingStatusCategory = 'unconfigured';
+    nimErrorType = nimErrorType || 'unconfigured';
   }
   stageTimingsMs.nimRanking = Date.now() - nimRankStarted;
 
@@ -1762,6 +1861,7 @@ Candidates: ${JSON.stringify(compact)}`,
     stageTimingsMs,
     nimRoleAttempts,
     exclusionCounts,
+    rubricVersion: REELMARK_RUBRIC_VERSION,
   };
 
   const resolvedRefs = references.filter((r) => r.resolved);
@@ -1770,16 +1870,24 @@ Candidates: ${JSON.stringify(compact)}`,
     ? ` Could not verify ${unresolvedRefs.map((r) => `“${r.requestedTitle}” (${r.unresolvedReason || 'no verified catalog record'})`).join(', ')}; results rely only on resolved references.`
     : '';
   const modifierNote = modifiers.length ? ` Applied modifiers: ${modifiers.join(', ')}.` : '';
-  const refSummary = references
-    .map((r) => `${r.resolvedTitle} (${r.mediaType.replace(/_/g, ' ')})`)
-    .join(' & ');
+  const refSummary = references.length
+    ? references
+        .map((r) => `${r.resolvedTitle} (${r.mediaType.replace(/_/g, ' ')})`)
+        .join(' & ')
+    : extraction.message;
 
   const editorialNote =
-    results.length === 0
-      ? `Resolved ${refSummary}, but found insufficient verified candidates matching "${effectiveFilters.category}" and active exclusions.${modifierNote}${unresolvedNote}`
-      : fallbackUsed
-        ? `Resolved ${refSummary}. Shared traits: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote} Ranked via deterministic evidence scoring (${fallbackReason}).${unresolvedNote}`
-        : `Analyzed ${refSummary} via ${analysisNim.modelName}. Shared DNA: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote}${unresolvedNote}`;
+    references.length === 0
+      ? `${extraction.message}${
+          results.length > 0
+            ? ` Surfaced ${results.length} exploratory candidates matching "${effectiveFilters.category}".`
+            : ' No grounded recommendations matched without a valid reference.'
+        }`
+      : results.length === 0
+        ? `Resolved ${refSummary}, but found insufficient verified candidates matching "${effectiveFilters.category}" and active exclusions.${modifierNote}${unresolvedNote}`
+        : fallbackUsed
+          ? `Resolved ${refSummary}. Shared traits: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote} Ranked via deterministic evidence scoring (${fallbackReason}).${unresolvedNote}`
+          : `Analyzed ${refSummary} via ${analysisNim.modelName}. Shared DNA: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote}${unresolvedNote}`;
 
   // Deduplicate status entries cleanly while retaining the richest record per provider
   const uniqueStatuses = Array.from(
