@@ -303,14 +303,7 @@ export default function App() {
               </div>
 
               <div className="relative mx-auto max-w-5xl px-6 py-12 space-y-7">
-                <div className="space-y-3 max-w-3xl">
-                  <h1 className="font-display text-3xl sm:text-4xl font-medium tracking-tight text-[#F3F1EC] text-balance leading-[1.15]">
-                    Explore and discover what to watch next.
-                  </h1>
-                  <p className="text-sm text-[#9C9890] max-w-xl leading-relaxed">
-                    Search across cinema, television, series, documentaries, and creator content verified against independent records.
-                  </p>
-                </div>
+
 
                 {/* 7 Distinct Discovery Modes */}
                 <div className="space-y-2">
@@ -716,34 +709,7 @@ export default function App() {
                 </section>
               )}
 
-              {!loadingDiscovery && !discoveryResponse && !researchSession && (
-                <section className="grid grid-cols-1 gap-6 md:grid-cols-3 pt-2">
-                  <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-2">
-                    <div className="flex items-center gap-2 text-xs font-medium text-[#E5A93C]">
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>7 Distinct Modes</span>
-                    </div>
-                    <p className="text-xs leading-relaxed text-[#9C9890]">
-                      Switch between Quick Picks, multi-stage Deep Research, anti-mainstream Surprise Me, anchor-based
-                      Similar To, Mood Finder, Hidden Gems, and faceted Explore.
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-2">
-                    <div className="text-xs font-medium text-[#E5A93C]">Grounded &amp; Verifiable</div>
-                    <p className="text-xs leading-relaxed text-[#9C9890]">
-                      Every recommendation comes from real retrieved metadata across Wikipedia, Wikidata, TVMaze, Jikan,
-                      Internet Archive, and web search—never invented titles.
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-white/10 bg-[#16181D] p-5 space-y-2">
-                    <div className="text-xs font-medium text-[#E5A93C]">Transparent Personalization</div>
-                    <p className="text-xs leading-relaxed text-[#9C9890]">
-                      Likes and ratings refine your editable taste profile in D1, with separate Forget, Exclude, and
-                      Temporary Override controls.
-                    </p>
-                  </div>
-                </section>
-              )}
+
             </div>
           </>
         )}
