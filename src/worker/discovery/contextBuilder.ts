@@ -113,43 +113,94 @@ export interface HardConstraintSet {
   yearMin?: number;
   yearMax?: number;
   runtimeMin?: number;
+  runtimeMinExclusive?: number;
   runtimeMax?: number;
+  runtimeMaxExclusive?: number;
   country?: string;
   language?: string;
   format?: 'animation' | 'live_action' | 'hybrid';
+  /** Distinguishes explicit user/filter constraints from optional inferred signals. */
+  explicit?: {
+    year?: boolean;
+    runtime?: boolean;
+    country?: boolean;
+    language?: boolean;
+    format?: boolean;
+  };
   /** Human-readable constraints that were explicitly requested by the user. */
   requested: string[];
   /** A deterministic contradiction that should stop provider calls. */
   conflict?: string;
 }
 
+export function hasActiveHardConstraints(constraints: HardConstraintSet | undefined): boolean {
+  if (!constraints) return false;
+  return Boolean(
+    constraints.yearMin !== undefined ||
+      constraints.yearMax !== undefined ||
+      constraints.runtimeMin !== undefined ||
+      constraints.runtimeMinExclusive !== undefined ||
+      constraints.runtimeMax !== undefined ||
+      constraints.runtimeMaxExclusive !== undefined ||
+      constraints.country ||
+      constraints.language ||
+      constraints.format,
+  );
+}
+
 const COUNTRY_ALIASES: Record<string, string[]> = {
-  'united kingdom': ['united kingdom', 'british', 'uk', 'england', 'scotland', 'wales', 'northern ireland'],
-  japan: ['japan', 'japanese'],
-  france: ['france', 'french'],
-  'south korea': ['south korea', 'korean'],
-  germany: ['germany', 'german'],
-  canada: ['canada', 'canadian'],
-  australia: ['australia', 'australian'],
-  ireland: ['ireland', 'irish'],
-  india: ['india', 'indian'],
-  spain: ['spain', 'spanish'],
-  italy: ['italy', 'italian'],
-  denmark: ['denmark', 'danish'],
-  sweden: ['sweden', 'swedish'],
-  norway: ['norway', 'norwegian'],
+  'united kingdom': ['united kingdom', 'british', 'uk', 'u.k.', 'britain', 'great britain', 'england', 'scotland', 'wales', 'northern ireland', 'gb'],
+  'united states': ['united states', 'usa', 'u.s.', 'u.s.a.', 'us', 'american', 'america'],
+  japan: ['japan', 'japanese', 'jp'],
+  france: ['france', 'french', 'fr'],
+  'south korea': ['south korea', 'korea', 'korean', 'republic of korea', 'kr'],
+  germany: ['germany', 'german', 'de'],
+  canada: ['canada', 'canadian', 'ca'],
+  australia: ['australia', 'australian', 'au'],
+  ireland: ['ireland', 'irish', 'ie'],
+  india: ['india', 'indian', 'in'],
+  spain: ['spain', 'spanish', 'es'],
+  italy: ['italy', 'italian', 'it'],
+  denmark: ['denmark', 'danish', 'dk'],
+  sweden: ['sweden', 'swedish', 'se'],
+  norway: ['norway', 'norwegian', 'no'],
+  mexico: ['mexico', 'mexican', 'mx'],
+  brazil: ['brazil', 'brazilian', 'br'],
+  china: ['china', 'chinese', 'cn'],
 };
 
-function filterRuntimeLimits(runtime: DiscoveryFilters['runtime']): {min?: number; max?: number} {
+const LANGUAGE_ALIASES: Record<string, string[]> = {
+  english: ['english', 'en', 'eng'],
+  japanese: ['japanese', 'ja', 'jpn'],
+  french: ['french', 'fr', 'fra', 'fre'],
+  korean: ['korean', 'ko', 'kor'],
+  spanish: ['spanish', 'es', 'spa'],
+  german: ['german', 'de', 'deu', 'ger'],
+  italian: ['italian', 'it', 'ita'],
+  mandarin: ['mandarin', 'chinese', 'zh', 'zho', 'chi'],
+  cantonese: ['cantonese', 'yue', 'zh'],
+  hindi: ['hindi', 'hi', 'hin'],
+  portuguese: ['portuguese', 'pt', 'por'],
+  swedish: ['swedish', 'sv', 'swe'],
+  danish: ['danish', 'da', 'dan'],
+  norwegian: ['norwegian', 'no', 'nor', 'nb', 'nn'],
+};
+
+function filterRuntimeLimits(runtime: DiscoveryFilters['runtime']): {
+  min?: number;
+  minExclusive?: number;
+  max?: number;
+  maxExclusive?: number;
+} {
   switch (runtime) {
     case 'short_under_30':
-      return {max: 35};
+      return {maxExclusive: 30};
     case 'under_90':
-      return {max: 95};
+      return {maxExclusive: 90};
     case 'under_120':
-      return {max: 125};
+      return {maxExclusive: 120};
     case 'feature_120_plus':
-      return {min: 110};
+      return {min: 120};
     default:
       return {};
   }
@@ -172,10 +223,10 @@ function filterYearLimits(releasePeriod: DiscoveryFilters['releasePeriod']): {mi
 
 function inferCountryFromQuery(lower: string): string | undefined {
   const rules: Array<[RegExp, string]> = [
-    [/\b(?:british|britain|uk|united kingdom|england)\b/i, 'United Kingdom'],
+    [/\b(?:british|britain|great\s+britain|uk|u\.k\.|united\s+kingdom|england|english\s+(?:film|movie|series|drama|comedy|mystery|thriller|show))\b/i, 'United Kingdom'],
     [/\b(?:japanese|japan)\b/i, 'Japan'],
     [/\b(?:french|france)\b/i, 'France'],
-    [/\b(?:korean|south korea)\b/i, 'South Korea'],
+    [/\b(?:korean|south\s+korea)\b/i, 'South Korea'],
     [/\b(?:german|germany)\b/i, 'Germany'],
     [/\b(?:canadian|canada)\b/i, 'Canada'],
     [/\b(?:australian|australia)\b/i, 'Australia'],
@@ -186,6 +237,8 @@ function inferCountryFromQuery(lower: string): string | undefined {
     [/\b(?:danish|denmark)\b/i, 'Denmark'],
     [/\b(?:swedish|sweden)\b/i, 'Sweden'],
     [/\b(?:norwegian|norway)\b/i, 'Norway'],
+    [/\b(?:mexican|mexico)\b/i, 'Mexico'],
+    [/\b(?:brazilian|brazil)\b/i, 'Brazil'],
   ];
   for (const [pattern, country] of rules) {
     if (pattern.test(lower)) return country;
@@ -194,11 +247,25 @@ function inferCountryFromQuery(lower: string): string | undefined {
 }
 
 function inferLanguageFromQuery(lower: string): string | undefined {
-  if (/\benglish[- ]language\b|\bin english\b|\benglish spoken\b/i.test(lower)) return 'English';
-  if (/\bjapanese[- ]language\b|\bin japanese\b/i.test(lower)) return 'Japanese';
-  if (/\bfrench[- ]language\b|\bin french\b/i.test(lower)) return 'French';
-  if (/\bkorean[- ]language\b|\bin korean\b/i.test(lower)) return 'Korean';
-  if (/\bspanish[- ]language\b|\bin spanish\b/i.test(lower)) return 'Spanish';
+  const rules: Array<[RegExp, string]> = [
+    [/\benglish[- ]language\b|\bin\s+english\b|\benglish\s+spoken\b/i, 'English'],
+    [/\bjapanese[- ]language\b|\bin\s+japanese\b|\bjapanese\s+spoken\b/i, 'Japanese'],
+    [/\bfrench[- ]language\b|\bin\s+french\b|\bfrench\s+spoken\b/i, 'French'],
+    [/\bkorean[- ]language\b|\bin\s+korean\b|\bkorean\s+spoken\b/i, 'Korean'],
+    [/\bspanish[- ]language\b|\bin\s+spanish\b|\bspanish\s+spoken\b/i, 'Spanish'],
+    [/\bgerman[- ]language\b|\bin\s+german\b|\bgerman\s+spoken\b/i, 'German'],
+    [/\bitalian[- ]language\b|\bin\s+italian\b|\bitalian\s+spoken\b/i, 'Italian'],
+    [/\bmandarin[- ]language\b|\bin\s+mandarin\b|\bchinese[- ]language\b|\bin\s+chinese\b/i, 'Mandarin'],
+    [/\bcantonese[- ]language\b|\bin\s+cantonese\b/i, 'Cantonese'],
+    [/\bhindi[- ]language\b|\bin\s+hindi\b/i, 'Hindi'],
+    [/\bportuguese[- ]language\b|\bin\s+portuguese\b/i, 'Portuguese'],
+    [/\bswedish[- ]language\b|\bin\s+swedish\b/i, 'Swedish'],
+    [/\bdanish[- ]language\b|\bin\s+danish\b/i, 'Danish'],
+    [/\bnorwegian[- ]language\b|\bin\s+norwegian\b/i, 'Norwegian'],
+  ];
+  for (const [pattern, language] of rules) {
+    if (pattern.test(lower)) return language;
+  }
   return undefined;
 }
 
@@ -215,10 +282,12 @@ export function resolveHardConstraints(query: string, filters: DiscoveryFilters)
   let yearMin = filterYears.min;
   let yearMax = filterYears.max;
   let runtimeMin = filterRuntime.min;
+  let runtimeMinExclusive = filterRuntime.minExclusive;
   let runtimeMax = filterRuntime.max;
+  let runtimeMaxExclusive = filterRuntime.maxExclusive;
   let country = filters.country;
   const language = filters.language;
-  let format: HardConstraintSet['format'] =
+  const format: HardConstraintSet['format'] =
     filters.animationStyle === 'animation' || filters.animationStyle === 'live_action' || filters.animationStyle === 'hybrid'
       ? filters.animationStyle
       : undefined;
@@ -227,6 +296,7 @@ export function resolveHardConstraints(query: string, filters: DiscoveryFilters)
   if (filters.language) requested.push(`language=${filters.language}`);
   if (filters.releasePeriod) requested.push(`period=${filters.releasePeriod}`);
   if (filters.runtime && filters.runtime !== 'any') requested.push(`runtime=${filters.runtime}`);
+  if (format) requested.push(`format=${format}`);
 
   const decadeMatch = lower.match(/\b(18[0-9]0|19[2-9]0|20[0-3]0)s\b/);
   if (decadeMatch) {
@@ -253,20 +323,62 @@ export function resolveHardConstraints(query: string, filters: DiscoveryFilters)
     requested.push('release year<=1969');
   }
 
-  const underMinutes = lower.match(/\b(?:under|less\s+than|shorter\s+than|no\s+more\s+than|max(?:imum)?)\s*(\d{1,3})\s*(?:minutes?|mins?|m)\b/);
-  if (underMinutes) {
-    runtimeMax = Math.min(runtimeMax ?? Number(underMinutes[1]), Number(underMinutes[1]));
-    requested.push(`runtime<${underMinutes[1]}m`);
+  const runtimeTextWithoutNegatedMax = lower.replace(
+    /\bno\s+more\s+than\s+\d+(?:\s*(?:minutes?|mins?|m|hours?|hrs?|h))\b/g,
+    ' ',
+  );
+  const runtimeTextWithoutNegatedMin = lower.replace(
+    /\b(?:no|not)\s+(?:less|shorter)\s+than\s+\d+(?:\s*(?:minutes?|mins?|m|hours?|hrs?|h))\b/g,
+    ' ',
+  );
+
+  const strictUnderMinutes = runtimeTextWithoutNegatedMin.match(/\b(?:under|less\s+than|shorter\s+than)\s*(\d{1,3})\s*(?:minutes?|mins?|m)\b/);
+  if (strictUnderMinutes) {
+    const val = Number(strictUnderMinutes[1]);
+    runtimeMaxExclusive = Math.min(runtimeMaxExclusive ?? val, val);
+    requested.push(`runtime<${val}m`);
   }
-  const overHours = lower.match(/\b(?:over|more\s+than|longer\s+than|at\s+least)\s*(\d{1,2})\s*(?:hours?|hrs?|h)\b/);
-  if (overHours) {
-    runtimeMin = Math.max(runtimeMin ?? Number(overHours[1]) * 60, Number(overHours[1]) * 60);
-    requested.push(`runtime>${Number(overHours[1]) * 60}m`);
+  const strictUnderHours = runtimeTextWithoutNegatedMin.match(/\b(?:under|less\s+than|shorter\s+than)\s*(\d{1,2})\s*(?:hours?|hrs?|h)\b/);
+  if (strictUnderHours) {
+    const val = Number(strictUnderHours[1]) * 60;
+    runtimeMaxExclusive = Math.min(runtimeMaxExclusive ?? val, val);
+    requested.push(`runtime<${val}m`);
   }
-  const overMinutes = lower.match(/\b(?:over|more\s+than|longer\s+than|at\s+least)\s*(\d{2,3})\s*(?:minutes?|mins?|m)\b/);
-  if (overMinutes) {
-    runtimeMin = Math.max(runtimeMin ?? Number(overMinutes[1]), Number(overMinutes[1]));
-    requested.push(`runtime>${overMinutes[1]}m`);
+  const inclusiveMaxMinutes = lower.match(/\b(?:no\s+more\s+than|max(?:imum)?(?:\s+of)?)\s*(\d{1,3})\s*(?:minutes?|mins?|m)\b/);
+  if (inclusiveMaxMinutes) {
+    const val = Number(inclusiveMaxMinutes[1]);
+    runtimeMax = Math.min(runtimeMax ?? val, val);
+    requested.push(`runtime<=${val}m`);
+  }
+  const inclusiveMaxHours = lower.match(/\b(?:no\s+more\s+than|max(?:imum)?(?:\s+of)?)\s*(\d{1,2})\s*(?:hours?|hrs?|h)\b/);
+  if (inclusiveMaxHours) {
+    const val = Number(inclusiveMaxHours[1]) * 60;
+    runtimeMax = Math.min(runtimeMax ?? val, val);
+    requested.push(`runtime<=${val}m`);
+  }
+  const strictOverHours = runtimeTextWithoutNegatedMax.match(/\b(?:over|more\s+than|longer\s+than)\s*(\d{1,2})\s*(?:hours?|hrs?|h)\b/);
+  if (strictOverHours) {
+    const val = Number(strictOverHours[1]) * 60;
+    runtimeMinExclusive = Math.max(runtimeMinExclusive ?? val, val);
+    requested.push(`runtime>${val}m`);
+  }
+  const atLeastHours = lower.match(/\bat\s+least\s*(\d{1,2})\s*(?:hours?|hrs?|h)\b/);
+  if (atLeastHours) {
+    const val = Number(atLeastHours[1]) * 60;
+    runtimeMin = Math.max(runtimeMin ?? val, val);
+    requested.push(`runtime>=${val}m`);
+  }
+  const strictOverMinutes = runtimeTextWithoutNegatedMax.match(/\b(?:over|more\s+than|longer\s+than)\s*(\d{2,3})\s*(?:minutes?|mins?|m)\b/);
+  if (strictOverMinutes) {
+    const val = Number(strictOverMinutes[1]);
+    runtimeMinExclusive = Math.max(runtimeMinExclusive ?? val, val);
+    requested.push(`runtime>${val}m`);
+  }
+  const atLeastMinutes = lower.match(/\bat\s+least\s*(\d{2,3})\s*(?:minutes?|mins?|m)\b/);
+  if (atLeastMinutes) {
+    const val = Number(atLeastMinutes[1]);
+    runtimeMin = Math.max(runtimeMin ?? val, val);
+    requested.push(`runtime>=${val}m`);
   }
   const exactHours = lower.match(/\b(\d{1,2})[- ]hours?\s+(?:movie|film|runtime)\b/);
   if (exactHours) {
@@ -275,28 +387,30 @@ export function resolveHardConstraints(query: string, filters: DiscoveryFilters)
     requested.push(`runtime>=${mins}m`);
   }
 
-  // "set in Japan" describes a story setting, not the production country — strip
-  // setting phrases before inferring country-of-origin constraints.
-  const countryScopeText = lower.replace(/\b(?:set|taking\s+place|takes\s+place|based|filmed)\s+in\s+[a-z][a-z\s'-]{2,40}/gi, ' ');
+  // Strip setting/filming phrases AND explicit language phrases before inferring production country
+  // (e.g., "set in Japan" is setting, and "in Spanish" is language, not necessarily Spain).
+  const countryScopeText = lower
+    .replace(/\b(?:set|taking\s+place|takes\s+place|located|based|filmed|shot)\s+in\s+(?:[a-z][a-z'-]+(?:\s+[a-z][a-z'-]+){0,3})/gi, ' ')
+    .replace(/\b(?:in\s+(?:english|japanese|french|korean|spanish|german|italian|hindi|portuguese|mandarin|cantonese|swedish|danish|norwegian)|(?:english|japanese|french|korean|spanish|german|italian|hindi|portuguese|mandarin|cantonese|swedish|danish|norwegian)[-\s]+(?:language|spoken))\b/gi, ' ');
   const queryCountry = inferCountryFromQuery(countryScopeText);
-  if (queryCountry) {
-    country = country || queryCountry;
+  if (queryCountry && !country) {
+    country = queryCountry;
     requested.push(`country=${queryCountry}`);
   }
   const queryLanguage = inferLanguageFromQuery(lower);
   const effectiveLanguage = language || queryLanguage;
   if (queryLanguage && !language) requested.push(`language=${queryLanguage}`);
 
-  if (/\banimation\b|\banimated\b|\banime\b|\bcartoon\b/i.test(lower)) {
-    // Soft signal only: recorded as a requested preference, never a hard exclusion.
-  }
-
   let conflict: string | undefined;
   if (yearMin !== undefined && yearMax !== undefined && yearMin > yearMax) {
     conflict = `Contradictory release-date constraints: ${yearMin}–${yearMax}.`;
   }
-  if (runtimeMin !== undefined && runtimeMax !== undefined && runtimeMin > runtimeMax) {
-    conflict = `Contradictory runtime constraints: at least ${runtimeMin} minutes but no more than ${runtimeMax} minutes.`;
+  const effectiveRuntimeMin =
+    runtimeMinExclusive !== undefined ? Math.max(runtimeMin ?? -Infinity, runtimeMinExclusive + 1) : runtimeMin;
+  const effectiveRuntimeMax =
+    runtimeMaxExclusive !== undefined ? Math.min(runtimeMax ?? Infinity, runtimeMaxExclusive - 1) : runtimeMax;
+  if (effectiveRuntimeMin !== undefined && effectiveRuntimeMax !== undefined && effectiveRuntimeMin > effectiveRuntimeMax) {
+    conflict = `Contradictory runtime constraints: minimum ${effectiveRuntimeMin}m exceeds maximum ${effectiveRuntimeMax}m.`;
   }
   if (/\bblack\s+and\s+white\b/i.test(lower) && /\bcolorful\b|\bcolourful\b|\bin\s+color\b/i.test(lower)) {
     conflict = conflict || 'Contradictory visual constraints: black-and-white and colorful cannot both describe the same print.';
@@ -312,30 +426,54 @@ export function resolveHardConstraints(query: string, filters: DiscoveryFilters)
     yearMin,
     yearMax,
     runtimeMin,
+    runtimeMinExclusive,
     runtimeMax,
+    runtimeMaxExclusive,
     country,
     language: effectiveLanguage,
     format,
+    explicit: {
+      year: yearMin !== undefined || yearMax !== undefined,
+      runtime:
+        runtimeMin !== undefined ||
+        runtimeMinExclusive !== undefined ||
+        runtimeMax !== undefined ||
+        runtimeMaxExclusive !== undefined,
+      country: Boolean(country),
+      language: Boolean(effectiveLanguage),
+      format: Boolean(format),
+    },
     requested: [...new Set(requested)],
     conflict,
   };
 }
 
+function splitMetadataTokens(raw: string): string[] {
+  return raw
+    .toLowerCase()
+    .split(/[,;/|]+/)
+    .map((token) => token.trim())
+    .filter(Boolean);
+}
+
 function fieldContainsCountry(candidate: RawCandidate, country: string): boolean {
-  const wanted = country.toLowerCase();
+  if (!candidate.country) return false;
+  const wanted = country.toLowerCase().trim();
   const aliases = COUNTRY_ALIASES[wanted] || [wanted];
-  const blob = `${candidate.country || ''} ${candidate.description || ''} ${candidate.title}`.toLowerCase();
-  return aliases.some((alias) => new RegExp(`\\b${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(blob));
+  const tokens = splitMetadataTokens(candidate.country);
+  return tokens.some((token) =>
+    aliases.some((alias) => token === alias || new RegExp(`\\b${escapeRegExp(alias)}\\b`, 'i').test(token)),
+  );
 }
 
 function fieldContainsLanguage(candidate: RawCandidate, language: string): boolean {
-  const wanted = language.toLowerCase();
-  const blob = `${candidate.language || ''} ${candidate.description || ''}`.toLowerCase();
-  if (blob.includes(wanted)) return true;
-  if (wanted === 'english') return /\benglish[- ]language\b|\bin english\b|\benglish\b/i.test(blob);
-  if (wanted === 'japanese') return /\bjapanese[- ]language\b|\bin japanese\b/i.test(blob);
-  if (wanted === 'french') return /\bfrench[- ]language\b|\bin french\b/i.test(blob);
-  return false;
+  if (!candidate.language) return false;
+  const wanted = language.toLowerCase().trim();
+  const aliases = LANGUAGE_ALIASES[wanted] || [wanted];
+  const tokens = splitMetadataTokens(candidate.language);
+  return tokens.some((token) =>
+    aliases.some((alias) => token === alias || new RegExp(`\\b${escapeRegExp(alias)}\\b`, 'i').test(token)),
+  );
 }
 
 export interface HardConstraintAssessment {
@@ -360,22 +498,32 @@ export function assessHardConstraints(candidate: RawCandidate, constraints: Hard
     }
   }
 
-  if (constraints.runtimeMin !== undefined || constraints.runtimeMax !== undefined) {
+  if (
+    constraints.runtimeMin !== undefined ||
+    constraints.runtimeMinExclusive !== undefined ||
+    constraints.runtimeMax !== undefined ||
+    constraints.runtimeMaxExclusive !== undefined
+  ) {
     if (candidate.runtimeMinutes == null) {
       unverified.push('runtime');
     } else {
       if (constraints.runtimeMin !== undefined && candidate.runtimeMinutes < constraints.runtimeMin) {
         return {violation: `Runtime ${candidate.runtimeMinutes}m is below ${constraints.runtimeMin}m`, unverified};
       }
+      if (constraints.runtimeMinExclusive !== undefined && candidate.runtimeMinutes <= constraints.runtimeMinExclusive) {
+        return {violation: `Runtime ${candidate.runtimeMinutes}m is not over ${constraints.runtimeMinExclusive}m`, unverified};
+      }
       if (constraints.runtimeMax !== undefined && candidate.runtimeMinutes > constraints.runtimeMax) {
         return {violation: `Runtime ${candidate.runtimeMinutes}m exceeds ${constraints.runtimeMax}m`, unverified};
+      }
+      if (constraints.runtimeMaxExclusive !== undefined && candidate.runtimeMinutes >= constraints.runtimeMaxExclusive) {
+        return {violation: `Runtime ${candidate.runtimeMinutes}m is not under ${constraints.runtimeMaxExclusive}m`, unverified};
       }
     }
   }
 
   if (constraints.country) {
-    // Only explicit contradicting metadata is a violation; absence of country data
-    // is reported as unverified instead of silently counting as a match.
+    // Only inspect structured candidate.country metadata; never infer country from description text.
     if (candidate.country) {
       if (!fieldContainsCountry(candidate, constraints.country)) {
         return {violation: `Country of production (${candidate.country}) does not match ${constraints.country}`, unverified};
@@ -472,47 +620,10 @@ export function checkCandidateExcluded(
     }
   }
 
-  // Runtime filter checks when metadata is present
-  if (filters.runtime && filters.runtime !== 'any' && candidate.runtimeMinutes) {
-    const rt = candidate.runtimeMinutes;
-    if (filters.runtime === 'short_under_30' && rt > 35) return 'Exceeds 30m runtime filter';
-    if (filters.runtime === 'under_90' && rt > 95) return 'Exceeds 90m runtime filter';
-    if (filters.runtime === 'under_120' && rt > 125) return 'Exceeds 120m runtime filter';
-    if (filters.runtime === 'feature_120_plus' && rt < 110) return 'Under 120m runtime filter';
-  }
-
-  if (filters.animationStyle && filters.animationStyle !== 'any' && candidate.format && candidate.format !== 'unknown') {
-    if (filters.animationStyle === 'animation' && candidate.format !== 'animation') {
-      return 'Live-action excluded by animation filter';
-    }
-    if (filters.animationStyle === 'live_action' && candidate.format === 'animation') {
-      return 'Animation excluded by live-action filter';
-    }
-  }
-
-  if (filters.language && candidate.language) {
-    if (!candidate.language.toLowerCase().includes(filters.language.toLowerCase())) {
-      return `Language mismatch (${candidate.language})`;
-    }
-  }
-
-  if (filters.country && candidate.country) {
-    if (!candidate.country.toLowerCase().includes(filters.country.toLowerCase())) {
-      return `Country mismatch (${candidate.country})`;
-    }
-  }
-
-  if (filters.releasePeriod && candidate.year) {
-    const yr = candidate.year;
-    if (filters.releasePeriod === 'pre_1980' && yr >= 1980) return 'Outside pre-1980 release period';
-    if (filters.releasePeriod === '1980s_1990s' && (yr < 1980 || yr > 1999)) return 'Outside 1980s–1990s period';
-    if (filters.releasePeriod === '2000s_2010s' && (yr < 2000 || yr > 2019)) return 'Outside 2000s–2010s period';
-    if (filters.releasePeriod === '2020s' && yr < 2020) return 'Outside 2020s release period';
-  }
-
-  if (constraints) {
-    const assessment = assessHardConstraints(candidate, constraints);
-    if (assessment.violation) return assessment.violation;
+  const effectiveConstraints = constraints ?? resolveHardConstraints('', filters);
+  const assessment = assessHardConstraints(candidate, effectiveConstraints);
+  if (assessment.violation) {
+    return assessment.violation;
   }
 
   return null;
@@ -536,7 +647,12 @@ export function deterministicInterpretPrompt(
   const withoutMatches = lower.match(/(?:without|no|avoid|except|not)\s+([a-z0-9\s-]{3,28})/g) || [];
   for (const m of withoutMatches) {
     const cleaned = m.replace(/^(?:without|no|avoid|except|not)\s+/i, '').split(/[,.]/)[0].trim();
-    if (cleaned.length >= 3) {
+    if (
+      cleaned.length >= 3 &&
+      !/^(?:shows?|movies?|films?|series|anime|more\s+than|less\s+than|under|over|longer\s+than|shorter\s+than)\b/i.test(
+        cleaned,
+      )
+    ) {
       avoid.push(cleaned);
     }
   }
@@ -620,9 +736,10 @@ export function deterministicInterpretPrompt(
 
   const vagueQueryWords = new Set([
     'good', 'great', 'nice', 'something', 'anything', 'thing', 'stuff', 'tonight', 'today', 'now',
-    'please', 'pls', 'need', 'want', 'boring', 'cool', 'really', 'very', 'watch', 'watching', 'recommend',
-    'recommendation', 'recommendations', 'best', 'top', 'new', 'old', 'little', 'much', 'more', 'less',
-    'like', 'similar', 'show', 'shows', 'movie', 'movies', 'film', 'films', 'series',
+    'please', 'pls', 'need', 'want', 'boring', 'cool', 'really', 'very', 'too', 'not', 'non',
+    'watch', 'watching', 'recommend', 'recommendation', 'recommendations', 'best', 'top', 'new',
+    'old', 'little', 'much', 'more', 'less', 'like', 'similar', 'show', 'shows', 'movie', 'movies',
+    'film', 'films', 'series',
   ]);
   const keywords = lower
     .replace(/[^a-z0-9\s-]/g, ' ')
@@ -812,6 +929,30 @@ function extractEvidenceExcerpt(text: string, term: string): string | null {
   return text.toLowerCase().includes(normalized) ? text.trim().slice(0, 180) : null;
 }
 
+function genreMatchesText(genre: string, textBlob: string): boolean {
+  const clean = genre.trim().toLowerCase();
+  if (clean.length < 3) return false;
+  if (clean === 'sci-fi' || clean === 'science fiction') {
+    return /\b(?:sci[-\s]?fi|science[\s-]+fiction)\b/i.test(textBlob);
+  }
+  if (clean === 'comedy') {
+    return /\b(?:comedy|comedic|sitcom|mockumentary|satiric(?:al)?|humorous)\b/i.test(textBlob);
+  }
+  if (clean === 'thriller') {
+    return /\b(?:thriller|suspense|espionage|spy)\b/i.test(textBlob);
+  }
+  if (clean === 'documentary') {
+    return /\b(?:documentary|docuseries|non-fiction film)\b/i.test(textBlob);
+  }
+  if (clean === 'romance') {
+    return /\b(?:romance|romantic)\b/i.test(textBlob);
+  }
+  if (clean === 'animation') {
+    return /\b(?:animation|animated|stop-motion|cartoon|anime)\b/i.test(textBlob);
+  }
+  return new RegExp(`\\b${escapeRegExp(clean)}\\b`, 'i').test(textBlob);
+}
+
 function evidenceDetail(
   dimension: MatchEvidenceDetail['dimension'],
   terms: string[],
@@ -823,7 +964,28 @@ function evidenceDetail(
     candidate.sources.find((source) => source.url) ||
     candidate.sources[0];
   for (const term of terms) {
+    const clean = term.trim().toLowerCase();
     for (const field of fields) {
+      if (dimension === 'genre' && (clean === 'sci-fi' || clean === 'science fiction')) {
+        const altTerm = /\bsci[-\s]?fi\b/i.test(field.text)
+          ? 'sci-fi'
+          : /\bscience[\s-]+fiction\b/i.test(field.text)
+            ? 'science fiction'
+            : null;
+        if (altTerm) {
+          const excerpt = extractEvidenceExcerpt(field.text, altTerm);
+          if (excerpt) {
+            return {
+              dimension,
+              source: field.source,
+              field: field.field,
+              excerpt,
+              provider: provenance?.source || 'Retrieved catalog metadata',
+              sourceUrl: provenance?.url || '',
+            };
+          }
+        }
+      }
       if (phraseMatchesText(term, field.text, new Set()) === 'none') continue;
       const excerpt = extractEvidenceExcerpt(field.text, term);
       if (excerpt) {
@@ -871,7 +1033,9 @@ export function computeEvidenceScore(
   // Only include free-form query tokens in general non-Similar-To modes (never leak reference titles)
   const stopWords = new Set([
     'and', 'the', 'for', 'with', 'similar', 'like', 'movies', 'shows', 'series', 'something',
-    'find', 'want', 'more', 'mature', 'less', 'about', 'from', 'that', 'this', 'film', 'films',
+    'anything', 'find', 'want', 'more', 'mature', 'less', 'about', 'from', 'that', 'this',
+    'film', 'films', 'watch', 'watching', 'tonight', 'today', 'boring', 'good', 'great', 'best',
+    'overlooked', 'hidden', 'gems', 'weird', 'artsy', 'intimate', 'please', 'need',
   ]);
   const nonAnchorQueryTerms = hasExplicitSimilarityCues
     ? []
@@ -908,14 +1072,12 @@ export function computeEvidenceScore(
   );
   let genreScore = 0;
   for (const g of coreGenres) {
-    const clean = g.trim().toLowerCase();
-    if (clean.length >= 3 && new RegExp(`\\b${escapeRegExp(clean)}\\b`, 'i').test(`${genreBlob} ${descLower}`)) {
+    if (genreMatchesText(g, `${genreBlob} ${descLower}`)) {
       genreScore += 7;
     }
   }
   for (const g of partialGenres) {
-    const clean = g.trim().toLowerCase();
-    if (clean.length >= 3 && new RegExp(`\\b${escapeRegExp(clean)}\\b`, 'i').test(`${genreBlob} ${descLower}`)) {
+    if (genreMatchesText(g, `${genreBlob} ${descLower}`)) {
       genreScore += 3;
     }
   }
@@ -1053,14 +1215,48 @@ export function computeEvidenceScore(
   if (cappedNarrative > 0 && !evidencedDimensions.has('narrative')) cappedNarrative = 0;
   if (cappedChar > 0 && !evidencedDimensions.has('character')) cappedChar = 0;
   if (cappedMood > 0 && !evidencedDimensions.has('mood')) cappedMood = 0;
-  const evidencedDimensionCount = [
+  let evidencedDimensionCount = [
     cappedPremise > 0,
     cappedGenre > 0,
     cappedNarrative > 0,
     cappedChar > 0,
     cappedMood > 0,
   ].filter(Boolean).length;
-  const finalEvidenceTotal = cappedPremise + cappedGenre + cappedNarrative + cappedChar + cappedMood;
+  let finalEvidenceTotal = cappedPremise + cappedGenre + cappedNarrative + cappedChar + cappedMood;
+
+  // Under-specified, pure-constraint, or casual/vague prompts ("good movie", "something fun",
+  // "watch tonight not boring", "something weird and artsy") carry weak or generic inferred labels;
+  // assign bounded synopsis-backed premise baseline to curated results when no exact pool phrase matched.
+  const isUnderSpecifiedQuery =
+    premisePool.length === 0 &&
+    coreGenres.length === 0 &&
+    partialGenres.length === 0 &&
+    narrativePool.length === 0 &&
+    charPool.length === 0 &&
+    moodPool.length === 0;
+  const isCasualVagueQuery =
+    !hasExplicitSimilarityCues &&
+    /\b(?:something|anything|watch\s+tonight|not\s+boring|surprise|good\s+(?:movie|show|film)|weird\s+and\s+artsy|something\s+fun)\b/i.test(
+      query,
+    );
+  if ((isUnderSpecifiedQuery || isCasualVagueQuery) && evidenceDetails.length === 0 && c.description.trim().length >= 40) {
+    const provenance =
+      c.sources.find((source) => source.verified && source.url) ||
+      c.sources.find((source) => source.url) ||
+      c.sources[0];
+    const firstSentence = c.description.split(/(?<=[.!?])\s+/)[0]?.trim() || c.description.trim();
+    evidenceDetails.push({
+      dimension: 'premise',
+      source: 'synopsis',
+      field: 'description',
+      excerpt: firstSentence.slice(0, 180),
+      provider: provenance?.source || 'Retrieved catalog metadata',
+      sourceUrl: provenance?.url || '',
+    });
+    cappedPremise = 10;
+    evidencedDimensionCount = 1;
+    finalEvidenceTotal = 10;
+  }
 
   // Taste preferences can adjust ranking, but cannot increase semantic confidence.
   let confidence: MatchScoreBreakdown['confidence'] = 'insufficient';
@@ -1244,7 +1440,7 @@ export function constrainModelScoresToEvidence(
       ? 'high'
       : semanticEvidenceTotal >= 36 && breakdown.evidenceCount >= 2
         ? 'medium'
-        : semanticEvidenceTotal >= 14 && breakdown.evidenceCount >= 1
+        : semanticEvidenceTotal >= 7 && breakdown.evidenceCount >= 1
           ? 'low'
           : 'insufficient';
 
@@ -1302,6 +1498,25 @@ export function buildGroundedSummary(
   return `${lead} ${evidence}`.trim();
 }
 
+export function deduplicateDiscoveredTitles(results: DiscoveredTitle[]): DiscoveredTitle[] {
+  const seen = new Set<string>();
+  const out: DiscoveredTitle[] = [];
+  for (const item of results) {
+    const normalized = item.title
+      .toLowerCase()
+      .replace(
+        /\s*\((?:(?:american|british|canadian|australian|japanese|korean|south\s+korean|french|german|italian|spanish|indian|irish|danish|swedish|norwegian|mexican|brazilian|chinese)\s+)?(?:film|movie|tv series|television series|miniseries|web series|animated series|anime|documentary|short film|\d{4}[^)]*)\)\s*$/i,
+        '',
+      )
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(item);
+  }
+  return out;
+}
+
 export function deterministicScoreAndFormat(
   candidates: RawCandidate[],
   query: string,
@@ -1320,7 +1535,7 @@ export function deterministicScoreAndFormat(
     ...(similarityCues.genres || []),
   ];
 
-  const scored: DiscoveredTitle[] = [];
+  const scoredWithConstraintStatus: Array<{item: DiscoveredTitle; unverifiedCount: number}> = [];
   for (const c of candidates) {
     if (checkCandidateExcluded(c, ctx, filters, intent.avoid, [], constraints) !== null) {
       continue;
@@ -1356,6 +1571,7 @@ export function deterministicScoreAndFormat(
     const unverified = constraintAssessment.unverified;
     const caveats = unverified.map((item) => `${item} not confirmed in retrieved metadata; hard constraint remains unverified.`);
     const rationale = [evidenceRationale(breakdown), ...caveats].join(' ');
+    const constraintVerified = unverified.length === 0;
 
     const obscurityLabel: DiscoveredTitle['obscurityLabel'] =
       normalizedCandidate.popularityHint === 'mainstream'
@@ -1366,37 +1582,47 @@ export function deterministicScoreAndFormat(
             ? 'Archival / Niche'
             : 'Deep Cut';
 
-    scored.push({
-      itemKey: normalizedCandidate.normalizedKey,
-      title: normalizedCandidate.title,
-      category: normalizedCandidate.categoryHint,
-      year: normalizedCandidate.year ?? null,
-      runtimeMinutes: normalizedCandidate.runtimeMinutes ?? null,
-      country: normalizedCandidate.country ?? null,
-      language: normalizedCandidate.language ?? null,
-      creators: normalizedCandidate.creators ?? null,
-      format: normalizedCandidate.format || 'unknown',
-      genres: normalizedCandidate.genres,
-      moods: normalizedCandidate.moods.length ? normalizedCandidate.moods : intent.moods.slice(0, 6),
-      themes: normalizedCandidate.themes,
-      summary: buildGroundedSummary(normalizedCandidate, normalizedCandidate.categoryHint),
-      rationale,
-      fitFactors: [...fitFactors, ...caveats],
-      obscurityLabel,
-      availabilityHint: null,
-      posterUrl: normalizedCandidate.posterUrl ?? null,
-      sources: normalizedCandidate.sources,
-      matchScore: total,
-      confidence: breakdown.confidence,
-      scoreBreakdown: breakdown,
-      verifiedBySources: isCrediblyVerifiedBySources(
-        normalizedCandidate.title,
-        normalizedCandidate.categoryHint,
-        normalizedCandidate.sources,
-      ),
+    scoredWithConstraintStatus.push({
+      unverifiedCount: unverified.length,
+      item: {
+        itemKey: normalizedCandidate.normalizedKey,
+        title: normalizedCandidate.title,
+        category: normalizedCandidate.categoryHint,
+        year: normalizedCandidate.year ?? null,
+        runtimeMinutes: normalizedCandidate.runtimeMinutes ?? null,
+        country: normalizedCandidate.country ?? null,
+        language: normalizedCandidate.language ?? null,
+        creators: normalizedCandidate.creators ?? null,
+        format: normalizedCandidate.format || 'unknown',
+        genres: normalizedCandidate.genres,
+        moods: normalizedCandidate.moods.length ? normalizedCandidate.moods : intent.moods.slice(0, 6),
+        themes: normalizedCandidate.themes,
+        summary: buildGroundedSummary(normalizedCandidate, normalizedCandidate.categoryHint),
+        rationale,
+        fitFactors: [...fitFactors, ...caveats],
+        obscurityLabel,
+        availabilityHint: null,
+        posterUrl: normalizedCandidate.posterUrl ?? null,
+        sources: normalizedCandidate.sources,
+        matchScore: total,
+        confidence: breakdown.confidence,
+        scoreBreakdown: breakdown,
+        verifiedBySources:
+          constraintVerified &&
+          isCrediblyVerifiedBySources(
+            normalizedCandidate.title,
+            normalizedCandidate.categoryHint,
+            normalizedCandidate.sources,
+          ),
+      },
     });
   }
 
-  scored.sort((a, b) => b.matchScore - a.matchScore);
-  return scored.slice(0, limit);
+  scoredWithConstraintStatus.sort((a, b) => {
+    const aHasUnverified = a.unverifiedCount > 0 ? 1 : 0;
+    const bHasUnverified = b.unverifiedCount > 0 ? 1 : 0;
+    if (aHasUnverified !== bHasUnverified) return aHasUnverified - bHasUnverified;
+    return b.item.matchScore - a.item.matchScore;
+  });
+  return deduplicateDiscoveredTitles(scoredWithConstraintStatus.map((entry) => entry.item)).slice(0, limit);
 }

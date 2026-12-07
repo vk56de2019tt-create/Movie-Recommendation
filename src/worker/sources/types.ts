@@ -59,7 +59,10 @@ export function stripHtml(input: string | undefined | null): string {
 export function normalizeTitleKey(title: string, year?: number | null): string {
   const clean = title
     .toLowerCase()
-    .replace(/\((film|tv series|miniseries|web series|animated series|anime|documentary|short film|\d{4}[^)]*)\)/gi, '')
+    .replace(
+      /\((?:(?:american|british|canadian|australian|japanese|korean|south\s+korean|french|german|italian|spanish|indian|irish|danish|swedish|norwegian|mexican|brazilian|chinese)\s+)?(?:film|tv series|television series|miniseries|web series|animated series|anime|documentary|short film|\d{4}[^)]*)\)/gi,
+      '',
+    )
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
   return year && year > 1880 ? `${clean}::${year}` : clean;

@@ -12,3 +12,5 @@ coverage/
 # Local evaluation outputs (regenerate with `npm run eval`)
 eval_results.json
 eval_report.md
+evaluation-runs/
+

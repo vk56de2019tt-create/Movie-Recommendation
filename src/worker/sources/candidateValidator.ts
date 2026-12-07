@@ -24,6 +24,24 @@ const GENERIC_CONCEPT_TITLES = new Set([
   'film noir',
   'private investigator',
   'bounty hunter',
+  'anime',
+  'cartoon',
+  'cartoons',
+  'documentary',
+  'documentaries',
+  'movie',
+  'movies',
+  'film',
+  'films',
+  'animation',
+  'animated film',
+  'sci-fi',
+  'science fiction',
+  'horror',
+  'comedy',
+  'drama',
+  'thriller',
+  'mystery',
 ]);
 
 const SEARCH_URL_PATTERNS = [
@@ -35,6 +53,10 @@ const SEARCH_URL_PATTERNS = [
   /youtube\.com\/results/i,
   /wikipedia\.org\/w\/index\.php\?search=/i,
   /reddit\.com\/search/i,
+];
+
+const DIRECTORY_URL_PATTERNS = [
+  /\/(?:category|categories|genre|genres|collections?|tags?|topics?|browse)\//i,
 ];
 
 const TRUSTED_CATALOG_HOSTS: Record<string, RegExp> = {
@@ -78,7 +100,10 @@ function normalizeCatalogTitle(title: string): string {
   return title
     .toLowerCase()
     .replace(/\s*\((?:19|20)\d{2}[^)]*\)\s*$/, '')
-    .replace(/\s*\((?:film|movie|tv series|television series|anime)\)\s*$/, '')
+    .replace(
+      /\s*\((?:(?:american|british|canadian|australian|japanese|korean|south\s+korean|french|german|italian|spanish|indian|irish|danish|swedish|norwegian|mexican|brazilian|chinese)\s+)?(?:film|movie|tv series|television series|miniseries|animated series|anime|web series|documentary|short film)\)\s*$/,
+      '',
+    )
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 }
@@ -153,7 +178,11 @@ export function classifyMediaType(
 ): string {
   const blob = `${title} ${description}`.toLowerCase();
 
-  if (/\bminiseries\b|\blimited series\b|\bmini-series\b/.test(blob)) {
+  if (
+    /\bminiseries\b|\blimited series\b|\bmini-series\b|\btelevision serial\b|\btv serial\b|\b(?:\d+|two|three|four|five|six|seven|eight)-part\s+(?:television\s+)?(?:drama|thriller|series|serial)\b/.test(
+      blob,
+    )
+  ) {
     return 'miniseries';
   }
   if (/\bweb series\b|\bwebseries\b|\byoutube series\b/.test(blob)) {
@@ -206,16 +235,40 @@ export function classifyMediaType(
 
 export function isListicleOrArticleTitle(title: string): boolean {
   const lower = title.trim().toLowerCase();
-  if (/^\d+\s+(?:[a-z-]+\s+){0,4}(?:best|top|greatest|must[- ]see|essential|hidden|underrated|great)\b.*\b(movies?|films?|shows?|series|documentar(y|ies))\b/.test(lower)) {
+  if (
+    /^\d+\s+(?:[a-z'-]+\s+){0,5}(?:movies?|films?|shows?|tv\s+shows?|series|sitcoms?|comed(?:y|ies)|thrillers?|horrors?|dramas?|documentar(?:y|ies)|animes?|cartoons?)\b/.test(
+      lower,
+    )
+  ) {
     return true;
   }
-  if (/^\d+\s+(best|top|great|shows|movies|films|series|hidden|underrated)\b/.test(lower)) {
+  if (/^\d+\s+(best|top|great|shows|movies|films|series|hidden|underrated|hilarious)\b/.test(lower)) {
+    return true;
+  }
+  if (
+    /^(?:the\s+)?(?:best|top|greatest|popular(?:\s+and\s+underrated)?|underrated|overrated|essential|must[- ]watch|hilarious|funny)\s+(?:[a-z'-]+\s+){0,4}(?:movies?|films?|tv\s+shows?|shows?|series|sitcoms?|comed(?:y|ies)|thrillers?|horrors?|dramas?|documentar(?:y|ies)|animes?|cartoons?)\b/.test(
+      lower,
+    ) ||
+    /^(?:the\s+)?(?:ultimate|complete|definitive|essential|comprehensive)\s+list\s+of\b/.test(lower)
+  ) {
+    return true;
+  }
+  if (/\bto\s+watch\s+(?:right\s+now|tonight|on\s+|if\s+you\s+love)\b/.test(lower)) {
+    return true;
+  }
+  if (/^the\s+(?:death|rise|fall|history|evolution|problem)\s+of\s+the\s+[a-z\s-]{2,40}\b(?:sitcom|comedy|thriller|horror|genre|cinema)\b/.test(lower)) {
     return true;
   }
   if (/\b(shows like|movies like|series like|similar to|if you liked|best shows to watch|watch next|recommended if)\b/.test(lower)) {
     return true;
   }
   if (/\b(review|recap|ending explained|season \d+ release|cast and characters|trailer)\b/.test(lower)) {
+    return true;
+  }
+  if (
+    /^(?:watch\s+)?free\b.*\b(?:movies?|films?|tv\s+shows?|shows?|series)\b/.test(lower) ||
+    /\btv\s+shows?\s*(?:&|and)\s*movies\b/.test(lower)
+  ) {
     return true;
   }
   return false;
@@ -233,6 +286,13 @@ export function matchesRequestedCategory(candidateCategory: string, requestedCat
       candidateCategory === 'movies' ||
       candidateCategory === 'independent_films' ||
       candidateCategory === 'documentaries' ||
+      candidateCategory === 'short_films'
+    );
+  }
+  if (requestedCategory === 'independent_films') {
+    return (
+      candidateCategory === 'independent_films' ||
+      candidateCategory === 'movies' ||
       candidateCategory === 'short_films'
     );
   }
@@ -352,10 +412,13 @@ export function validateWatchableCandidate(
     return {valid: false, reason: 'Non-watchable medium (video or tabletop game)', classifiedCategory: 'unknown'};
   }
 
-  // Reject search-result URLs
+  // Reject search-result & streaming directory/category URLs
   for (const src of candidate.sources) {
-    if (SEARCH_URL_PATTERNS.some((re) => re.test(src.url))) {
-      return {valid: false, reason: 'Search-result page URL', classifiedCategory: 'unknown'};
+    if (
+      SEARCH_URL_PATTERNS.some((re) => re.test(src.url)) ||
+      DIRECTORY_URL_PATTERNS.some((re) => re.test(src.url))
+    ) {
+      return {valid: false, reason: 'Search-result or directory category page URL', classifiedCategory: 'unknown'};
     }
   }
 
@@ -364,12 +427,21 @@ export function validateWatchableCandidate(
     return {valid: false, reason: 'Listicle or review article, not a watchable title', classifiedCategory: 'unknown'};
   }
 
+  // Reject raw TV broadcast replays, timestamped news airings, and VHS/DVD archival rips
+  if (
+    /\b(?:replay\s*:|broadcast\s+replay|news\s+replay|\bvhs\s*rip\b|\bdvd\s*rip\b|\btv\s*rip\b)\b/i.test(title) ||
+    /\b\d{1,2}:\d{2}\s*(?:am|pm)\b/i.test(title) ||
+    /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},\s+\d{4}\b/i.test(title)
+  ) {
+    return {valid: false, reason: 'Broadcast replay or raw archival rip, not a standalone work', classifiedCategory: 'unknown'};
+  }
+
   // Reject biography / person pages & fictional character pages
   const isCatalogEntry = candidate.sources.some((s) =>
     s.source === 'TVMaze' || s.source === 'TMDB' || s.source === 'Jikan / MyAnimeList',
   );
   if (
-    /\b(?:is|was)\s+(?:an?\s+)?(?:[a-z,-]+\s+){0,4}(?:voice\s+)?(?:actor|actress|film\s+director|director|producer|screenwriter|playwright|filmmaker|novelist|author|singer|musician|comedian|animator|illustrator|cinematographer|composer|journalist|adr\s+director)\b/i.test(
+    /\b(?:is|was)\s+(?:an?\s+)?(?:[a-z,-]+\s+){0,4}(?:voice\s+)?(?:actor|actress|film\s+director|director|producer|screenwriter|playwright|filmmaker|novelist|author|singer|musician|comedian|animator|illustrator|cinematographer|composer|journalist|adr\s+director|linguist|professor|academic|scientist|physicist|biologist|historian|critic|politician|activist|psychologist|philosopher|researcher|scholar)\b/i.test(
       descLower,
     ) ||
     /\(?\s*born\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)|\d{4})/i.test(

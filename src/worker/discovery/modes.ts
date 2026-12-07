@@ -4,9 +4,12 @@ import type {
   DiscoveryFilters,
   DiscoveryMode,
   DiscoveryResponse,
+  ExclusionDiagnosticCounts,
   InterpretedIntent,
+  NimRoleAttemptDiagnostic,
   ProviderStatusCategory,
   SourceProviderStatus,
+  StageTimingsMs,
   TemporaryOverrides,
 } from '../../shared/types';
 import {resolveRuntimeConfig} from '../config';
@@ -32,14 +35,17 @@ import {
 import {mergeRawCandidates, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
+  assessHardConstraints,
+  buildGroundedSummary,
   checkCandidateExcluded,
   computeEvidenceScore,
   constrainModelScoresToEvidence,
+  deduplicateDiscoveredTitles,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
-  buildGroundedSummary,
   evidenceFitFactors,
   evidenceRationale,
+  hasActiveHardConstraints,
   loadWorkspaceDiscoveryContext,
   recheckDiscoveredTitles,
   resolveHardConstraints,
@@ -95,9 +101,67 @@ const EXPLORE_PRESETS: Record<string, string[]> = {
   unusual_docs: ['unusual observational documentary film', 'bizarre true story documentary'],
   indie_animation: ['independent animated short film festival', 'stop motion animated feature'],
   international_mystery: ['international mystery miniseries noir', 'european psychological thriller series'],
-  creator_essays: ['longform video essay web series documentary', 'independent youtube documentary series'],
+  creator_essays: ['video essay web series', 'youtube documentary series'],
   archival_cinema: ['archival experimental film 1960s 1970s', 'public domain cult film'],
 };
+
+const SURPRISE_GENERIC_WORDS = new Set([
+  'good', 'great', 'best', 'nice', 'cool', 'fun', 'movie', 'movies', 'film', 'films',
+  'show', 'shows', 'series', 'watch', 'anything', 'something', 'surprise', 'recommend',
+  'recommendations', 'for', 'the', 'and', 'with', 'tonight', 'today', 'please',
+]);
+
+export function shouldSearchJikan(
+  query: string,
+  filters: DiscoveryFilters,
+  mode: DiscoveryMode,
+  explorePreset?: string,
+): boolean {
+  const lower = query.toLowerCase();
+  if (filters.category === 'anime' || filters.category === 'animated_series' || filters.category === 'cartoons') {
+    return true;
+  }
+  if (filters.animationStyle === 'animation' || filters.animationStyle === 'hybrid') {
+    return true;
+  }
+  if (filters.animationStyle === 'live_action') {
+    return false;
+  }
+  if (
+    [
+      'television_series',
+      'documentaries',
+      'miniseries',
+      'web_series',
+      'independent_films',
+      'youtube_videos',
+      'online_creator_content',
+      'educational_videos',
+    ].includes(filters.category)
+  ) {
+    return /\b(?:anime|manga|studio ghibli|japanese animation)\b/.test(lower);
+  }
+  if (mode === 'explore' && explorePreset && ['forgotten_cartoons', 'indie_animation'].includes(explorePreset)) {
+    return true;
+  }
+  if (/\b(?:anime|manga|animated|animation|cartoon|studio ghibli|miyazaki|japan|japanese)\b/.test(lower)) {
+    return true;
+  }
+  return mode === 'surprise_me' && filters.category === 'everything';
+}
+
+function skippedJikanResult(): {candidates: RawCandidate[]; status: SourceProviderStatus} {
+  return {
+    candidates: [],
+    status: {
+      provider: 'Jikan (MAL)',
+      category: 'structured_catalog',
+      status: 'not_run',
+      statusCategory: 'not_run',
+      resultCount: 0,
+    },
+  };
+}
 
 async function interpretWithNimOrFallback(
   nim: NimClient,
@@ -115,6 +179,7 @@ async function interpretWithNimOrFallback(
   latencyMs?: number;
   fallbackReason?: string;
   errorType?: NimErrorType;
+  nimAttempt?: NimRoleAttemptDiagnostic;
 }> {
   const fallback = deterministicInterpretPrompt(query, filters.category, filters, overrides);
   const analysisNim = nim.forRole('analysis');
@@ -156,7 +221,7 @@ async function interpretWithNimOrFallback(
   "anchorTitles": string[],
   "searchQueries": string[]
 }
-Generate 3 concise, high-signal searchQueries tailored for Wikipedia, TVMaze, Internet Archive, anime, and web search. Never invent titles in searchQueries unless they are anchorTitles explicitly named by the user.`;
+Generate 3 concise, plain-keyword searchQueries (2-6 words each) for Wikipedia, TVMaze, Internet Archive, anime, and web search. NEVER include "List of", "site:", URLs, or "under X minutes" operators in searchQueries, and never invent titles unless they are anchorTitles explicitly named by the user.`;
 
   const userPrompt = `Mode: ${mode}
 Category: ${filters.category}${filters.customCategoryDetail ? ` (${filters.customCategoryDetail})` : ''}
@@ -172,25 +237,50 @@ Hard Exclusions (avoid): ${ctx.exclusions.map((e) => e.value).join(', ') || 'non
     timeoutMs: 16000,
   });
 
+  const emptyButValid = res.ok && !res.data;
+  const resolvedStatusCategory: ProviderStatusCategory = emptyButValid
+    ? 'zero_results'
+    : (res.statusCategory || (res.ok ? 'ok' : 'invalid_response'));
+  const nimAttempt: NimRoleAttemptDiagnostic = {
+    role: 'analysis',
+    primaryModel: res.primaryModel || analysisNim.modelName,
+    modelUsed: res.modelUsed,
+    fallbackModelUsed: res.fallbackModelUsed,
+    statusCategory: resolvedStatusCategory,
+    latencyMs: res.latencyMs,
+    attemptCount: res.attemptCount ?? 1,
+    ok: Boolean(res.ok && res.data),
+  };
+
   if (!res.ok || !res.data) {
-    const emptyButValid = res.ok && !res.data;
     return {
       intent: fallback,
       providerLabel: res.providerLabel,
       analysisSuccess: false,
-      statusCategory: emptyButValid ? 'zero_results' : (res.statusCategory || 'invalid_response'),
+      statusCategory: resolvedStatusCategory,
       latencyMs: res.latencyMs,
       fallbackReason: emptyButValid
         ? 'NVIDIA NIM analysis returned a valid but empty interpretation; deterministic intent used.'
         : res.errorMessage,
       errorType: emptyButValid ? undefined : res.errorType,
+      nimAttempt,
     };
   }
+
+  const sanitizeNimSearchQuery = (raw: string): string =>
+    raw
+      .replace(/\bsite:\S+/gi, '')
+      .replace(/^list\s+of\s+/i, '')
+      .replace(/\b(?:runtime\s*)?(?:under|over|less\s+than|more\s+than)\s+\d+\s*(?:min(?:utes?)?|m)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
 
   const nimMoods = asStringArray(res.data.moods);
   const nimGenres = asStringArray(res.data.genres);
   const nimThemes = asStringArray(res.data.themes);
-  const nimSearchQueries = asStringArray(res.data.searchQueries);
+  const nimSearchQueries = asStringArray(res.data.searchQueries)
+    .map(sanitizeNimSearchQuery)
+    .filter((q) => q.length >= 3);
   return {
     intent: {
       moods: nimMoods.length ? nimMoods : fallback.moods,
@@ -217,6 +307,7 @@ Hard Exclusions (avoid): ${ctx.exclusions.map((e) => e.value).join(', ') || 'non
     analysisSuccess: true,
     statusCategory: res.statusCategory || 'ok',
     latencyMs: res.latencyMs,
+    nimAttempt,
   };
 }
 
@@ -244,6 +335,7 @@ async function rankWithNimOrFallback(
   fallbackUsed: boolean;
   fallbackReason?: string;
   nimErrorType?: NimErrorType;
+  nimAttempt?: NimRoleAttemptDiagnostic;
 }> {
   const deterministic = recheckDiscoveredTitles(
     deterministicScoreAndFormat(candidates, query, evidenceIntent, ctx, filters, modeBoost, limit, {}, constraints),
@@ -325,6 +417,17 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     }>;
   }>(systemPrompt, userPrompt, budget, {temperature: 0.25, maxTokens: 8192, timeoutMs: 24000});
 
+  const nimAttempt: NimRoleAttemptDiagnostic = {
+    role: 'ranking',
+    primaryModel: res.primaryModel || rankingNim.modelName,
+    modelUsed: res.modelUsed,
+    fallbackModelUsed: res.fallbackModelUsed,
+    statusCategory: res.statusCategory || (res.ok ? 'ok' : 'invalid_response'),
+    latencyMs: res.latencyMs,
+    attemptCount: res.attemptCount ?? 1,
+    ok: Boolean(res.ok && res.data?.picks?.length),
+  };
+
   if (!res.ok) {
     const reason = res.errorMessage || priorError.reason || 'NVIDIA NIM ranking did not return valid picks.';
     return {
@@ -337,6 +440,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       fallbackUsed: true,
       fallbackReason: reason,
       nimErrorType: res.errorType || priorError.type || 'invalid_response',
+      nimAttempt,
     };
   }
 
@@ -351,11 +455,12 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       latencyMs: res.latencyMs,
       fallbackUsed: true,
       fallbackReason: reason,
+      nimAttempt,
     };
   }
 
   const seenIndices = new Set<number>();
-  const groundedResults: DiscoveredTitle[] = [];
+  const groundedWithConstraintStatus: Array<{item: DiscoveredTitle; unverifiedCount: number}> = [];
 
   for (const pick of res.data.picks) {
     if (
@@ -369,6 +474,8 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     seenIndices.add(pick.index);
     const raw = rankPool[pick.index];
     const classified = classifyMediaType(raw.title, raw.description, raw.categoryHint);
+    const constraintAssessment = assessHardConstraints(raw, constraints);
+    if (constraintAssessment.violation) continue;
     const detBreak = computeEvidenceScore(raw, query, evidenceIntent, ctx, filters, modeBoost);
     const modelScores = validateModelEvidenceScores({
       premiseSimilarity: pick.premiseSimilarity,
@@ -384,46 +491,66 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     const confidence = breakdown.confidence;
     if (rawScore < 7 || (breakdown.evidenceDetails || []).length === 0) continue;
 
-    groundedResults.push({
-      itemKey: raw.normalizedKey,
-      title: raw.title,
-      category: classified,
-      year: raw.year ?? null,
-      runtimeMinutes: raw.runtimeMinutes ?? null,
-      country: raw.country ?? null,
-      language: raw.language ?? null,
-      creators: raw.creators ?? null,
-      format: raw.format || 'unknown',
-      genres: raw.genres,
-      moods: raw.moods.length ? raw.moods : intent.moods.slice(0, 6),
-      themes: raw.themes,
-      summary: buildGroundedSummary(raw, classified),
-      rationale: evidenceRationale(breakdown),
-      fitFactors: evidenceFitFactors(breakdown),
-      obscurityLabel:
-        raw.popularityHint === 'mainstream'
-          ? 'Mainstream'
-          : raw.popularityHint === 'cult_indie'
-            ? 'Cult / Indie'
-            : raw.sources.some((source) => source.source === 'Internet Archive')
-              ? 'Archival / Niche'
-              : 'Deep Cut',
-      availabilityHint: null,
-      posterUrl: raw.posterUrl ?? null,
-      sources: raw.sources,
-      matchScore: rawScore,
-      confidence,
-      scoreBreakdown: breakdown,
-      verifiedBySources: isCrediblyVerifiedBySources(raw.title, classified, raw.sources),
+    const unverified = constraintAssessment.unverified;
+    const caveats = unverified.map((item) => `${item} not confirmed in retrieved metadata; hard constraint remains unverified.`);
+    const rationale = [evidenceRationale(breakdown), ...caveats].join(' ');
+    const fitFactors = [...evidenceFitFactors(breakdown), ...caveats];
+    const constraintVerified = unverified.length === 0;
+
+    groundedWithConstraintStatus.push({
+      unverifiedCount: unverified.length,
+      item: {
+        itemKey: raw.normalizedKey,
+        title: raw.title,
+        category: classified,
+        year: raw.year ?? null,
+        runtimeMinutes: raw.runtimeMinutes ?? null,
+        country: raw.country ?? null,
+        language: raw.language ?? null,
+        creators: raw.creators ?? null,
+        format: raw.format || 'unknown',
+        genres: raw.genres,
+        moods: raw.moods.length ? raw.moods : intent.moods.slice(0, 6),
+        themes: raw.themes,
+        summary: buildGroundedSummary(raw, classified),
+        rationale,
+        fitFactors,
+        obscurityLabel:
+          raw.popularityHint === 'mainstream'
+            ? 'Mainstream'
+            : raw.popularityHint === 'cult_indie'
+              ? 'Cult / Indie'
+              : raw.sources.some((source) => source.source === 'Internet Archive')
+                ? 'Archival / Niche'
+                : 'Deep Cut',
+        availabilityHint: null,
+        posterUrl: raw.posterUrl ?? null,
+        sources: raw.sources,
+        matchScore: rawScore,
+        confidence,
+        scoreBreakdown: breakdown,
+        verifiedBySources: constraintVerified && isCrediblyVerifiedBySources(raw.title, classified, raw.sources),
+      },
     });
-    if (groundedResults.length >= limit) break;
   }
 
-  const finalGrounded = recheckDiscoveredTitles(groundedResults, constraints);
+  groundedWithConstraintStatus.sort((a, b) => {
+    const aHasUnverified = a.unverifiedCount > 0 ? 1 : 0;
+    const bHasUnverified = b.unverifiedCount > 0 ? 1 : 0;
+    if (aHasUnverified !== bHasUnverified) return aHasUnverified - bHasUnverified;
+    return b.item.matchScore - a.item.matchScore;
+  });
+
+  const finalGrounded = deduplicateDiscoveredTitles(
+    recheckDiscoveredTitles(
+      groundedWithConstraintStatus.map((entry) => entry.item),
+      constraints,
+    ),
+  );
   if (finalGrounded.length === 0) {
     const reason = 'NIM ranking returned no verified picks above minimum confidence threshold.';
     return {
-      results: recheckDiscoveredTitles(deterministic, constraints),
+      results: deterministic,
       editorialNote: `Ranked via deterministic evidence scoring (${reason}).`,
       providerLabel: 'deterministic-metadata-fallback',
       rankingSuccess: false,
@@ -432,10 +559,9 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       fallbackUsed: true,
       fallbackReason: reason,
       nimErrorType: 'invalid_response',
+      nimAttempt: {...nimAttempt, ok: false, statusCategory: 'invalid_response'},
     };
   }
-
-  finalGrounded.sort((a, b) => b.matchScore - a.matchScore);
 
   return {
     results: finalGrounded.slice(0, limit),
@@ -445,6 +571,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     statusCategory: res.statusCategory || 'ok',
     latencyMs: res.latencyMs,
     fallbackUsed: false,
+    nimAttempt,
   };
 }
 
@@ -522,6 +649,17 @@ export async function executeDiscoveryMode(
     return response;
   }
 
+  const requestStartedAt = Date.now();
+  const stageTimingsMs: StageTimingsMs = {};
+  const nimRoleAttempts: NimRoleAttemptDiagnostic[] = [];
+  const exclusionCounts: ExclusionDiagnosticCounts = {
+    totalCandidatesConsidered: 0,
+    hardConstraintViolations: 0,
+    insufficientMetadataExcluded: 0,
+    validationRejected: 0,
+    otherExcluded: 0,
+  };
+
   const inferredCategory = mediaConstraint.category;
   const filters =
     inferredCategory === payload.filters.category
@@ -544,7 +682,9 @@ export async function executeDiscoveryMode(
     ...adapters.sources,
   };
   const overrides = payload.overrides || {};
+  const ctxStarted = Date.now();
   const ctx = await loadWorkspaceDiscoveryContext(env.DB, workspaceId, overrides);
+  stageTimingsMs.contextLoad = Date.now() - ctxStarted;
 
   const effectiveQuery =
     payload.query.trim() ||
@@ -554,6 +694,7 @@ export async function executeDiscoveryMode(
         ? (EXPLORE_PRESETS[payload.explorePreset || 'forgotten_cartoons'] || EXPLORE_PRESETS.forgotten_cartoons)[0]
         : 'critically acclaimed independent film or series');
 
+  const intentStarted = Date.now();
   const intentOutcome = await interpretWithNimOrFallback(
     nim,
     payload.mode,
@@ -563,33 +704,67 @@ export async function executeDiscoveryMode(
     ctx,
     budget,
   );
+  stageTimingsMs.intentInterpretation = Date.now() - intentStarted;
+  stageTimingsMs.nimAnalysis = intentOutcome.latencyMs;
+  if (intentOutcome.nimAttempt) {
+    nimRoleAttempts.push(intentOutcome.nimAttempt);
+  }
   const intent = intentOutcome.intent;
   const evidenceIntent = deterministicInterpretPrompt(effectiveQuery, filters.category, filters, overrides);
 
   const statuses: SourceProviderStatus[] = [];
   let rawPool: RawCandidate[] = [];
   let modeBoost: 'balanced' | 'obscurity' | 'mood' | 'serendipity' = 'balanced';
+  const useJikan = shouldSearchJikan(effectiveQuery, filters, payload.mode, payload.explorePreset);
+  const decadeHint =
+    hardConstraints.yearMin && hardConstraints.yearMax && hardConstraints.yearMax - hardConstraints.yearMin <= 15
+      ? `${hardConstraints.yearMin}s`
+      : hardConstraints.yearMin && hardConstraints.yearMax && hardConstraints.yearMin === hardConstraints.yearMax
+        ? `${hardConstraints.yearMin}`
+        : '';
+  const constraintTail = [decadeHint, hardConstraints.country].filter(Boolean).join(' ');
 
+  const fetchStarted = Date.now();
   if (payload.mode === 'surprise_me') {
     const randomSeed = SURPRISE_SEEDS[Math.floor(Math.random() * SURPRISE_SEEDS.length)];
-    const seedQuery = payload.query.trim() ? `${payload.query.trim()} obscure` : randomSeed;
-    const [ia, wiki, jikan, web] = await Promise.all([
+    const meaningfulTokens = payload.query
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3 && !SURPRISE_GENERIC_WORDS.has(t));
+    const hasSpecificIntent = meaningfulTokens.length > 0 || hasActiveHardConstraints(hardConstraints);
+    const seedQuery = hasSpecificIntent
+      ? `${payload.query.trim()} obscure`.trim()
+      : /\b(?:fun|funny|comedy|light|upbeat|entertaining)\b/i.test(payload.query)
+        ? 'acclaimed comedy adventure film series'
+        : filters.category === 'movies' || /\b(?:movie|film)\b/i.test(payload.query)
+          ? 'acclaimed independent feature film'
+          : randomSeed;
+    const [ia, wiki, tv, jikan, web] = await Promise.all([
       sources.searchInternetArchive(seedQuery, filters.category, env, budget, 6),
       sources.searchWikipedia(seedQuery, filters.category, env, budget, 6),
-      sources.searchJikan(seedQuery, env, budget, 5),
+      sources.searchTVMaze(seedQuery, env, budget, 6),
+      useJikan ? sources.searchJikan(seedQuery, env, budget, 5) : Promise.resolve(skippedJikanResult()),
       sources.searchWeb(`${seedQuery} hidden gem`, filters.category, env, budget),
     ]);
-    statuses.push(ia.status, wiki.status, jikan.status, ...web.statuses);
-    rawPool = [...ia.candidates, ...wiki.candidates, ...jikan.candidates, ...web.candidates];
+    statuses.push(ia.status, wiki.status, tv.status, jikan.status, ...web.statuses);
+    rawPool = [...ia.candidates, ...wiki.candidates, ...tv.candidates, ...jikan.candidates, ...web.candidates];
     modeBoost = 'serendipity';
   } else if (payload.mode === 'hidden_gems') {
-    const q1 = intent.searchQueries[0] || effectiveQuery;
+    const qBase = (intent.searchQueries[0] || effectiveQuery)
+      .replace(/\b(?:overlooked|hidden|gems?|underrated)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim() || effectiveQuery;
+    const q1 =
+      constraintTail && !qBase.toLowerCase().includes(constraintTail.toLowerCase())
+        ? `${qBase} ${constraintTail}`.trim()
+        : qBase;
+    const wikiQuery = constraintTail ? `${q1} film` : `${q1} film OR cult`;
     const [ia, wd, wiki, jikan, web] = await Promise.all([
       sources.searchInternetArchive(q1, filters.category, env, budget, 6),
-      sources.searchWikidata(`${q1} independent`, filters.category, env, budget, 6),
-      sources.searchWikipedia(`${q1} independent film OR cult`, filters.category, env, budget, 6),
-      sources.searchJikan(q1, env, budget, 5),
-      sources.searchWeb(`${q1} obscure underrated`, filters.category, env, budget),
+      sources.searchWikidata(`${q1}`, filters.category, env, budget, 6),
+      sources.searchWikipedia(wikiQuery, filters.category, env, budget, 6),
+      useJikan ? sources.searchJikan(q1, env, budget, 5) : Promise.resolve(skippedJikanResult()),
+      sources.searchWeb(`${q1} underrated film`, filters.category, env, budget),
     ]);
     statuses.push(ia.status, wd.status, wiki.status, jikan.status, ...web.statuses);
     rawPool = [...ia.candidates, ...wd.candidates, ...wiki.candidates, ...jikan.candidates, ...web.candidates];
@@ -600,7 +775,7 @@ export async function executeDiscoveryMode(
     const [wiki, tv, jikan, tmdb, web] = await Promise.all([
       sources.searchWikipedia(moodQuery, filters.category, env, budget, 7),
       sources.searchTVMaze(moodTerms || effectiveQuery, env, budget, 6),
-      sources.searchJikan(moodQuery, env, budget, 5),
+      useJikan ? sources.searchJikan(moodQuery, env, budget, 5) : Promise.resolve(skippedJikanResult()),
       sources.searchOptionalTmdb(moodQuery, env, budget, 5),
       sources.searchWeb(`${moodQuery} film OR series`, filters.category, env, budget),
     ]);
@@ -617,26 +792,48 @@ export async function executeDiscoveryMode(
     ]
       .filter(Boolean)
       .join(' ');
-    const [wiki, ia, tv, jikan, web] = await Promise.all([
+    const isCreatorExplore = payload.explorePreset === 'creator_essays';
+    const [wiki, ia, tv, jikan, yt, web] = await Promise.all([
       sources.searchWikipedia(facetQuery, filters.category, env, budget, 6),
       sources.searchInternetArchive(facetQuery, filters.category, env, budget, 6),
       sources.searchTVMaze(facetQuery, env, budget, 5),
-      sources.searchJikan(facetQuery, env, budget, 5),
+      useJikan ? sources.searchJikan(facetQuery, env, budget, 5) : Promise.resolve(skippedJikanResult()),
+      isCreatorExplore
+        ? sources.searchOptionalYouTube(facetQuery, env, budget, 5)
+        : Promise.resolve({
+            candidates: [] as RawCandidate[],
+            status: {
+              provider: 'YouTube Data API (Optional)',
+              category: 'optional_api' as const,
+              status: 'not_run' as const,
+              statusCategory: 'not_run' as const,
+              resultCount: 0,
+            },
+          }),
       sources.searchWeb(facetQuery, filters.category, env, budget),
     ]);
-    statuses.push(wiki.status, ia.status, tv.status, jikan.status, ...web.statuses);
-    rawPool = [...wiki.candidates, ...ia.candidates, ...tv.candidates, ...jikan.candidates, ...web.candidates];
+    statuses.push(wiki.status, ia.status, tv.status, jikan.status, yt.status, ...web.statuses);
+    rawPool = [...wiki.candidates, ...ia.candidates, ...tv.candidates, ...jikan.candidates, ...yt.candidates, ...web.candidates];
     modeBoost = 'obscurity';
   } else {
     // quick_picks: Fast parallel multi-source curation across catalogs + general WebSearchAdapter
-    const q = intent.searchQueries[0] || effectiveQuery;
+    const baseQ = intent.searchQueries[0] || effectiveQuery;
+    const categoryQueryTag =
+      filters.category === 'miniseries' && !/\bminiseries|mini-series|limited series\b/i.test(baseQ)
+        ? 'miniseries'
+        : filters.category === 'short_films' && !/\bshort\b/i.test(baseQ)
+          ? 'short film'
+          : filters.category === 'documentaries' && !/\bdocumentar/i.test(baseQ)
+            ? 'documentary'
+            : '';
+    const q = categoryQueryTag ? `${baseQ} ${categoryQueryTag}`.trim() : baseQ;
     const isCreatorCategory = ['youtube_videos', 'online_creator_content', 'web_series', 'educational_videos'].includes(
       filters.category,
     );
     const [wiki, tv, jikan, ia, tmdb, yt, web] = await Promise.all([
       sources.searchWikipedia(q, filters.category, env, budget, 7),
       sources.searchTVMaze(q, env, budget, 6),
-      sources.searchJikan(q, env, budget, 5),
+      useJikan ? sources.searchJikan(q, env, budget, 5) : Promise.resolve(skippedJikanResult()),
       sources.searchInternetArchive(q, filters.category, env, budget, 4),
       sources.searchOptionalTmdb(q, env, budget, 5),
       isCreatorCategory
@@ -651,9 +848,7 @@ export async function executeDiscoveryMode(
               resultCount: 0,
             },
           }),
-      runtimeCfg.serper.configured || isCreatorCategory
-        ? sources.searchWeb(q, filters.category, env, budget)
-        : Promise.resolve({candidates: [], statuses: []}),
+      sources.searchWeb(q, filters.category, env, budget),
     ]);
     statuses.push(wiki.status, tv.status, jikan.status, ia.status, tmdb.status, yt.status, ...web.statuses);
     rawPool = [
@@ -665,7 +860,15 @@ export async function executeDiscoveryMode(
       ...yt.candidates,
       ...web.candidates,
     ];
-    // Concise keyword fallback on TVMaze when multi-word phrase query yielded empty
+    // Secondary Wikipedia search + concise TVMaze keyword fallback when needed
+    const altQuery = intent.searchQueries.find(
+      (candidateQ) => candidateQ.trim().toLowerCase() !== baseQ.trim().toLowerCase(),
+    );
+    if (altQuery && budget.canSpend(2)) {
+      const extraWiki = await sources.searchWikipedia(altQuery, filters.category, env, budget, 6);
+      statuses.push(extraWiki.status);
+      rawPool.push(...extraWiki.candidates);
+    }
     if (tv.candidates.length === 0 && budget.canSpend(1)) {
       const tvKeyword = intent.genres[0] || intent.themes.find((t) => t.length >= 4) || intent.moods[0];
       if (tvKeyword) {
@@ -676,6 +879,7 @@ export async function executeDiscoveryMode(
     }
     modeBoost = 'balanced';
   }
+  stageTimingsMs.providerFetch = Date.now() - fetchStarted;
 
   const allowFranchises = /\b(franchise|cinematic universe)\b/i.test(effectiveQuery);
   const queryTerms = effectiveQuery
@@ -683,65 +887,150 @@ export async function executeDiscoveryMode(
     .split(/[^a-z0-9]+/)
     .filter((t) => t.length >= 3);
 
+  const dedupStarted = Date.now();
   const deduped = mergeRawCandidates(rawPool);
+  stageTimingsMs.dedupNormalization = Date.now() - dedupStarted;
 
-  // Lead-enrich top ambiguous Wikipedia hits before strict validation so actor bios & TV episodes are caught accurately
-  const enriched: RawCandidate[] = [];
-  let wikiChecks = 0;
-  for (const cand of deduped) {
-    let next = cand;
+  const isCreatorOrCustomCategory =
+    ['youtube_videos', 'online_creator_content', 'web_series', 'educational_videos', 'other'].includes(
+      filters.category,
+    ) || Boolean(filters.customCategoryDetail);
+  const enrichStarted = Date.now();
+  const enrichIndices: number[] = [];
+  for (let i = 0; i < deduped.length && enrichIndices.length < 10; i += 1) {
+    const next = deduped[i];
     const isWiki = next.sources.some((s) => s.source === 'Wikipedia');
     const needsLeadCheck =
       next.categoryHint === 'unknown' ||
-      !/\b(?:film|movie|television series|tv series|miniseries|documentary|animated)\b/i.test(next.description.slice(0, 140));
-    if (isWiki && needsLeadCheck && wikiChecks < 8 && budget.canSpend(1)) {
-      wikiChecks += 1;
-      const wikiSrc = next.sources.find((s) => s.source === 'Wikipedia');
-      const sum = await sources.investigateWikipediaPage(wikiSrc?.title || next.title, env, budget);
-      if (sum?.extract) {
-        next = {
-          ...next,
-          description: sum.extract.length > next.description.length ? sum.extract : next.description,
-          categoryHint: classifyMediaType(next.title, sum.extract, 'unknown'),
-          posterUrl: next.posterUrl || sum.image || null,
-        };
-      }
+      next.description.length < 180 ||
+      !/\b(?:is|was)\s+a\s+(?:\d{4}\s+)?(?:[a-z-]+\s+){0,4}(?:film|movie|television series|tv series|miniseries|documentary|animated|anime|short film|web series)\b/i.test(
+        next.description.slice(0, 180),
+      );
+    if (isWiki && needsLeadCheck) {
+      enrichIndices.push(i);
     }
-    enriched.push(next);
   }
+  const enriched = [...deduped];
+  for (let i = 0; i < enrichIndices.length; i += 4) {
+    const batch = enrichIndices.slice(i, i + 4);
+    await Promise.all(
+      batch.map(async (idx) => {
+        if (!budget.canSpend(1)) return;
+        const cand = enriched[idx];
+        const wikiSrc = cand.sources.find((s) => s.source === 'Wikipedia');
+        const sum = await sources.investigateWikipediaPage(wikiSrc?.title || cand.title, env, budget);
+        if (sum?.extract) {
+          enriched[idx] = {
+            ...cand,
+            description: sum.extract.length > cand.description.length ? sum.extract : cand.description,
+            categoryHint: classifyMediaType(cand.title, sum.extract, 'unknown'),
+            posterUrl: cand.posterUrl || sum.image || null,
+          };
+        }
+      }),
+    );
+  }
+  stageTimingsMs.candidateEnrichment = Date.now() - enrichStarted;
 
+  const filterStarted = Date.now();
   const applyFilters = (candidates: RawCandidate[]): RawCandidate[] =>
     candidates.filter((c) => {
-      if (checkCandidateExcluded(c, ctx, filters, intent.avoid, [], hardConstraints) !== null) return false;
+      exclusionCounts.totalCandidatesConsidered += 1;
+      const exclusionReason = checkCandidateExcluded(c, ctx, filters, intent.avoid, [], hardConstraints);
+      if (exclusionReason !== null) {
+        if (assessHardConstraints(c, hardConstraints).violation) {
+          exclusionCounts.hardConstraintViolations += 1;
+        } else {
+          exclusionCounts.otherExcluded += 1;
+        }
+        return false;
+      }
       const val = validateWatchableCandidate(c, {
         allowFranchises,
         requestedCategory: filters.category,
         anchorTitles: intent.anchorTitles,
         queryTerms,
       });
-      if (!val.valid) return false;
-      if (val.classifiedCategory === 'unknown' && c.sources.every((s) => s.source === 'Wikipedia' || s.source === 'Wikipedia Summary')) {
+      if (!val.valid) {
+        exclusionCounts.validationRejected += 1;
         return false;
       }
-      if (!matchesRequestedCategory(val.classifiedCategory, filters.category)) return false;
+      if (
+        val.classifiedCategory === 'unknown' &&
+        (c.sources.every((s) => s.source === 'Wikipedia' || s.source === 'Wikipedia Summary') ||
+          (!isCreatorOrCustomCategory && !isCrediblyVerifiedBySources(c.title, val.classifiedCategory, c.sources)))
+      ) {
+        exclusionCounts.validationRejected += 1;
+        return false;
+      }
+      if (!matchesRequestedCategory(val.classifiedCategory, filters.category)) {
+        exclusionCounts.validationRejected += 1;
+        return false;
+      }
       return true;
     });
 
   let filtered = applyFilters(enriched);
 
-  // Last-resort broadening: if the targeted search returned nothing usable, fall back to a
-  // broad genre/mood catalogue search so under-specified prompts still surface real titles.
+  // Last-resort broadening: preserve active constraints (decade, country, category, explore preset)
+  // so constrained or creator searches still surface real, matching titles.
   if (filtered.length === 0 && budget.canSpend(1)) {
-    const broadSeed = [...intent.genres.slice(0, 2), ...intent.moods.slice(0, 1)]
-      .filter(Boolean)
-      .join(' ')
-      .trim();
-    const broadQuery = broadSeed ? `${broadSeed} film` : 'acclaimed film';
+    const categoryNoun =
+      filters.category === 'television_series'
+        ? 'television series'
+        : filters.category === 'miniseries'
+          ? 'miniseries'
+          : filters.category === 'short_films'
+            ? 'short film'
+            : filters.category === 'animated_series'
+              ? 'animated series'
+              : filters.category === 'documentaries'
+                ? 'documentary'
+                : filters.category === 'anime'
+                  ? 'anime'
+                  : filters.category === 'web_series'
+                    ? 'web series'
+                    : 'film';
+    const broadSeed =
+      payload.mode === 'explore' && payload.explorePreset === 'creator_essays'
+        ? 'video essay web series'
+        : [
+            hardConstraints.country,
+            decadeHint,
+            ...intent.genres.slice(0, 2),
+            ...intent.moods.slice(0, 1),
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+    const broadQuery = broadSeed
+      ? payload.mode === 'explore' && payload.explorePreset === 'creator_essays'
+        ? broadSeed
+        : `${broadSeed} ${categoryNoun}`
+      : `acclaimed ${categoryNoun}`;
     const fallbackSearch = await sources.searchWikipedia(broadQuery, filters.category, env, budget, 6);
     statuses.push(fallbackSearch.status);
-    filtered = applyFilters(fallbackSearch.candidates);
+    const enrichedFallback = [...fallbackSearch.candidates];
+    await Promise.all(
+      enrichedFallback.slice(0, 4).map(async (cand, idx) => {
+        if (!budget.canSpend(1)) return;
+        const wikiSrc = cand.sources.find((s) => s.source === 'Wikipedia');
+        const sum = await sources.investigateWikipediaPage(wikiSrc?.title || cand.title, env, budget);
+        if (sum?.extract) {
+          enrichedFallback[idx] = {
+            ...cand,
+            description: sum.extract.length > cand.description.length ? sum.extract : cand.description,
+            categoryHint: classifyMediaType(cand.title, sum.extract, 'unknown'),
+            posterUrl: cand.posterUrl || sum.image || null,
+          };
+        }
+      }),
+    );
+    filtered = applyFilters(enrichedFallback);
   }
+  stageTimingsMs.constraintFiltering = Date.now() - filterStarted;
 
+  const rankStarted = Date.now();
   const ranked = await rankWithNimOrFallback(
     nim,
     payload.mode,
@@ -757,6 +1046,10 @@ export async function executeDiscoveryMode(
     12,
     hardConstraints,
   );
+  stageTimingsMs.nimRanking = ranked.latencyMs ?? (Date.now() - rankStarted);
+  if (ranked.nimAttempt) {
+    nimRoleAttempts.push(ranked.nimAttempt);
+  }
 
   const runId = crypto.randomUUID();
   const createdAt = new Date().toISOString();
@@ -771,26 +1064,7 @@ export async function executeDiscoveryMode(
   const totalNimLatency =
     (intentOutcome.latencyMs || 0) + (ranked.latencyMs || 0) || undefined;
 
-  const diagnostics: AiDiagnostics = {
-    configuredModel: nim.modelName,
-    activeProvider: providerUsed,
-    nimConfigured: nim.isConfigured,
-    nimStatusCategory: ranked.statusCategory || intentOutcome.statusCategory,
-    nimLatencyMs: totalNimLatency,
-    serperConfigured: runtimeCfg.serper.configured,
-    serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'not_run' : 'unconfigured'),
-    serperLatencyMs: serperStatus?.latencyMs,
-    analysisStageSuccess: intentOutcome.analysisSuccess,
-    rankingStageSuccess: ranked.rankingSuccess,
-    analysisStatusCategory: intentOutcome.statusCategory,
-    rankingStatusCategory: ranked.statusCategory,
-    configSource: runtimeCfg.nim.source,
-    fallbackUsed,
-    fallbackReason,
-    nimErrorType: ranked.nimErrorType || intentOutcome.errorType,
-    toolsInvoked: [],
-  };
-
+  const persistStarted = Date.now();
   await env.DB.prepare(
     `INSERT INTO discovery_runs
      (id, workspace_id, mode, query, category, custom_category_detail, filters_json, overrides_json, summary, results_json, ai_provider_used, created_at)
@@ -811,6 +1085,31 @@ export async function executeDiscoveryMode(
       createdAt,
     )
     .run();
+  stageTimingsMs.persistence = Date.now() - persistStarted;
+  stageTimingsMs.totalRequestMs = Date.now() - requestStartedAt;
+
+  const diagnostics: AiDiagnostics = {
+    configuredModel: nim.modelName,
+    activeProvider: providerUsed,
+    nimConfigured: nim.isConfigured,
+    nimStatusCategory: ranked.statusCategory || intentOutcome.statusCategory,
+    nimLatencyMs: totalNimLatency,
+    serperConfigured: runtimeCfg.serper.configured,
+    serperStatusCategory: serperStatus?.statusCategory || (runtimeCfg.serper.configured ? 'not_run' : 'unconfigured'),
+    serperLatencyMs: serperStatus?.latencyMs,
+    analysisStageSuccess: intentOutcome.analysisSuccess,
+    rankingStageSuccess: ranked.rankingSuccess,
+    analysisStatusCategory: intentOutcome.statusCategory,
+    rankingStatusCategory: ranked.statusCategory,
+    configSource: runtimeCfg.nim.source,
+    fallbackUsed,
+    fallbackReason,
+    nimErrorType: ranked.nimErrorType || intentOutcome.errorType,
+    toolsInvoked: [],
+    stageTimingsMs,
+    nimRoleAttempts,
+    exclusionCounts,
+  };
 
   return {
     runId,

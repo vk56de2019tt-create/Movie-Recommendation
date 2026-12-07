@@ -3,6 +3,7 @@ import type {
   DiscoveredTitle,
   DiscoveryFilters,
   InterpretedIntent,
+  NimRoleAttemptDiagnostic,
   ProviderStatusCategory,
   ResearchCandidateView,
   ResearchSessionView,
@@ -10,6 +11,7 @@ import type {
   ResearchStepLog,
   SourceLink,
   SourceProviderStatus,
+  StageTimingsMs,
   TemporaryOverrides,
 } from '../../shared/types';
 import {resolveRuntimeConfig} from '../config';
@@ -35,9 +37,11 @@ import {asStringArray} from '../../shared/coerce';
 import {mergeRawCandidates, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
+  assessHardConstraints,
   checkCandidateExcluded,
   computeEvidenceScore,
   constrainModelScoresToEvidence,
+  deduplicateDiscoveredTitles,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
   evidenceFitFactors,
@@ -46,8 +50,10 @@ import {
   recheckDiscoveredTitles,
   resolveHardConstraints,
   sumMatchScoreBreakdown,
+  validateModelEvidenceScores,
   type HardConstraintSet,
 } from './contextBuilder';
+import {shouldSearchJikan} from './modes';
 import {resolveMediaConstraint} from './similarityEngine';
 
 const STAGE_LABELS: Record<number, string> = {
@@ -390,9 +396,11 @@ export async function stepDeepResearch(
       ? 'NVIDIA_NIM_API_KEY is not configured in server runtime.'
       : undefined;
     let stage1LatencyMs: number | undefined;
+    let stage1Attempt: NimRoleAttemptDiagnostic | undefined;
 
-    if (nim.isConfigured) {
-      const nimRes = await nim.completeJson<{
+    const stage1Nim = nim.forRole('analysis');
+    if (stage1Nim.isConfigured) {
+      const nimRes = await stage1Nim.completeJson<{
         intent?: Partial<InterpretedIntent>;
         strategies?: string[];
         expandedConcepts?: string[];
@@ -428,6 +436,16 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       );
 
       stage1LatencyMs = nimRes.latencyMs;
+      stage1Attempt = {
+        role: 'analysis',
+        primaryModel: nimRes.primaryModel || stage1Nim.modelName,
+        modelUsed: nimRes.modelUsed,
+        fallbackModelUsed: nimRes.fallbackModelUsed,
+        statusCategory: nimRes.statusCategory || (nimRes.ok ? 'ok' : 'invalid_response'),
+        latencyMs: nimRes.latencyMs,
+        attemptCount: nimRes.attemptCount ?? 1,
+        ok: Boolean(nimRes.ok && nimRes.data),
+      };
       if (nimRes.ok && nimRes.data) {
         stage1NimOk = true;
         const modelIntent = nimRes.data.intent || {};
@@ -471,6 +489,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       nimErrorType: stage1NimErrorType,
       nimErrorMessage: stage1NimErrorMessage,
       nimLatencyMs: stage1LatencyMs,
+      nimAttempt: stage1Attempt,
     };
 
     await env.DB.batch([
@@ -510,6 +529,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     const qSecondary = searchPlan.strategies[1] || qPrimary;
     const qWeb = searchPlan.strategies[2] || `${row.query} obscure web series OR documentary`;
     const webSearch = new WebSearchAdapter();
+    const useJikan = shouldSearchJikan(row.query, filters, 'deep_research');
 
     const [wiki1, wiki2, wd, tv, jikan, ia, tmdb, yt, web] = await Promise.all([
       searchWikipedia(qPrimary, row.category, env, budget, 7),
@@ -518,7 +538,18 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         : Promise.resolve({candidates: [], status: {provider: 'Wikipedia (Secondary)', category: 'structured_catalog' as const, status: 'empty' as const, resultCount: 0}}),
       searchWikidata(qPrimary, row.category, env, budget, 6),
       searchTVMaze(qPrimary, env, budget, 6),
-      searchJikan(qPrimary, env, budget, 5),
+      useJikan
+        ? searchJikan(qPrimary, env, budget, 5)
+        : Promise.resolve({
+            candidates: [] as RawCandidate[],
+            status: {
+              provider: 'Jikan (MAL)',
+              category: 'structured_catalog' as const,
+              status: 'not_run' as const,
+              statusCategory: 'not_run' as const,
+              resultCount: 0,
+            },
+          }),
       searchInternetArchive(qSecondary, row.category, env, budget, 6),
       searchOptionalTmdb(qPrimary, env, budget, 5),
       searchOptionalYouTube(qWeb, env, budget, 5),
@@ -735,12 +766,16 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         val.valid && !matchesRequestedCategory(val.classifiedCategory, filters.category)
           ? `Media type (${val.classifiedCategory}) does not match requested category (${filters.category})`
           : null;
+      const constraintAssessment = assessHardConstraints(rawLike, hardConstraints);
       const exclusionReason =
         checkCandidateExcluded(rawLike, ctx, filters, intent.avoid, [], hardConstraints) ||
         (!val.valid ? val.reason || 'Failed candidate validation' : null) ||
         categoryFail;
+      const effectiveCategory = val.classifiedCategory !== 'unknown' ? val.classifiedCategory : c.category;
       const isVerified =
-        isCrediblyVerifiedBySources(c.title, c.category, sources) && Boolean((c.description || '').length >= 20);
+        constraintAssessment.unverified.length === 0 &&
+        isCrediblyVerifiedBySources(c.title, effectiveCategory, sources) &&
+        Boolean((c.description || '').length >= 20);
       if (exclusionReason) {
         excludedCount += 1;
       } else if (isVerified) {
@@ -753,7 +788,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       ).bind(
         isVerified && !exclusionReason ? 1 : 0,
         exclusionReason,
-        val.classifiedCategory !== 'unknown' ? val.classifiedCategory : c.category,
+        effectiveCategory,
         c.id,
         workspaceId,
       );
@@ -834,22 +869,33 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     const runtimeCfg = resolveRuntimeConfig(env);
     const savedStatuses = safeJsonParse<SourceProviderStatus[]>(row.sources_status_json, []);
     const serperStatus = savedStatuses.find((s) => s.provider === 'Serper Web Search');
+    const stage5Started = Date.now();
     const savedPlan = safeJsonParse<{
       nimAnalysisOk?: boolean;
       nimErrorType?: string;
       nimErrorMessage?: string;
       nimLatencyMs?: number;
+      nimAttempt?: NimRoleAttemptDiagnostic;
     }>(row.search_plan_json, {});
+    const nimRoleAttempts: NimRoleAttemptDiagnostic[] = savedPlan.nimAttempt ? [savedPlan.nimAttempt] : [];
+    const stageTimingsMs: StageTimingsMs = {
+      nimAnalysis: savedPlan.nimLatencyMs,
+    };
 
     const evidenceIntent = deterministicInterpretPrompt(row.query, row.category, filters, overrides);
     const deterministic = deterministicScoreAndFormat(pool, row.query, evidenceIntent, ctx, filters, 'obscurity', 10, {}, hardConstraints);
-    const trustedCatalogCount = pool.filter((candidate) =>
-      isCrediblyVerifiedBySources(
-        candidate.title,
-        classifyMediaType(candidate.title, candidate.description, candidate.categoryHint),
-        candidate.sources,
-      ),
-    ).length;
+    const trustedCatalogCount = pool.filter((candidate) => {
+      const assessment = assessHardConstraints(candidate, hardConstraints);
+      return (
+        !assessment.violation &&
+        assessment.unverified.length === 0 &&
+        isCrediblyVerifiedBySources(
+          candidate.title,
+          classifyMediaType(candidate.title, candidate.description, candidate.categoryHint),
+          candidate.sources,
+        )
+      );
+    }).length;
     const poolLeadCount = pool.length - trustedCatalogCount;
     let finalResults: DiscoveredTitle[] = deterministic;
     let executiveSummary =
@@ -926,69 +972,93 @@ Candidates: ${JSON.stringify(compact)}`,
 
       if (nimRes.latencyMs !== undefined) {
         nimLatencyMs = (nimLatencyMs || 0) + nimRes.latencyMs;
+        stageTimingsMs.nimRanking = nimRes.latencyMs;
       }
       if (nimRes.statusCategory) {
         nimStatusCategory = nimRes.statusCategory;
       }
+      nimRoleAttempts.push({
+        role: 'deep_research',
+        primaryModel: nimRes.primaryModel || researchNim.modelName,
+        modelUsed: nimRes.modelUsed,
+        fallbackModelUsed: nimRes.fallbackModelUsed,
+        statusCategory: nimRes.statusCategory || (nimRes.ok ? 'ok' : 'invalid_response'),
+        latencyMs: nimRes.latencyMs,
+        attemptCount: nimRes.attemptCount ?? 1,
+        ok: Boolean(nimRes.ok && nimRes.data?.ranked?.length),
+      });
 
       if (nimRes.ok && nimRes.data?.ranked?.length) {
         const seen = new Set<number>();
-        const nimRanked: DiscoveredTitle[] = [];
+        const nimRankedWithConstraintStatus: Array<{item: DiscoveredTitle; unverifiedCount: number}> = [];
         for (const item of nimRes.data.ranked) {
           if (typeof item.index !== 'number' || item.index < 0 || item.index >= compact.length || seen.has(item.index)) {
             continue;
           }
           seen.add(item.index);
           const raw = rankPool[item.index];
-          const candidateVerified = isCrediblyVerifiedBySources(
-            raw.title,
-            classifyMediaType(raw.title, raw.description, raw.categoryHint),
-            raw.sources,
-          );
+          const classified = classifyMediaType(raw.title, raw.description, raw.categoryHint);
+          const constraintAssessment = assessHardConstraints(raw, hardConstraints);
+          if (constraintAssessment.violation) continue;
+          const modelScores = validateModelEvidenceScores({
+            premiseSimilarity: item.premiseSimilarity,
+            genreAlignment: item.genreAlignment,
+            narrativeSimilarity: item.narrativeSimilarity,
+            characterSimilarity: item.characterSimilarity,
+            moodAtmosphere: item.moodAtmosphere,
+          });
+          if (!modelScores) continue;
+
+          const candidateVerified = isCrediblyVerifiedBySources(raw.title, classified, raw.sources);
           const detBreak = computeEvidenceScore(raw, row.query, evidenceIntent, ctx, filters, 'obscurity');
 
-          const breakdown = constrainModelScoresToEvidence(
-            {
-              premiseSimilarity: item.premiseSimilarity,
-              genreAlignment: item.genreAlignment,
-              narrativeSimilarity: item.narrativeSimilarity,
-              characterSimilarity: item.characterSimilarity,
-              moodAtmosphere: item.moodAtmosphere,
-            },
-            detBreak,
-          );
+          const breakdown = constrainModelScoresToEvidence(modelScores, detBreak);
           const rawScore = sumMatchScoreBreakdown(breakdown);
           const confidence = breakdown.confidence;
           if (rawScore < 7 || (breakdown.evidenceDetails || []).length === 0) continue;
 
-          nimRanked.push({
-            itemKey: raw.normalizedKey,
-            title: raw.title,
-            category: classifyMediaType(raw.title, raw.description, raw.categoryHint),
-            year: raw.year ?? null,
-            runtimeMinutes: raw.runtimeMinutes ?? null,
-            country: raw.country ?? null,
-            language: raw.language ?? null,
-            creators: raw.creators ?? null,
-            format: raw.format || 'unknown',
-            genres: raw.genres,
-            moods: intent.moods.slice(0, 6),
-            themes: raw.themes,
-            summary: raw.description,
-            rationale: evidenceRationale(breakdown),
-            fitFactors: evidenceFitFactors(breakdown),
-            obscurityLabel: 'Deep Cut',
-            posterUrl: raw.posterUrl ?? null,
-            sources: raw.sources,
-            matchScore: rawScore,
-            confidence,
-            scoreBreakdown: breakdown,
-            verifiedBySources: candidateVerified,
+          const unverified = constraintAssessment.unverified;
+          const caveats = unverified.map((cItem) => `${cItem} not confirmed in retrieved metadata; hard constraint remains unverified.`);
+          const rationale = [evidenceRationale(breakdown), ...caveats].join(' ');
+          const fitFactors = [...evidenceFitFactors(breakdown), ...caveats];
+          const constraintVerified = unverified.length === 0;
+
+          nimRankedWithConstraintStatus.push({
+            unverifiedCount: unverified.length,
+            item: {
+              itemKey: raw.normalizedKey,
+              title: raw.title,
+              category: classified,
+              year: raw.year ?? null,
+              runtimeMinutes: raw.runtimeMinutes ?? null,
+              country: raw.country ?? null,
+              language: raw.language ?? null,
+              creators: raw.creators ?? null,
+              format: raw.format || 'unknown',
+              genres: raw.genres,
+              moods: intent.moods.slice(0, 6),
+              themes: raw.themes,
+              summary: raw.description,
+              rationale,
+              fitFactors,
+              obscurityLabel: 'Deep Cut',
+              posterUrl: raw.posterUrl ?? null,
+              sources: raw.sources,
+              matchScore: rawScore,
+              confidence,
+              scoreBreakdown: breakdown,
+              verifiedBySources: constraintVerified && candidateVerified,
+            },
           });
         }
-        if (nimRanked.length > 0) {
-          nimRanked.sort((a, b) => b.matchScore - a.matchScore);
-          finalResults = nimRanked;
+        if (nimRankedWithConstraintStatus.length > 0) {
+          nimRankedWithConstraintStatus.sort((a, b) => {
+            const aHasUnverified = a.unverifiedCount > 0 ? 1 : 0;
+            const bHasUnverified = b.unverifiedCount > 0 ? 1 : 0;
+            if (aHasUnverified !== bHasUnverified) return aHasUnverified - bHasUnverified;
+            return b.item.matchScore - a.item.matchScore;
+          });
+          finalResults = nimRankedWithConstraintStatus.map((entry) => entry.item);
           aiProviderUsed = nimRes.providerLabel;
           rankingStageSuccess = true;
           fallbackUsed = !Boolean(savedPlan.nimAnalysisOk);
@@ -1009,7 +1079,7 @@ Candidates: ${JSON.stringify(compact)}`,
       }
     }
 
-    finalResults = recheckDiscoveredTitles(finalResults, hardConstraints);
+    finalResults = deduplicateDiscoveredTitles(recheckDiscoveredTitles(finalResults, hardConstraints)).slice(0, 12);
     const verifiedFinalCount = finalResults.filter((res) => res.verifiedBySources).length;
     const discoveryLeadCount = finalResults.length - verifiedFinalCount;
     executiveSummary = `${executiveSummary} Verification status: ${verifiedFinalCount} independently verified recommendations; ${discoveryLeadCount} discovery leads, not counted as verified.`;
@@ -1029,6 +1099,8 @@ Candidates: ${JSON.stringify(compact)}`,
       ).bind(res.matchScore, res.rationale, JSON.stringify(res.fitFactors), idx + 1, candidateId, workspaceId);
     }).filter((s): s is NonNullable<typeof s> => s !== null);
 
+    stageTimingsMs.totalRequestMs = Date.now() - stage5Started;
+
     const diagnostics: AiDiagnostics = {
       configuredModel: nim.modelName,
       activeProvider: aiProviderUsed,
@@ -1045,6 +1117,8 @@ Candidates: ${JSON.stringify(compact)}`,
       fallbackReason,
       nimErrorType,
       toolsInvoked: [],
+      stageTimingsMs,
+      nimRoleAttempts,
     };
 
     const synthesis = {

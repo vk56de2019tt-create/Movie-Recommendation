@@ -19,7 +19,7 @@ const PROVIDER_TIMEOUTS = {
   wikipediaSummary: 8000,
   wikidata: 9000,
   tvmaze: 8000,
-  jikan: 6000,
+  jikan: 2500,
   internetArchive: 9000,
   tmdb: 7000,
   youtube: 7000,
@@ -117,7 +117,10 @@ export async function searchWikipedia(
       .map((r) => {
         const cleanSnippet = stripHtml(r.snippet);
         const cleanTitle = r.title
-          .replace(/\s*\((?:\d{4}\s+)?(?:film|TV series|television series|miniseries|animated series|anime|web series|documentary|short film)\)\s*$/i, '')
+          .replace(
+            /\s*\((?:\d{4}\s+)?(?:(?:american|british|canadian|australian|japanese|korean|south\s+korean|french|german|italian|spanish|indian|irish|danish|swedish|norwegian|mexican|brazilian|chinese)\s+)?(?:film|TV series|television series|miniseries|animated series|anime|web series|documentary|short film)\)\s*$/i,
+            '',
+          )
           .trim();
         const year = extractYearFromText(`${r.title} ${cleanSnippet}`);
         const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(r.title.replace(/ /g, '_'))}`;

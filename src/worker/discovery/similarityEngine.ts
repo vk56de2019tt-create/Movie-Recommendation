@@ -3,12 +3,15 @@ import type {
   DiscoveredTitle,
   DiscoveryFilters,
   DiscoveryResponse,
+  ExclusionDiagnosticCounts,
   InterpretedIntent,
   MediaConstraintConflict,
+  NimRoleAttemptDiagnostic,
   ProviderStatusCategory,
   ResolvedReferenceWork,
   SimilarityProfile,
   SourceProviderStatus,
+  StageTimingsMs,
   TemporaryOverrides,
   UniqueReferenceTrait,
 } from '../../shared/types';
@@ -33,9 +36,12 @@ import {
 import {mergeRawCandidates, normalizeTitleKey, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
+  assessHardConstraints,
+  buildGroundedSummary,
   checkCandidateExcluded,
   computeEvidenceScore,
   constrainModelScoresToEvidence,
+  deduplicateDiscoveredTitles,
   deterministicInterpretPrompt,
   deterministicScoreAndFormat,
   evidenceFitFactors,
@@ -170,10 +176,10 @@ export function extractReferenceTitles(rawQuery: string): string[] {
     return [...new Set(aspectMatches.map((t) => restoreProtected(t, protectedTitles)))].slice(0, 5);
   }
 
-  // 4. Strip common lead-in phrases
+  // 4. Strip common lead-in phrases (including casual typos & TV/anime qualifiers)
   cleaned = cleaned
     .replace(
-      /^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed|watched)|find\s+me\s+|show\s+me\s+|give\s+me\s+|i\s+want\s+|looking\s+for\s+)?(?:something|anything|recommendations?|shows?|tv\s+shows?|television\s+series|series|movies?|feature\s+films?|films?|anime|cartoons?|documentaries)?\s*(?:that\s+(?:are|is|feels?)\s+)?(?:similar\s+to|like|in\s+the\s+vein\s+of|reminiscent\s+of|comparable\s+to|a\s+cross\s+between|cross\s+between|if\s+i\s+liked)\s+/i,
+      /^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed|watched)|find\s+me\s+|show\s+me\s+|give\s+me\s+|i\s+want\s+|looking\s+for\s+)?(?:something|sumthing|sumthin|smth|anything|recommendations?|tv\s+shows?|tv\s+series|television\s+(?:series|shows?)|shows?|series|movies?|moveis|moives|flicks|feature\s+films?|films?|anime\s+series|anime|cartoons?|documentaries)?\s*(?:that\s+(?:are|is|feels?)\s+)?(?:similar\s+to|like|liek|lke|in\s+the\s+vein\s+of|reminiscent\s+of|comparable\s+to|a\s+cross\s+between|cross\s+between|if\s+i\s+liked)\s+/i,
       '',
     )
     .replace(/^(?:i\s+(?:really\s+)?(?:liked|loved|enjoyed)\s+)/i, '')
@@ -198,7 +204,7 @@ function strippedReferenceModifiers(input: string): string {
     .replace(/\s+\bexcept\b[\s\S]*$/i, '')
     .replace(/\s+\bwithout\b[\s\S]*$/i, '')
     .replace(
-      /\s+\bwith\s+(?:more|less|stronger|weaker|darker|lighter|better|worse|extra|some|lots\s+of|plenty\s+of|a\s+(?:fun|great|strong|darker|lighter|clever|big|small|female|male|diverse|quirky|ensemble|twist|huge)|an?\s+(?:adult|ensemble|interesting|unusual))\b[\s\S]*$/i,
+      /\s+\bwith\s+(?:more|less|stronger|weaker|darker|lighter|better|worse|extra|some|lots\s+of|plenty\s+of|a\s+(?:fun|great|strong|darker|lighter|clever|big|small|female|male|diverse|quirky|ensemble|twist|huge)|an?\s+(?:adult|ensemble|interesting|unusual)|(?:[a-z]+\s+){0,2}(?:humou?r|wit|dialogue|writing|action|tone|pacing|atmosphere|mystery|horror|comedy|romance|suspense|drama|stakes|focus|characters?|protagonists?|leads?|villains?|twists?|ending))\b[\s\S]*$/i,
       '',
     )
     // Case-sensitive on purpose: title case "About" (e.g. "About a Boy") is a title, not a modifier.
@@ -252,16 +258,32 @@ function restoreProtected(value: string, map: Map<string, string>): string {
   return out;
 }
 
-function scoreReferenceMatch(candidate: RawCandidate, requestedTitle: string): number {
+function normalizeReferenceTitleForMatch(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/\s*\((?:19|20)\d{2}[^)]*\)\s*$/, '')
+    .replace(
+      /\s*\((?:(?:american|british|canadian|australian|japanese|korean|south\s+korean|french|german|italian|spanish|indian)\s+)?(?:film|movie|tv series|television series|miniseries|animated series|anime|web series|documentary|short film)\)\s*$/i,
+      '',
+    )
+    .trim();
+}
+
+function scoreReferenceMatch(
+  candidate: RawCandidate,
+  requestedTitle: string,
+  targetCategory?: string,
+): number {
   const req = requestedTitle.toLowerCase().trim();
   const cand = candidate.title.toLowerCase().trim();
+  const candNorm = normalizeReferenceTitleForMatch(cand);
   const desc = (candidate.description || '').toLowerCase();
 
   // Reject disambiguations, lists, franchises, episodes, person bios, and books-only hits
   if (
     /\(disambiguation\)|\(franchise\)|\(soundtrack|\((?:tv\s+)?episode\b|^list of\b|^category:/i.test(candidate.title) ||
     /\bdisambiguation\b|\bmedia franchise\b|\bmay refer to\b|\btelevision episode\b|\bepisode of\b/i.test(desc) ||
-    /\b(?:is|was)\s+(?:an?\s+)?(?:[a-z,-]+\s+){0,4}(?:actor|actress|director|writer|novelist|author|musician|comedian)\b/i.test(
+    /\b(?:is|was)\s+(?:an?\s+)?(?:[a-z,-]+\s+){0,4}(?:actor|actress|director|writer|novelist|author|musician|comedian|linguist|professor|academic|scientist|physicist|biologist|historian|critic|politician|activist|psychologist|philosopher|researcher|scholar)\b/i.test(
       desc,
     )
   ) {
@@ -269,7 +291,7 @@ function scoreReferenceMatch(candidate: RawCandidate, requestedTitle: string): n
   }
 
   let score = 0;
-  if (cand === req) score += 65;
+  if (cand === req || candNorm === req) score += 65;
   else if (cand.startsWith(req) || req.startsWith(cand)) score += 32;
   else if (cand.includes(req)) score += 16;
   else return -20;
@@ -283,16 +305,41 @@ function scoreReferenceMatch(candidate: RawCandidate, requestedTitle: string): n
   if (candidate.sources.length >= 2) {
     score += 10;
   }
+
+  const candCat = classifyMediaType(candidate.title, candidate.description, candidate.categoryHint);
+  if (targetCategory === 'movies') {
+    if (candCat === 'movies' || candCat === 'independent_films') score += 32;
+    else if (candCat === 'television_series' || candCat === 'miniseries') score -= 45;
+  } else if (targetCategory === 'television_series' || targetCategory === 'miniseries') {
+    if (candCat === 'television_series' || candCat === 'miniseries') score += 20;
+    else if (candCat === 'movies') score -= 18;
+  } else if (targetCategory === 'anime') {
+    if (candCat === 'anime') score += 24;
+  }
+
   return score;
+}
+
+function coarseMediaGroup(c: RawCandidate): 'film' | 'series' | 'unknown' {
+  const cat = classifyMediaType(c.title, c.description, c.categoryHint);
+  if (['movies', 'independent_films', 'documentaries', 'short_films', 'specials_and_performances'].includes(cat)) {
+    return 'film';
+  }
+  if (['television_series', 'miniseries', 'animated_series', 'anime', 'web_series', 'cartoons'].includes(cat)) {
+    return 'series';
+  }
+  return 'unknown';
 }
 
 function mergeCandidatesByNormalizedTitle(candidates: RawCandidate[]): RawCandidate[] {
   const merged = mergeRawCandidates(candidates);
   const out: RawCandidate[] = [];
-  const byTitle = new Map<string, number>();
+  const byTitleGroup = new Map<string, number>();
   for (const c of merged) {
-    const key = c.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-    const existingIdx = byTitle.get(key);
+    const titleKey = c.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const group = coarseMediaGroup(c);
+    const key = `${titleKey}::${group}`;
+    const existingIdx = byTitleGroup.get(key);
     if (existingIdx !== undefined) {
       const prev = out[existingIdx];
       if (!prev.year || !c.year || prev.year === c.year) {
@@ -301,7 +348,7 @@ function mergeCandidatesByNormalizedTitle(candidates: RawCandidate[]): RawCandid
         continue;
       }
     }
-    byTitle.set(key, out.length);
+    byTitleGroup.set(key, out.length);
     out.push(c);
   }
   return out;
@@ -312,16 +359,18 @@ export async function resolveReferenceWorks(
   env: WorkerEnv,
   budget: RequestBudget,
   adapters: SimilaritySourceAdapters,
+  targetCategory?: string,
 ): Promise<{references: ResolvedReferenceWork[]; statuses: SourceProviderStatus[]}> {
   const statuses: SourceProviderStatus[] = [];
   const references: ResolvedReferenceWork[] = [];
 
   const resolvedPerTitle = await Promise.all(
     titles.map(async (title) => {
+      const wikiHint = targetCategory === 'movies' ? `${title} film` : title;
       const [tvRes, wikiRes, wdRes, tmdbRes] = await Promise.all([
         adapters.searchTVMaze(title, env, budget, 4),
-        adapters.searchWikipedia(title, 'unknown', env, budget, 4),
-        adapters.searchWikidata(title, 'unknown', env, budget, 4),
+        adapters.searchWikipedia(wikiHint, targetCategory || 'unknown', env, budget, 4),
+        adapters.searchWikidata(title, targetCategory || 'unknown', env, budget, 4),
         adapters.searchOptionalTmdb(title, env, budget, 3),
       ]);
       statuses.push(tvRes.status, wikiRes.status, wdRes.status, tmdbRes.status);
@@ -336,7 +385,7 @@ export async function resolveReferenceWorks(
       let best: RawCandidate | null = null;
       let bestScore = -999;
       for (const cand of pool) {
-        const s = scoreReferenceMatch(cand, title);
+        const s = scoreReferenceMatch(cand, title, targetCategory);
         if (s > bestScore) {
           bestScore = s;
           best = cand;
@@ -472,6 +521,48 @@ const PREMISE_CUES: PremiseCue[] = [
     conceptPhrases: ['reluctant ally', 'partner dynamic', 'found family', 'handler'],
     queryHint: 'partner mystery thriller',
   },
+  {
+    pattern: /\b(dream|subconscious|heist|simulation|virtual|reality|mind[-\s]?bending|multiverse|alternate\s+realit)\b/i,
+    trait: 'high-concept reality-bending heist or layered perception',
+    conceptPhrases: ['dream', 'subconscious', 'heist', 'simulation', 'reality', 'mind-bending'],
+    archetype: 'specialist navigating unstable realities',
+    structure: 'layered psychological puzzle with escalating stakes',
+    tone: 'cerebral',
+    queryHint: 'mind-bending sci-fi thriller',
+  },
+  {
+    pattern: /\b(corporate|empire|dynasty|billionaire|media\s+conglomerate|wealth|succession|inheritance)\b/i,
+    trait: 'power struggles inside a wealthy family or corporate dynasty',
+    conceptPhrases: ['family', 'dynasty', 'power', 'corporate', 'wealth', 'empire'],
+    archetype: 'ambitious insider vying for control',
+    structure: 'serialized character drama around power and betrayal',
+    tone: 'satirical',
+    queryHint: 'wealthy family drama series',
+  },
+  {
+    pattern: /\b(fourth\s+wall|dry\s+wit|self[-\s]?destructive|london|grief|tragicomed|dark\s+comedy)\b/i,
+    trait: 'razor-sharp dark comedy with intimate emotional honesty',
+    conceptPhrases: ['dark comedy', 'wit', 'grief', 'relationships', 'london'],
+    archetype: 'flawed witty protagonist navigating messy relationships',
+    tone: 'witty',
+    queryHint: 'sharp dark comedy series',
+  },
+  {
+    pattern: /\b(galaxy|galactic|space\s+opera|empire|rebel|rebellion|jedi|spaceship|starship)\b/i,
+    trait: 'mythic space opera adventure with rebellion against an empire',
+    conceptPhrases: ['space opera', 'galaxy', 'rebellion', 'empire', 'adventure'],
+    archetype: 'reluctant hero joining an interstellar struggle',
+    tone: 'epic',
+    queryHint: 'space opera sci-fi adventure',
+  },
+  {
+    pattern: /\b(hitman|assassin|underworld|revenge|retired\s+killer|baba\s+yaga|syndicate)\b/i,
+    trait: 'stylized underworld vengeance by a relentless retired assassin',
+    conceptPhrases: ['assassin', 'hitman', 'underworld', 'revenge', 'syndicate'],
+    archetype: 'relentless retired assassin drawn back into combat',
+    tone: 'visceral',
+    queryHint: 'assassin revenge action film',
+  },
 ];
 
 const KNOWN_GENRES = ['Action', 'Crime', 'Mystery', 'Thriller', 'Drama', 'Suspense', 'Adventure', 'Sci-Fi', 'Animation', 'Comedy', 'Horror', 'Fantasy', 'Western'];
@@ -483,6 +574,9 @@ function collectReferenceGenres(ref: ResolvedReferenceWork): string[] {
     if (clean) found.set(clean.toLowerCase(), clean);
   }
   const text = `${ref.resolvedTitle} ${ref.synopsis}`;
+  if (/\bscience[\s-]+fiction\b/i.test(text) && !found.has('sci-fi')) {
+    found.set('sci-fi', 'Sci-Fi');
+  }
   for (const g of KNOWN_GENRES) {
     if (new RegExp(`\\b${g}\\b`, 'i').test(text) && !found.has(g.toLowerCase())) {
       found.set(g.toLowerCase(), g);
@@ -765,7 +859,12 @@ export function resolveMediaConstraint(query: string, selectedCategory: string):
     };
   }
 
-  return {category: queryFitsSelected ? queryCategory : selected};
+  if (selected === 'everything') {
+    return {category: queryCategory};
+  }
+  // Only narrow `selected` to `queryCategory` when `selected` is strictly broader than `queryCategory`
+  // (e.g., selected='movies' + query='documentaries'). Never broaden 'independent_films' -> 'movies'.
+  return {category: queryFitsSelected && !selectedFitsQuery ? queryCategory : selected};
 }
 
 export function inferRequestedCategoryFromQuery(query: string, explicitCategory: string): string {
@@ -851,6 +950,17 @@ export async function executeSimilarToDiscovery(
     };
   }
 
+  const requestStartedAt = Date.now();
+  const stageTimingsMs: StageTimingsMs = {};
+  const nimRoleAttempts: NimRoleAttemptDiagnostic[] = [];
+  const exclusionCounts: ExclusionDiagnosticCounts = {
+    totalCandidatesConsidered: 0,
+    hardConstraintViolations: 0,
+    insufficientMetadataExcluded: 0,
+    validationRejected: 0,
+    otherExcluded: 0,
+  };
+
   const budget = new RequestBudget(42, 4);
   const nim = new NimClient(env);
   const analysisNim = nim.forRole('analysis');
@@ -864,14 +974,23 @@ export async function executeSimilarToDiscovery(
       : payload.filters;
   const hardConstraints: HardConstraintSet = resolveHardConstraints(payload.query, effectiveFilters);
   const modifiers = extractSimilarityModifiers(payload.query);
+  const ctxStarted = Date.now();
   const ctx = await loadWorkspaceDiscoveryContext(env.DB, workspaceId, overrides);
+  stageTimingsMs.contextLoad = Date.now() - ctxStarted;
   const allStatuses: SourceProviderStatus[] = [];
   const toolsInvoked: string[] = [];
 
   // 1. Extract & independently resolve ALL reference titles
+  const refStarted = Date.now();
   const extractedTitles = extractReferenceTitles(payload.query);
   const refTitles = extractedTitles.length > 0 ? extractedTitles : [payload.query.trim()];
-  const {references, statuses: refStatuses} = await resolveReferenceWorks(refTitles, env, budget, adapters);
+  const {references, statuses: refStatuses} = await resolveReferenceWorks(
+    refTitles,
+    env,
+    budget,
+    adapters,
+    effectiveFilters.category,
+  );
   allStatuses.push(...refStatuses);
 
   // 2. Build similarity profile (NVIDIA NIM semantic + tool-augmented analysis, deterministic fallback on failure)
@@ -886,6 +1005,8 @@ export async function executeSimilarToDiscovery(
   let nimErrorType: string | undefined;
   let activeProvider = 'deterministic-metadata-fallback';
   let aiSuggestedTitles: Array<{title: string; reason: string; premiseFit?: string; characterFit?: string}> = [];
+
+  const nimAnalysisStarted = Date.now();
 
   if (!analysisNim.isConfigured) {
     fallbackReason = 'NVIDIA_NIM_API_KEY is not configured in server runtime.';
@@ -1023,7 +1144,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
         return {error: 'Unknown tool'};
       },
       budget,
-      {maxRounds: 3, maxTokens: 12288, timeoutMs: 24000},
+      {maxRounds: 1, maxTokens: 12288, timeoutMs: 24000},
     );
 
     if (!nimRes.ok && nimRes.errorType !== 'unconfigured' && nimRes.errorType !== 'unauthorized' && budget.canSpend(1)) {
@@ -1113,12 +1234,25 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
       fallbackReason = nimRes.errorMessage || 'NVIDIA NIM analysis did not return valid structured output.';
       nimErrorType = nimRes.errorType || 'invalid_response';
     }
+    nimRoleAttempts.push({
+      role: 'analysis',
+      primaryModel: nimRes.primaryModel || analysisNim.modelName,
+      modelUsed: nimRes.modelUsed,
+      fallbackModelUsed: nimRes.fallbackModelUsed,
+      statusCategory: nimRes.statusCategory || (nimRes.ok && nimRes.data ? 'ok' : 'invalid_response'),
+      latencyMs: nimRes.latencyMs,
+      attemptCount: nimRes.attemptCount ?? 1,
+      ok: Boolean(nimRes.ok && nimRes.data),
+    });
   }
+  stageTimingsMs.nimAnalysis = Date.now() - nimAnalysisStarted;
+  stageTimingsMs.intentInterpretation = Date.now() - refStarted;
 
   if (modifiers.length > 0) {
     profile.modifiers = modifiers;
   }
   const analysisStatusCategory: ProviderStatusCategory = nimStatusCategory;
+  const fetchStarted = Date.now();
 
   // 3. Multi-angle candidate discovery across catalogs + real general WebSearchAdapter
   const anglePremise = profile.searchAngles.find((a) => a.angle === 'premise')?.query || profile.searchAngles[0]?.query || payload.query;
@@ -1140,7 +1274,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     effectiveFilters.category === 'cartoons' ||
     references.some((r) => /animat|anime|cartoon/i.test(`${r.mediaType} ${r.genres.join(' ')}`));
 
-  const [wikiPremise, wikiProt, wdPremise, tvRes, jikanRes, tmdbRes, webComparisonsRes, webPremiseRes] = await Promise.all([
+  const [wikiPremise, wikiProt, wdPremise, tvRes, jikanRes, tmdbRes, webComparisonsRes] = await Promise.all([
     adapters.searchWikipedia(anglePremise, effectiveFilters.category, env, budget, 6),
     angleProtagonist !== anglePremise
       ? adapters.searchWikipedia(angleProtagonist, effectiveFilters.category, env, budget, 5)
@@ -1163,10 +1297,12 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
         }),
     adapters.searchOptionalTmdb(anglePremise, env, budget, 5),
     adapters.webSearchRaw(angleComparisons, env, budget),
-    angleObscure !== angleComparisons && budget.canSpend(2)
-      ? adapters.webSearchRaw(angleObscure, env, budget)
-      : Promise.resolve({items: [], statuses: [] as SourceProviderStatus[]}),
   ]);
+
+  const webPremiseRes =
+    webComparisonsRes.items.length < 4 && angleObscure !== angleComparisons && budget.canSpend(2)
+      ? await adapters.webSearchRaw(angleObscure, env, budget)
+      : {items: [], statuses: [] as SourceProviderStatus[]};
 
   allStatuses.push(
     wikiPremise.status,
@@ -1255,35 +1391,47 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     ...jikanRes.candidates,
     ...tmdbRes.candidates,
   ]);
+  stageTimingsMs.providerFetch = Date.now() - fetchStarted;
 
-  // Investigate top ambiguous Wikipedia candidates so Movies vs TV Series vs Person bio is accurately resolved
-  const enrichedPool: RawCandidate[] = [];
-  for (const cand of titleDeduped) {
-    let next = cand;
+  // Investigate top ambiguous or brief Wikipedia candidates in bounded parallel batches
+  const enrichStarted = Date.now();
+  const wikiEnrichIndices: number[] = [];
+  for (let i = 0; i < titleDeduped.length && wikiEnrichIndices.length < 12; i += 1) {
+    const cand = titleDeduped[i];
     const needsLeadCheck =
-      next.categoryHint === 'unknown' ||
-      !/\b(?:film|movie|television|series|documentary|miniseries|animated)\b/i.test(next.description.slice(0, 120));
-    if (
-      needsLeadCheck &&
-      enrichedPool.length < 12 &&
-      budget.canSpend(1) &&
-      next.sources.some((s) => s.source === 'Wikipedia')
-    ) {
-      const wikiSrc = next.sources.find((s) => s.source === 'Wikipedia');
-      const sum = await adapters.investigateWikipediaPage(wikiSrc?.title || next.title, env, budget);
-      if (sum?.extract) {
-        next = {
-          ...next,
-          description: sum.extract.length > next.description.length ? sum.extract : next.description,
-          categoryHint: classifyMediaType(next.title, sum.extract, 'unknown'),
-          posterUrl: next.posterUrl || sum.image || null,
-        };
-      }
+      cand.categoryHint === 'unknown' ||
+      cand.description.length < 180 ||
+      !/\b(?:is|was)\s+a\s+(?:\d{4}\s+)?(?:[a-z-]+\s+){0,4}(?:film|movie|television series|tv series|miniseries|documentary|animated|anime|short film|web series)\b/i.test(
+        cand.description.slice(0, 180),
+      );
+    if (needsLeadCheck && cand.sources.some((s) => s.source === 'Wikipedia')) {
+      wikiEnrichIndices.push(i);
     }
-    enrichedPool.push(next);
   }
+  const enrichedPool = [...titleDeduped];
+  for (let i = 0; i < wikiEnrichIndices.length; i += 4) {
+    const batch = wikiEnrichIndices.slice(i, i + 4);
+    await Promise.all(
+      batch.map(async (idx) => {
+        if (!budget.canSpend(1)) return;
+        const cand = enrichedPool[idx];
+        const wikiSrc = cand.sources.find((s) => s.source === 'Wikipedia');
+        const sum = await adapters.investigateWikipediaPage(wikiSrc?.title || cand.title, env, budget);
+        if (sum?.extract) {
+          enrichedPool[idx] = {
+            ...cand,
+            description: sum.extract.length > cand.description.length ? sum.extract : cand.description,
+            categoryHint: classifyMediaType(cand.title, sum.extract, 'unknown'),
+            posterUrl: cand.posterUrl || sum.image || null,
+          };
+        }
+      }),
+    );
+  }
+  stageTimingsMs.candidateEnrichment = Date.now() - enrichStarted;
 
   // 4. Filter exclusions and validate candidates strictly
+  const filterStarted = Date.now();
   const anchorTitleList = [
     ...refTitles,
     ...references.filter((r) => r.resolved).map((r) => r.resolvedTitle),
@@ -1324,7 +1472,14 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
   ].filter((t) => t.length >= 3);
 
   const similarityCandidateOk = (c: RawCandidate): boolean => {
-    if (checkCandidateExcluded(c, ctx, effectiveFilters, intent.avoid, anchorTitleList, hardConstraints) !== null) {
+    exclusionCounts.totalCandidatesConsidered += 1;
+    const exclusionReason = checkCandidateExcluded(c, ctx, effectiveFilters, intent.avoid, anchorTitleList, hardConstraints);
+    if (exclusionReason !== null) {
+      if (assessHardConstraints(c, hardConstraints).violation) {
+        exclusionCounts.hardConstraintViolations += 1;
+      } else {
+        exclusionCounts.otherExcluded += 1;
+      }
       return false;
     }
     const val = validateWatchableCandidate(c, {
@@ -1333,11 +1488,22 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
       anchorTitles: anchorTitleList,
       queryTerms: queryCueTerms,
     });
-    if (!val.valid) return false;
-    if (val.classifiedCategory === 'unknown' && c.sources.every((s) => s.source === 'Wikipedia' || s.source === 'Wikipedia Summary')) {
+    if (!val.valid) {
+      exclusionCounts.validationRejected += 1;
       return false;
     }
-    if (!matchesRequestedCategory(val.classifiedCategory, effectiveFilters.category)) return false;
+    if (
+      val.classifiedCategory === 'unknown' &&
+      (c.sources.every((s) => s.source === 'Wikipedia' || s.source === 'Wikipedia Summary') ||
+        !isCrediblyVerifiedBySources(c.title, val.classifiedCategory, c.sources))
+    ) {
+      exclusionCounts.validationRejected += 1;
+      return false;
+    }
+    if (!matchesRequestedCategory(val.classifiedCategory, effectiveFilters.category)) {
+      exclusionCounts.validationRejected += 1;
+      return false;
+    }
     return true;
   };
   let validCandidates = enrichedPool.filter(similarityCandidateOk);
@@ -1356,8 +1522,10 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     allStatuses.push(extra.status);
     validCandidates = extra.candidates.filter(similarityCandidateOk);
   }
+  stageTimingsMs.constraintFiltering = Date.now() - filterStarted;
 
   // 5. Compute transparent calibrated evidence scores & evaluate via NIM when configured
+  const detStarted = Date.now();
   const similarityCues = buildSimilarityCuesFromProfile(evidenceProfile, [...new Set(anchorTitleList)]);
 
   const deterministicResults = recheckDiscoveredTitles(
@@ -1375,8 +1543,10 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     hardConstraints,
   );
   let results: DiscoveredTitle[] = deterministicResults.slice(0, 16);
+  stageTimingsMs.deterministicScoring = Date.now() - detStarted;
 
-  if (analysisNim.isConfigured && validCandidates.length > 0 && budget.canSpend(1)) {
+  const nimRankStarted = Date.now();
+  if (rankingNim.isConfigured && validCandidates.length > 0 && budget.canSpend(1)) {
     const rankPool = validCandidates.slice(0, 30);
     const compact = rankPool.map((c, idx) => ({
       index: idx,
@@ -1443,10 +1613,20 @@ Candidates: ${JSON.stringify(compact)}`,
     }
     const rankingStatus: ProviderStatusCategory = rankRes.statusCategory || 'ok';
     rankingStatusCategory = rankingStatus;
+    nimRoleAttempts.push({
+      role: 'ranking',
+      primaryModel: rankRes.primaryModel || rankingNim.modelName,
+      modelUsed: rankRes.modelUsed,
+      fallbackModelUsed: rankRes.fallbackModelUsed,
+      statusCategory: rankingStatus,
+      latencyMs: rankRes.latencyMs,
+      attemptCount: rankRes.attemptCount ?? 1,
+      ok: rankRes.ok,
+    });
 
     if (rankRes.ok && rankRes.data?.picks?.length) {
       const seen = new Set<number>();
-      const aiResults: DiscoveredTitle[] = [];
+      const aiResultsWithConstraintStatus: Array<{item: DiscoveredTitle; unverifiedCount: number}> = [];
       for (const pick of rankRes.data.picks) {
         if (typeof pick.index !== 'number' || pick.index < 0 || pick.index >= compact.length || seen.has(pick.index)) {
           continue;
@@ -1454,6 +1634,8 @@ Candidates: ${JSON.stringify(compact)}`,
         seen.add(pick.index);
         const raw = rankPool[pick.index];
         const cat = classifyMediaType(raw.title, raw.description, raw.categoryHint);
+        const constraintAssessment = assessHardConstraints(raw, hardConstraints);
+        if (constraintAssessment.violation) continue;
         const detBreak = computeEvidenceScore(
           raw,
           payload.query,
@@ -1478,36 +1660,52 @@ Candidates: ${JSON.stringify(compact)}`,
         const confidence = breakdown.confidence;
         if (total < 7 || (breakdown.evidenceDetails || []).length === 0) continue;
 
-        aiResults.push({
-          itemKey: normalizeTitleKey(raw.title, raw.year),
-          title: raw.title,
-          category: cat,
-          year: raw.year ?? null,
-          runtimeMinutes: raw.runtimeMinutes ?? null,
-          country: raw.country ?? null,
-          language: raw.language ?? null,
-          creators: raw.creators ?? null,
-          format: raw.format || 'unknown',
-          genres: raw.genres,
-          moods: profile.atmosphere.slice(0, 3),
-          themes: profile.themes.slice(0, 3),
-          summary: raw.description,
-          rationale: evidenceRationale(breakdown),
-          fitFactors: evidenceFitFactors(breakdown),
-          obscurityLabel: raw.popularityHint === 'mainstream' ? 'Mainstream' : 'Cult / Indie',
-          posterUrl: raw.posterUrl ?? null,
-          sources: raw.sources,
-          matchScore: total,
-          confidence,
-          scoreBreakdown: breakdown,
-          verifiedBySources: isCrediblyVerifiedBySources(raw.title, cat, raw.sources),
+        const unverified = constraintAssessment.unverified;
+        const caveats = unverified.map((item) => `${item} not confirmed in retrieved metadata; hard constraint remains unverified.`);
+        const rationale = [evidenceRationale(breakdown), ...caveats].join(' ');
+        const fitFactors = [...evidenceFitFactors(breakdown), ...caveats];
+        const constraintVerified = unverified.length === 0;
+
+        aiResultsWithConstraintStatus.push({
+          unverifiedCount: unverified.length,
+          item: {
+            itemKey: normalizeTitleKey(raw.title, raw.year),
+            title: raw.title,
+            category: cat,
+            year: raw.year ?? null,
+            runtimeMinutes: raw.runtimeMinutes ?? null,
+            country: raw.country ?? null,
+            language: raw.language ?? null,
+            creators: raw.creators ?? null,
+            format: raw.format || 'unknown',
+            genres: raw.genres,
+            moods: profile.atmosphere.slice(0, 3),
+            themes: profile.themes.slice(0, 3),
+            summary: buildGroundedSummary(raw, cat),
+            rationale,
+            fitFactors,
+            obscurityLabel: raw.popularityHint === 'mainstream' ? 'Mainstream' : 'Cult / Indie',
+            posterUrl: raw.posterUrl ?? null,
+            sources: raw.sources,
+            matchScore: total,
+            confidence,
+            scoreBreakdown: breakdown,
+            verifiedBySources: constraintVerified && isCrediblyVerifiedBySources(raw.title, cat, raw.sources),
+          },
         });
       }
-      if (aiResults.length > 0) {
+      if (aiResultsWithConstraintStatus.length > 0) {
         rankingStageSuccess = true;
         activeProvider = rankRes.providerLabel;
-        aiResults.sort((a, b) => b.matchScore - a.matchScore);
-        results = recheckDiscoveredTitles(aiResults, hardConstraints).slice(0, 16);
+        aiResultsWithConstraintStatus.sort((a, b) => {
+          const aHasUnverified = a.unverifiedCount > 0 ? 1 : 0;
+          const bHasUnverified = b.unverifiedCount > 0 ? 1 : 0;
+          if (aHasUnverified !== bHasUnverified) return aHasUnverified - bHasUnverified;
+          return b.item.matchScore - a.item.matchScore;
+        });
+        results = deduplicateDiscoveredTitles(
+          recheckDiscoveredTitles(aiResultsWithConstraintStatus.map((entry) => entry.item), hardConstraints),
+        ).slice(0, 16);
       } else {
         fallbackReason = fallbackReason || 'NIM ranking returned no verifiable candidates above minimum evidence threshold.';
         nimErrorType = nimErrorType || 'invalid_response';
@@ -1520,6 +1718,9 @@ Candidates: ${JSON.stringify(compact)}`,
       nimErrorType = nimErrorType || 'invalid_response';
     }
   }
+  stageTimingsMs.nimRanking = Date.now() - nimRankStarted;
+
+  results = deduplicateDiscoveredTitles(results).slice(0, 16);
 
   // Clear stale error/fallback flags if both NIM stages succeeded
   if (analysisStageSuccess && rankingStageSuccess) {
@@ -1537,6 +1738,7 @@ Candidates: ${JSON.stringify(compact)}`,
     activeProvider = 'deterministic-metadata-fallback';
   }
   const fallbackUsed = !nim.isConfigured || !analysisStageSuccess || !rankingStageSuccess;
+  stageTimingsMs.totalRequestMs = Date.now() - requestStartedAt;
 
   const serperStatus = allStatuses.find((s) => s.provider === 'Serper Web Search');
   const diagnostics: AiDiagnostics = {
@@ -1557,6 +1759,9 @@ Candidates: ${JSON.stringify(compact)}`,
     fallbackReason,
     nimErrorType,
     toolsInvoked,
+    stageTimingsMs,
+    nimRoleAttempts,
+    exclusionCounts,
   };
 
   const resolvedRefs = references.filter((r) => r.resolved);

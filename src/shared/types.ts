@@ -166,6 +166,39 @@ export type ProviderStatusCategory =
   /** Provider was deliberately not consulted this request (e.g. free providers already sufficed). */
   | 'not_run';
 
+export interface NimRoleAttemptDiagnostic {
+  role: 'analysis' | 'ranking' | 'deep_research' | 'verification';
+  primaryModel: string;
+  modelUsed?: string;
+  fallbackModelUsed?: boolean;
+  statusCategory: ProviderStatusCategory;
+  latencyMs?: number;
+  attemptCount: number;
+  ok: boolean;
+}
+
+export interface StageTimingsMs {
+  contextLoad?: number;
+  intentInterpretation?: number;
+  providerFetch?: number;
+  candidateEnrichment?: number;
+  dedupNormalization?: number;
+  constraintFiltering?: number;
+  deterministicScoring?: number;
+  nimAnalysis?: number;
+  nimRanking?: number;
+  persistence?: number;
+  totalRequestMs?: number;
+}
+
+export interface ExclusionDiagnosticCounts {
+  totalCandidatesConsidered: number;
+  hardConstraintViolations: number;
+  insufficientMetadataExcluded: number;
+  validationRejected: number;
+  otherExcluded: number;
+}
+
 export interface AiDiagnostics {
   configuredModel: string;
   activeProvider: string;
@@ -184,6 +217,9 @@ export interface AiDiagnostics {
   fallbackReason?: string;
   nimErrorType?: string;
   toolsInvoked: string[];
+  stageTimingsMs?: StageTimingsMs;
+  nimRoleAttempts?: NimRoleAttemptDiagnostic[];
+  exclusionCounts?: ExclusionDiagnosticCounts;
 }
 
 export interface DiscoveryResponse {

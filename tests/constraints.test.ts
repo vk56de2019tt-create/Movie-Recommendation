@@ -4,12 +4,14 @@ import type {D1Database} from '@cloudflare/workers-types';
 import {
   assessHardConstraints,
   checkCandidateExcluded,
+  deterministicScoreAndFormat,
   recheckDiscoveredTitles,
   resolveHardConstraints,
   validateModelEvidenceScores,
 } from '../src/worker/discovery/contextBuilder.ts';
 import {ensureSchema} from '../src/worker/db.ts';
 import {getResearchSessionView} from '../src/worker/discovery/deepResearch.ts';
+import {executeDiscoveryMode} from '../src/worker/discovery/modes.ts';
 import {extractReferenceTitles, extractSimilarityModifiers} from '../src/worker/discovery/similarityEngine.ts';
 import type {DiscoveryFilters, DiscoveredTitle, SourceLink} from '../src/shared/types.ts';
 import type {RawCandidate} from '../src/worker/sources/types.ts';
@@ -81,10 +83,12 @@ test('resolveHardConstraints parses decades, scoped years, runtimes, and countri
   assert.equal(unscopedYear.yearMax, undefined);
 
   const runtime = resolveHardConstraints('a thriller under 100 minutes', noFilters);
-  assert.equal(runtime.runtimeMax, 100);
+  assert.equal(runtime.runtimeMaxExclusive, 100);
+  assert.equal(runtime.runtimeMax, undefined);
 
   const filterRuntime = resolveHardConstraints('anything', {category: 'everything', runtime: 'under_90'});
-  assert.equal(filterRuntime.runtimeMax, 95);
+  assert.equal(filterRuntime.runtimeMaxExclusive, 90);
+  assert.equal(filterRuntime.runtimeMax, undefined);
 
   const country = resolveHardConstraints('cozy British mystery series', noFilters);
   assert.equal(country.country, 'United Kingdom');
@@ -326,4 +330,198 @@ test('Deep Research restores persisted genres, moods, themes, and format on load
   assert.deepEqual(candidate.moods, ['neon', 'tragic']);
   assert.deepEqual(candidate.themes, ['transhumanism']);
   assert.equal(candidate.format, 'animation');
+});
+
+test('Defect C: exact runtime boundaries enforce strict inequality vs inclusive bounds', () => {
+  const short30 = resolveHardConstraints('anything', {category: 'short_films', runtime: 'short_under_30'});
+  assert.equal(assessHardConstraints(makeCandidate({title: '29m', runtimeMinutes: 29}), short30).violation, undefined);
+  assert.match(assessHardConstraints(makeCandidate({title: '30m', runtimeMinutes: 30}), short30).violation || '', /not under 30m/);
+
+  const under90 = resolveHardConstraints('movie under 90 minutes', {category: 'movies'});
+  assert.equal(assessHardConstraints(makeCandidate({title: '89m', runtimeMinutes: 89}), under90).violation, undefined);
+  assert.match(assessHardConstraints(makeCandidate({title: '90m', runtimeMinutes: 90}), under90).violation || '', /not under 90m/);
+
+  const under120 = resolveHardConstraints('anything', {category: 'movies', runtime: 'under_120'});
+  assert.equal(assessHardConstraints(makeCandidate({title: '119m', runtimeMinutes: 119}), under120).violation, undefined);
+  assert.match(assessHardConstraints(makeCandidate({title: '120m', runtimeMinutes: 120}), under120).violation || '', /not under 120m/);
+
+  const noMore100 = resolveHardConstraints('no more than 100 minutes', {category: 'movies'});
+  assert.equal(assessHardConstraints(makeCandidate({title: '100m', runtimeMinutes: 100}), noMore100).violation, undefined);
+  assert.match(assessHardConstraints(makeCandidate({title: '101m', runtimeMinutes: 101}), noMore100).violation || '', /exceeds 100/);
+
+  const over120 = resolveHardConstraints('over 120 minutes', {category: 'movies'});
+  assert.match(assessHardConstraints(makeCandidate({title: '120m', runtimeMinutes: 120}), over120).violation || '', /not over 120m/);
+  assert.equal(assessHardConstraints(makeCandidate({title: '121m', runtimeMinutes: 121}), over120).violation, undefined);
+});
+
+test('Defect A: structured country/language metadata takes precedence over contradicting descriptions and handles ISO codes', () => {
+  const britishConstraints = resolveHardConstraints('British mystery series', {category: 'television_series'});
+  assert.equal(britishConstraints.country, 'United Kingdom');
+  assert.equal(britishConstraints.explicit?.country, true);
+
+  const usInLondon = makeCandidate({
+    title: 'US Show Set in London',
+    categoryHint: 'television_series',
+    country: 'United States',
+    description: 'A British-style crime mystery filmed in London, England.',
+  });
+  assert.match(
+    assessHardConstraints(usInLondon, britishConstraints).violation || '',
+    /Country of production \(United States\) does not match/,
+  );
+
+  const settingOnly = resolveHardConstraints('mystery set in London', {category: 'television_series'});
+  assert.equal(settingOnly.country, undefined);
+
+  const japaneseLanguage = resolveHardConstraints('movies in Japanese', {category: 'movies'});
+  assert.equal(japaneseLanguage.language, 'Japanese');
+  assert.equal(japaneseLanguage.explicit?.language, true);
+
+  const isoJapanese = makeCandidate({title: 'Tokyo Story', language: 'ja', country: 'JP'});
+  assert.equal(assessHardConstraints(isoJapanese, japaneseLanguage).violation, undefined);
+
+  const englishJapaneseSetting = makeCandidate({
+    title: 'Lost in Translation',
+    language: 'en',
+    description: 'A quiet drama in Tokyo about Japanese culture.',
+  });
+  assert.match(
+    assessHardConstraints(englishJapaneseSetting, japaneseLanguage).violation || '',
+    /Language \(en\) does not match/,
+  );
+});
+
+test('Defect B: missing hard-constraint metadata cannot be marked verifiedBySources and verified-constraint picks sort first', async () => {
+  const ctx = {
+    workspaceId: 'ws-test',
+    positiveSignals: [],
+    negativeSignals: [],
+    exclusions: [],
+    hiddenItemKeys: new Set<string>(),
+    watchedItemKeys: new Set<string>(),
+    dislikedTitles: new Set<string>(),
+    likedTitles: [],
+  };
+  const constraints = resolveHardConstraints('British mystery movies from the 2010s', {category: 'movies'});
+  const intent = {
+    moods: ['tense'],
+    genres: ['Mystery'],
+    themes: ['investigation'],
+    narrativeStyle: [],
+    characterArchetypes: [],
+    obscurityTarget: 'any' as const,
+    avoid: [],
+    anchorTitles: [],
+    searchQueries: ['british mystery'],
+  };
+
+  const missingMetadata = makeCandidate({
+    title: 'Unverified High Score Mystery',
+    categoryHint: 'movies',
+    year: null,
+    country: null,
+    genres: ['Mystery', 'Thriller'],
+    description: 'A tense mystery investigation with deep suspense and dramatic turns.',
+    sources: [{source: 'TMDB', url: 'https://www.themoviedb.org/movie/999', title: 'Unverified High Score Mystery', verified: true}],
+  });
+  const verifiedMatch = makeCandidate({
+    title: 'Verified Lower Score Mystery',
+    categoryHint: 'movies',
+    year: 2015,
+    country: 'United Kingdom',
+    genres: ['Mystery'],
+    description: 'A tense mystery film.',
+    sources: [{source: 'TMDB', url: 'https://www.themoviedb.org/movie/1000', title: 'Verified Lower Score Mystery', verified: true}],
+  });
+
+  const detResults = deterministicScoreAndFormat(
+    [missingMetadata, verifiedMatch],
+    'British mystery movies from the 2010s',
+    intent,
+    ctx as never,
+    {category: 'movies'},
+    'balanced',
+    10,
+    {},
+    constraints,
+  );
+  assert.equal(detResults.length, 2);
+  assert.equal(detResults[0].title, 'Verified Lower Score Mystery');
+  assert.equal(detResults[0].verifiedBySources, true);
+  assert.equal(detResults[1].title, 'Unverified High Score Mystery');
+  assert.equal(detResults[1].verifiedBySources, false);
+  assert.match(detResults[1].rationale, /not confirmed in retrieved metadata/);
+
+  // Also test NIM-ranked path inside executeDiscoveryMode
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as {messages?: Array<{content?: string}>};
+    const prompt = body.messages?.[1]?.content || '';
+    if (prompt.startsWith('Mode:')) {
+      return new Response(
+        JSON.stringify({choices: [{message: {content: JSON.stringify(intent)}}]}),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              picks: [
+                {index: 0, premiseSimilarity: 25, genreAlignment: 20, narrativeSimilarity: 20, characterSimilarity: 15, moodAtmosphere: 15},
+                {index: 1, premiseSimilarity: 12, genreAlignment: 10, narrativeSimilarity: 0, characterSimilarity: 0, moodAtmosphere: 8},
+              ],
+            }),
+          },
+        }],
+      }),
+      {status: 200, headers: {'Content-Type': 'application/json'}},
+    );
+  }) as typeof fetch;
+
+  try {
+    const db = {
+      prepare: () => ({
+        bind() { return this; },
+        async all() { return {results: [], success: true, meta: {}}; },
+        async first() { return null; },
+        async run() { return {success: true, meta: {}}; },
+      }),
+    } as unknown as D1Database;
+    const env = {
+      DB: db,
+      NVIDIA_NIM_API_KEY: 'test-key',
+      NVIDIA_NIM_MODEL: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      NVIDIA_NIM_BASE_URL: 'https://integrate.api.nvidia.com/v1',
+    } as never;
+
+    const response = await executeDiscoveryMode(
+      env,
+      'ws-test',
+      {mode: 'quick_picks', query: 'British mystery movies from the 2010s', filters: {category: 'movies'}},
+      {
+        sources: {
+          searchWikipedia: async () => ({candidates: [], status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'empty', resultCount: 0}}),
+          searchTVMaze: async () => ({candidates: [], status: {provider: 'TVMaze', category: 'structured_catalog', status: 'empty', resultCount: 0}}),
+          searchJikan: async () => ({candidates: [], status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: 'empty', resultCount: 0}}),
+          searchInternetArchive: async () => ({candidates: [], status: {provider: 'Internet Archive', category: 'structured_catalog', status: 'empty', resultCount: 0}}),
+          searchOptionalTmdb: async () => ({
+            candidates: [missingMetadata, verifiedMatch],
+            status: {provider: 'TMDB (Optional)', category: 'optional_api', status: 'ok', resultCount: 2},
+          }),
+          searchOptionalYouTube: async () => ({candidates: [], status: {provider: 'YouTube Data API (Optional)', category: 'optional_api', status: 'unconfigured', resultCount: 0}}),
+          searchWeb: async () => ({candidates: [], statuses: []}),
+          investigateWikipediaPage: async () => null,
+        },
+      },
+    );
+    assert.equal(response.results.length, 2);
+    assert.equal(response.results[0].title, 'Verified Lower Score Mystery');
+    assert.equal(response.results[0].verifiedBySources, true);
+    assert.equal(response.results[1].title, 'Unverified High Score Mystery');
+    assert.equal(response.results[1].verifiedBySources, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

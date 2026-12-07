@@ -27,10 +27,12 @@ import {RequestBudget, type WorkerEnv} from '../src/worker/env.ts';
 import {
   classifyMediaType,
   isCrediblyVerifiedBySources,
+  isListicleOrArticleTitle,
   matchesRequestedCategory,
   validateWatchableCandidate,
 } from '../src/worker/sources/candidateValidator.ts';
 import type {RawCandidate} from '../src/worker/sources/types.ts';
+import {WebSearchAdapter} from '../src/worker/sources/webSearchAdapter.ts';
 import {partitionDiscoveryResults} from '../src/shared/discoveryResults.ts';
 
 interface MockDbOptions {
@@ -1207,7 +1209,7 @@ test('14. Twelve-query application benchmark ranks relevant candidates through m
           ? 'high'
           : semanticTotal >= 36 && breakdown.evidenceCount >= 2
             ? 'medium'
-            : semanticTotal >= 14 && breakdown.evidenceCount >= 1
+            : semanticTotal >= 7 && breakdown.evidenceCount >= 1
               ? 'low'
               : 'insufficient';
         assert.equal(breakdown.confidence, expectedConfidence);
@@ -1702,3 +1704,298 @@ test('26. Deep Research persists an explicit movie-only request as its category'
   assert.equal(conflictedSession.status, 'failed');
   assert.match(conflictedSession.mediaConstraintConflict?.message || '', /requires movies.*selected filter is television series/i);
 });
+
+test('27. Regression: messy Similar-To queries strip descriptors/typos, reject generic concepts/directory URLs, and deduplicate titles', async () => {
+  assert.deepEqual(extractReferenceTitles('TV series like Succession about wealthy families'), ['Succession']);
+  assert.deepEqual(extractReferenceTitles('shows like Fleabag with sharp humor'), ['Fleabag']);
+  assert.deepEqual(extractReferenceTitles('sumthing like star wars'), ['star wars']);
+  assert.deepEqual(extractReferenceTitles('moveis liek john wick'), ['john wick']);
+
+  for (const bad of [
+    makeRawCandidate({
+      title: 'Anime',
+      categoryHint: 'anime',
+      description: 'Anime is hand-drawn and computer-generated animation originating from Japan.',
+      sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Anime', title: 'Anime', verified: true}],
+    }),
+    makeRawCandidate({
+      title: 'Free Action TV Shows & Movies',
+      categoryHint: 'movies',
+      description: 'Watch free action TV shows and movies streaming online.',
+      sources: [{source: 'Web Search', url: 'https://tubitv.com/category/action', title: 'Free Action TV Shows & Movies', verified: false}],
+    }),
+  ]) {
+    const val = validateWatchableCandidate(bad, {requestedCategory: 'everything'});
+    assert.equal(val.valid, false, `Expected "${bad.title}" to be rejected`);
+  }
+
+  const officeA = makeRawCandidate({
+    title: 'The Office (British TV series)',
+    categoryHint: 'television_series',
+    description: 'A mockumentary comedy series set in a Slough paper company.',
+    genres: ['Comedy'],
+    sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/The_Office_(British_TV_series)', title: 'The Office (British TV series)', verified: true}],
+  });
+  const officeB = makeRawCandidate({
+    title: 'The Office',
+    year: 2005,
+    categoryHint: 'television_series',
+    description: 'A mockumentary comedy series set in a Scranton paper company.',
+    genres: ['Comedy'],
+    sources: [{source: 'TVMaze', url: 'https://www.tvmaze.com/shows/526/the-office', title: 'The Office', verified: true}],
+  });
+  const dedupedRes = deterministicScoreAndFormat(
+    [officeB, officeA],
+    'mockumentary comedy series',
+    deterministicInterpretPrompt('mockumentary comedy series', 'television_series', {category: 'television_series'}, {}),
+    {
+      workspaceId: 'ws-test',
+      positiveSignals: [],
+      negativeSignals: [],
+      exclusions: [],
+      hiddenItemKeys: new Set(),
+      watchedItemKeys: new Set(),
+      dislikedTitles: new Set(),
+      likedTitles: [],
+    },
+    {category: 'television_series'},
+    'balanced',
+    8,
+  );
+  assert.equal(dedupedRes.length, 1);
+});
+
+test('28. Defect D & Jikan gating: quick_picks invokes searchWeb without SERPER_API_KEY and skips Jikan for non-anime requests', async () => {
+  const env = createMockEnv({SERPER_API_KEY: undefined});
+  let webCalled = 0;
+  let jikanCalled = 0;
+
+  const baseSources = createControlledDiscoverySources([
+    makeCatalogCandidate(
+      'Mindhunter',
+      'television_series',
+      'A crime drama series about FBI agents interviewing serial killers.',
+      ['Crime', 'Drama'],
+      'TVMaze',
+      2017,
+    ),
+  ]);
+
+  const nonAnimeRes = await executeDiscoveryMode(
+    env,
+    'ws-test',
+    {mode: 'quick_picks', query: 'FBI crime drama', filters: {category: 'television_series'}},
+    {
+      sources: {
+        ...baseSources,
+        async searchJikan(query, workerEnv, budget, limit) {
+          jikanCalled += 1;
+          return baseSources.searchJikan(query, workerEnv, budget, limit);
+        },
+        async searchWeb(query, category, workerEnv, budget) {
+          webCalled += 1;
+          return baseSources.searchWeb(query, category, workerEnv, budget);
+        },
+      },
+    },
+  );
+
+  assert.equal(webCalled, 1, 'Defect D: quick_picks must invoke keyless web search even without SERPER_API_KEY');
+  assert.equal(jikanCalled, 0, 'Non-anime television query should skip Jikan to save latency');
+  assert.equal(
+    nonAnimeRes.sourcesConsulted.find((s) => s.provider === 'Jikan (MAL)')?.statusCategory,
+    'not_run',
+  );
+
+  await executeDiscoveryMode(
+    env,
+    'ws-test',
+    {mode: 'quick_picks', query: 'psychological anime', filters: {category: 'anime'}},
+    {
+      sources: {
+        ...baseSources,
+        async searchJikan(query, workerEnv, budget, limit) {
+          jikanCalled += 1;
+          return baseSources.searchJikan(query, workerEnv, budget, limit);
+        },
+      },
+    },
+  );
+  assert.equal(jikanCalled, 1, 'Anime queries must call Jikan');
+});
+
+test('29. Regression: independent_films rejects documentaries, listicles/essays are filtered, movies-like-Her resolves film, and casual prompts score valid picks', async () => {
+  assert.equal(matchesRequestedCategory('documentaries', 'independent_films'), false);
+  assert.equal(matchesRequestedCategory('movies', 'independent_films'), true);
+  assert.equal(matchesRequestedCategory('short_films', 'independent_films'), true);
+
+  for (const bad of [
+    "6 Hilarious TV Workplace Comedies (That Aren't 'The Office') You Can",
+    'The Best TV Workplace Comedies',
+    'Popular and Underrated Workplace Comedies',
+    "10 Workplace Comedies To Watch if You Love 'The Paper'",
+    'The Death of the Workplace Sitcom (Capitalism Killed It)',
+  ]) {
+    assert.equal(isListicleOrArticleTitle(bad), true, `Expected listicle/essay "${bad}" to be rejected`);
+  }
+  for (const realTitle of ['12 Angry Men', 'The Best Years of Our Lives', 'Seven Samurai']) {
+    assert.equal(isListicleOrArticleTitle(realTitle), false, `Real title "${realTitle}" must not be rejected`);
+  }
+
+  const avoidShowCheck = deterministicInterpretPrompt(
+    'movies, not shows, about space',
+    'movies',
+    {category: 'movies'},
+    {},
+  );
+  assert.equal(avoidShowCheck.avoid.includes('shows'), false);
+
+  const vagueScore = computeEvidenceScore(
+    makeRawCandidate({
+      title: 'Edge of Tomorrow',
+      categoryHint: 'movies',
+      description: 'A military officer relives the same day of an alien invasion while learning how to fight back.',
+    }),
+    'watch tonight not boring',
+    deterministicInterpretPrompt('watch tonight not boring', 'everything', {category: 'everything'}, {}),
+    {
+      workspaceId: 'ws-test',
+      positiveSignals: [],
+      negativeSignals: [],
+      exclusions: [],
+      hiddenItemKeys: new Set(),
+      watchedItemKeys: new Set(),
+      dislikedTitles: new Set(),
+      likedTitles: [],
+    },
+    {category: 'everything'},
+  );
+  assert.ok(sumMatchScoreBreakdown(vagueScore) >= 7);
+
+  // Category-aware Similar-To reference resolution: "Her" with targetCategory='movies' picks Her (2013 film) over TV series "Her"
+  const refEnv = createMockEnv();
+  const baseAdapters = createControlledAdapters({});
+  const herAdapters: SimilaritySourceAdapters = {
+    ...baseAdapters,
+    async searchTVMaze() {
+      return {
+        candidates: [
+          makeCatalogCandidate('Her', 'television_series', 'A television drama series.', ['Drama'], 'TVMaze', 2018),
+        ],
+        status: {provider: 'TVMaze', category: 'structured_catalog', status: 'ok', statusCategory: 'ok', resultCount: 1},
+      };
+    },
+    async searchWikipedia() {
+      return {
+        candidates: [
+          makeRawCandidate({
+            title: 'Her (2013 film)',
+            categoryHint: 'movies',
+            year: 2013,
+            genres: ['Drama', 'Romance', 'Sci-Fi'],
+            description: 'Her is a 2013 American romantic science-fiction drama film written and directed by Spike Jonze.',
+            sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Her_(2013_film)', title: 'Her (2013 film)', verified: true}],
+          }),
+        ],
+        status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'ok', statusCategory: 'ok', resultCount: 1},
+      };
+    },
+  };
+  const resolved = await resolveReferenceWorks(['Her'], refEnv, new RequestBudget(20, 4), herAdapters, 'movies');
+  assert.equal(resolved.references[0]?.resolvedTitle, 'Her (2013 film)');
+  assert.equal(resolved.references[0]?.mediaType, 'movies');
+
+  // Academic bio, "ultimate list of", and broadcast replay / VHS rip rejections
+  for (const noiseTitle of ['The ultimate list of Cold War movies and mini-series', 'Mark Dolan Tonight Replay : GBN : May 15, 2022 3:00am-5:01am BST', 'DOMINION 1995 VHS RIP']) {
+    const v = validateWatchableCandidate(
+      makeRawCandidate({
+        title: noiseTitle,
+        categoryHint: 'movies',
+        description: 'A 2022 television program clip.',
+        sources: [{source: 'Internet Archive', url: 'https://archive.org/details/x', title: noiseTitle, verified: true}],
+      }),
+      {requestedCategory: 'everything'},
+    );
+    assert.equal(v.valid, false, `Expected "${noiseTitle}" to be rejected`);
+  }
+
+  const academicBio = validateWatchableCandidate(
+    makeRawCandidate({
+      title: 'Jessica Coon',
+      categoryHint: 'movies',
+      description: 'Jessica Coon is a Canadian linguist and professor at McGill University who consulted on the 2016 film Arrival.',
+      sources: [{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/Jessica_Coon', title: 'Jessica Coon', verified: true}],
+    }),
+    {requestedCategory: 'movies'},
+  );
+  assert.equal(academicBio.valid, false, 'Expected non-entertainment academic biography to be rejected');
+
+  // Narrower category filter (independent_films) must not be broadened to movies when prompt includes "film"
+  assert.equal(
+    resolveMediaConstraint('intimate independent drama film about family secrets', 'independent_films').category,
+    'independent_films',
+  );
+});
+
+test('30. WebSearchAdapter uses SERPER_API_KEY strictly as a last resort when primary/keyless channels return < 3 results', async () => {
+  const originalFetch = globalThis.fetch;
+  const adapter = new WebSearchAdapter();
+  const env = createMockEnv({SERPER_API_KEY: 'test-serper-key'});
+
+  // Case A: Primary keyless channels return >= 3 results -> Serper must NOT be called
+  let serperCallsA = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('google.serper.dev')) {
+      serperCallsA += 1;
+      return new Response(JSON.stringify({organic: []}), {status: 200});
+    }
+    if (url.includes('hn.algolia.com')) {
+      return new Response(
+        JSON.stringify({
+          hits: [
+            {title: 'Heat (1995 film)', url: 'https://en.wikipedia.org/wiki/Heat_(1995_film)', objectID: '1'},
+            {title: 'Thief (1981 film)', url: 'https://en.wikipedia.org/wiki/Thief_(1981_film)', objectID: '2'},
+            {title: 'Collateral (2004 film)', url: 'https://en.wikipedia.org/wiki/Collateral_(film)', objectID: '3'},
+          ],
+        }),
+        {status: 200},
+      );
+    }
+    return new Response('', {status: 404});
+  }) as typeof fetch;
+
+  try {
+    const resA = await adapter.searchRawSnippets('heist thriller films', env, new RequestBudget(10, 4));
+    assert.equal(serperCallsA, 0, 'Serper must not be called when primary/keyless channels return >= 3 results');
+    assert.ok(resA.items.length >= 3);
+    assert.equal(resA.statuses.find((s) => s.provider === 'Serper Web Search')?.statusCategory, 'not_run');
+
+    // Case B: Primary keyless channels return 0 results -> Serper MUST run as last resort
+    let serperCallsB = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('google.serper.dev')) {
+        serperCallsB += 1;
+        return new Response(
+          JSON.stringify({
+            organic: [{title: 'Drive (2011 film)', link: 'https://en.wikipedia.org/wiki/Drive_(2011_film)', snippet: 'Neo-noir thriller film.'}],
+          }),
+          {status: 200},
+        );
+      }
+      if (url.includes('hn.algolia.com')) {
+        return new Response(JSON.stringify({hits: []}), {status: 200});
+      }
+      return new Response('', {status: 404});
+    }) as typeof fetch;
+
+    const resB = await adapter.searchRawSnippets('neo noir heist 2011', env, new RequestBudget(10, 4));
+    assert.equal(serperCallsB, 1, 'Serper must be called as last resort when primary/keyless channels return < 3 results');
+    assert.equal(resB.items.some((i) => i.title.includes('Drive')), true);
+    assert.equal(resB.statuses.find((s) => s.provider === 'Serper Web Search')?.statusCategory, 'ok');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

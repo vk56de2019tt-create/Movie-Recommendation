@@ -13,13 +13,13 @@ export interface WebSearchResultItem {
 }
 
 const WEB_PROVIDER_TIMEOUTS: Record<string, number> = {
-  'Brave Web Search': 8000,
-  'Tavily Web Search': 8000,
-  'Serper Web Search': 8000,
-  'SearXNG Instance': 6000,
-  'DuckDuckGo Web': 6000,
-  'Community Web Index (Reddit)': 7000,
-  'HN Web Index (Algolia)': 7000,
+  'Brave Web Search': 7000,
+  'Tavily Web Search': 7000,
+  'Serper Web Search': 7000,
+  'SearXNG Instance': 5000,
+  'DuckDuckGo Web': 3500,
+  'Community Web Index (Reddit)': 2500,
+  'HN Web Index (Algolia)': 3500,
 };
 
 function webTimeout(provider: string): number {
@@ -716,61 +716,48 @@ export class WebSearchAdapter {
     const statuses: SourceProviderStatus[] = [];
     const allItems: WebSearchResultItem[] = [];
 
-    // Free, keyless community indexes are always the first choice.
-    const keylessRes = await Promise.all([
+    // 1. Query non-Serper search channels + free keyless public indices first.
+    // SERPER_API_KEY is reserved strictly as a last resort when primary channels yield too few results.
+    const primaryTasks: Array<Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}>> = [
       queryDuckDuckGoLite(query, env, budget),
       queryRedditOpenSearch(query, env, budget),
       queryHackerNewsAlgolia(query, env, budget),
-    ]);
-    for (const res of keylessRes) {
+    ];
+    if (cfg.braveSearch.configured) primaryTasks.unshift(queryBraveSearch(query, env, budget));
+    if (cfg.tavily.configured) primaryTasks.unshift(queryTavilySearch(query, env, budget));
+    if (cfg.searxng.configured) primaryTasks.unshift(querySearxngSearch(query, env, budget));
+
+    const primaryResults = await Promise.all(primaryTasks);
+    for (const res of primaryResults) {
       statuses.push(res.status);
       allItems.push(...res.items);
     }
 
-    const configuredPaidTasks: Array<Promise<{items: WebSearchResultItem[]; status: SourceProviderStatus}>> = [];
-    if (cfg.braveSearch.configured) configuredPaidTasks.push(queryBraveSearch(query, env, budget));
-    if (cfg.tavily.configured) configuredPaidTasks.push(queryTavilySearch(query, env, budget));
-    if (cfg.serper.configured) configuredPaidTasks.push(querySerperSearch(query, env, budget));
-    if (cfg.searxng.configured) configuredPaidTasks.push(querySearxngSearch(query, env, budget));
-
-    if (configuredPaidTasks.length === 0) {
-      if (!cfg.serper.configured) {
+    // 2. Last-resort Serper fallback ONLY when primary + keyless search returns < 3 snippets.
+    if (cfg.serper.configured) {
+      if (allItems.length < 3) {
+        const serperRes = await querySerperSearch(query, env, budget);
+        statuses.push(serperRes.status);
+        allItems.push(...serperRes.items);
+      } else {
         statuses.push({
           provider: 'Serper Web Search',
-          category: 'web_search',
-          status: 'unconfigured',
-          statusCategory: 'unconfigured',
-          resultCount: 0,
-          detail: 'Using keyless open web search channels.',
-        });
-      }
-      return {items: allItems, statuses};
-    }
-
-    // Keyed providers only supplement sparse or failed keyless results, keeping free services primary.
-    if (allItems.length < 4) {
-      const paidRes = await Promise.all(configuredPaidTasks);
-      for (const res of paidRes) {
-        statuses.push(res.status);
-        allItems.push(...res.items);
-      }
-    } else {
-      const configuredPaidNames = [
-        cfg.braveSearch.configured ? 'Brave Web Search' : null,
-        cfg.tavily.configured ? 'Tavily Web Search' : null,
-        cfg.serper.configured ? 'Serper Web Search' : null,
-        cfg.searxng.configured ? 'SearXNG Instance' : null,
-      ].filter((name): name is string => Boolean(name));
-      for (const name of configuredPaidNames) {
-        statuses.push({
-          provider: name,
           category: 'web_search',
           status: 'not_run',
           statusCategory: 'not_run',
           resultCount: 0,
-          detail: 'Skipped: free keyless providers returned sufficient results.',
+          detail: 'Serper reserved as last resort; primary search channels returned sufficient results.',
         });
       }
+    } else {
+      statuses.push({
+        provider: 'Serper Web Search',
+        category: 'web_search',
+        status: 'unconfigured',
+        statusCategory: 'unconfigured',
+        resultCount: 0,
+        detail: 'Using keyless open web search channels.',
+      });
     }
 
     return {items: allItems, statuses};

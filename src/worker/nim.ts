@@ -31,16 +31,14 @@ export type NimErrorType =
 export type NimRole = 'analysis' | 'ranking' | 'deep_research' | 'verification';
 
 /**
- * NIM subagent routing. Every AI stage runs on NVIDIA NIM; faster Nemotron models
- * handle extraction, while GLM/Kimi are reserved for stages that need deeper judgment.
+ * NIM subagent routing. Every AI stage runs on NVIDIA NIM; Nemotron Nano Omni Reasoning
+ * (with enable_thinking=false) leads all roles with Nemotron Lightning as secondary fallback.
  */
 const NIM_ROLE_MODELS: Record<NimRole, string[]> = {
-  analysis: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
-  ranking: ['z-ai/glm-5.3-flash', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
-  // GLM leads multi-stage research (strong judgment, predictable latency);
-  // Kimi is the depth escalation when GLM cannot serve the request.
-  deep_research: ['z-ai/glm-5.3-flash', 'moonshotai/kimi-k3.1-pro'],
-  verification: ['thinkingmachines/inkling-2-small', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+  analysis: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+  ranking: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+  deep_research: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+  verification: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
 };
 
 const NIM_ROLE_ENV_KEYS: Record<NimRole, keyof WorkerEnv> = {
@@ -61,6 +59,9 @@ export interface NimCallResult<T> {
   latencyMs?: number;
   toolsInvoked?: string[];
   modelUsed?: string;
+  primaryModel?: string;
+  role?: NimRole;
+  attemptCount?: number;
   fallbackModelUsed?: boolean;
 }
 
@@ -207,7 +208,7 @@ export class NimClient {
     budget: RequestBudget,
     timeoutMs: number,
   ): Promise<
-    | {ok: true; payload: ChatCompletionPayload; latencyMs: number; httpStatus: number; modelUsed: string; fallbackModelUsed: boolean}
+    | {ok: true; payload: ChatCompletionPayload; latencyMs: number; httpStatus: number; modelUsed: string; primaryModel: string; attemptCount: number; fallbackModelUsed: boolean}
     | {
         ok: false;
         errorType: NimErrorType;
@@ -216,6 +217,8 @@ export class NimClient {
         httpStatus?: number;
         latencyMs: number;
         modelUsed?: string;
+        primaryModel?: string;
+        attemptCount: number;
       }
   > {
     if (!this.config) {
@@ -225,11 +228,13 @@ export class NimClient {
         statusCategory: 'unconfigured',
         errorMessage: 'NVIDIA_NIM_API_KEY is not visible to the server runtime.',
         latencyMs: 0,
+        attemptCount: 0,
       };
     }
 
     const endpoint = `${this.config.baseUrl}/chat/completions`;
     const models = this.models;
+    const primaryModel = models[0] || this.config.model;
     const circuit = circuitFor(budget);
     const circuitKey = this.role;
     const existingCircuit = circuit.get(circuitKey);
@@ -240,9 +245,12 @@ export class NimClient {
         statusCategory: existingCircuit.lastCategory,
         errorMessage: `NIM ${this.role} circuit open after repeated failures: ${existingCircuit.lastMessage}`,
         latencyMs: 0,
+        primaryModel,
+        attemptCount: 0,
       };
     }
     let totalLatencyMs = 0;
+    let totalAttempts = 0;
     let lastError: {
       errorType: NimErrorType;
       statusCategory: ProviderStatusCategory;
@@ -256,8 +264,10 @@ export class NimClient {
 
     for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
       const model = models[modelIndex];
-      const modelTimeout = modelIndex === 0 ? timeoutMs : Math.max(6000, Math.min(timeoutMs, 10000));
+      const modelTimeout = modelIndex === 0 ? timeoutMs : Math.max(4500, Math.min(timeoutMs, 5500));
       const maxAttempts = 2;
+      const isNemotronReasoning =
+        model.includes('nemotron') && model.includes('reasoning');
 
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         if (!budget.canSpend(1)) {
@@ -268,7 +278,17 @@ export class NimClient {
             errorMessage: 'Worker subrequest budget exhausted before NIM call.',
             latencyMs: totalLatencyMs,
             modelUsed: model,
+            primaryModel,
+            attemptCount: totalAttempts,
           };
+        }
+
+        totalAttempts += 1;
+        const requestPayload: Record<string, unknown> = {...bodyObj, model};
+        if (isNemotronReasoning) {
+          requestPayload.chat_template_kwargs = {enable_thinking: false};
+        } else {
+          delete requestPayload.chat_template_kwargs;
         }
 
         const started = Date.now();
@@ -280,7 +300,7 @@ export class NimClient {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${this.config.apiKey}`,
             },
-            body: JSON.stringify({...bodyObj, model}),
+            body: JSON.stringify(requestPayload),
           },
           modelTimeout,
         );
@@ -311,6 +331,8 @@ export class NimClient {
             httpStatus: response.status,
             latencyMs: totalLatencyMs,
             modelUsed: model,
+            primaryModel,
+            attemptCount: totalAttempts,
           };
         }
 
@@ -366,6 +388,8 @@ export class NimClient {
             httpStatus: response.status,
             latencyMs: totalLatencyMs,
             modelUsed: model,
+            primaryModel,
+            attemptCount: totalAttempts,
           };
         }
 
@@ -378,6 +402,8 @@ export class NimClient {
             latencyMs: totalLatencyMs,
             httpStatus: response.status,
             modelUsed: model,
+            primaryModel,
+            attemptCount: totalAttempts,
             fallbackModelUsed: modelIndex > 0,
           };
         } catch {
@@ -409,6 +435,8 @@ export class NimClient {
       httpStatus: lastError.httpStatus,
       latencyMs: totalLatencyMs,
       modelUsed: models[models.length - 1],
+      primaryModel,
+      attemptCount: totalAttempts,
     };
   }
 
@@ -429,8 +457,6 @@ export class NimClient {
       };
     }
 
-    const isNemotronReasoning =
-      this.config.model.includes('nemotron') && this.config.model.includes('reasoning');
     const bodyObj: Record<string, unknown> = {
       model: this.config.model,
       messages: [
@@ -441,9 +467,6 @@ export class NimClient {
       max_tokens: options.maxTokens ?? this.config.maxTokens,
       stream: false,
     };
-    if (isNemotronReasoning) {
-      bodyObj.chat_template_kwargs = {enable_thinking: false};
-    }
 
     const res = await this.postCompletion(bodyObj, budget, options.timeoutMs ?? this.config.timeoutMs);
 
@@ -457,6 +480,10 @@ export class NimClient {
         errorMessage: res.errorMessage,
         httpStatus: res.httpStatus,
         latencyMs: res.latencyMs,
+        modelUsed: res.modelUsed,
+        primaryModel: res.primaryModel,
+        role: this.role,
+        attemptCount: res.attemptCount,
       };
     }
 
@@ -472,6 +499,10 @@ export class NimClient {
         errorMessage: 'NIM returned empty message content.',
         httpStatus: res.httpStatus,
         latencyMs: res.latencyMs,
+        modelUsed: res.modelUsed,
+        primaryModel: res.primaryModel,
+        role: this.role,
+        attemptCount: res.attemptCount,
       };
     }
 
@@ -486,6 +517,10 @@ export class NimClient {
         errorMessage: 'NIM output did not contain a valid JSON object.',
         httpStatus: res.httpStatus,
         latencyMs: res.latencyMs,
+        modelUsed: res.modelUsed,
+        primaryModel: res.primaryModel,
+        role: this.role,
+        attemptCount: res.attemptCount,
       };
     }
 
@@ -499,6 +534,9 @@ export class NimClient {
         httpStatus: res.httpStatus,
         latencyMs: res.latencyMs,
         modelUsed: res.modelUsed,
+        primaryModel: res.primaryModel,
+        role: this.role,
+        attemptCount: res.attemptCount,
         fallbackModelUsed: res.fallbackModelUsed,
       };
     } catch {
@@ -511,6 +549,10 @@ export class NimClient {
         errorMessage: 'NIM JSON output could not be parsed.',
         httpStatus: res.httpStatus,
         latencyMs: res.latencyMs,
+        modelUsed: res.modelUsed,
+        primaryModel: res.primaryModel,
+        role: this.role,
+        attemptCount: res.attemptCount,
       };
     }
   }
@@ -536,6 +578,8 @@ export class NimClient {
         statusCategory: 'unconfigured',
         errorMessage: 'NVIDIA_NIM_API_KEY is not visible to the server runtime.',
         toolsInvoked: [],
+        role: this.role,
+        attemptCount: 0,
       };
     }
 
@@ -546,11 +590,13 @@ export class NimClient {
     const toolsInvoked: string[] = [];
     const maxRounds = options.maxRounds ?? 3;
     let totalLatencyMs = 0;
+    let totalAttempts = 0;
+    let lastPrimaryModel = this.modelName;
+    let lastModelUsed: string | undefined;
+    let lastFallbackUsed = false;
 
     for (let round = 0; round <= maxRounds; round += 1) {
       const includeTools = round < maxRounds && tools.length > 0;
-      const isNemotronReasoning =
-        this.config.model.includes('nemotron') && this.config.model.includes('reasoning');
       const body: Record<string, unknown> = {
         model: this.config.model,
         messages,
@@ -558,9 +604,6 @@ export class NimClient {
         max_tokens: options.maxTokens ?? this.config.maxTokens,
         stream: false,
       };
-      if (isNemotronReasoning) {
-        body.chat_template_kwargs = {enable_thinking: false};
-      }
       if (includeTools) {
         body.tools = tools;
         body.tool_choice = 'auto';
@@ -568,6 +611,9 @@ export class NimClient {
 
       const res = await this.postCompletion(body, budget, options.timeoutMs ?? this.config.timeoutMs);
       totalLatencyMs += res.latencyMs;
+      totalAttempts += res.attemptCount;
+      if (res.primaryModel) lastPrimaryModel = res.primaryModel;
+      if (res.modelUsed) lastModelUsed = res.modelUsed;
 
       if (!res.ok) {
         return {
@@ -580,8 +626,13 @@ export class NimClient {
           httpStatus: res.httpStatus,
           latencyMs: totalLatencyMs,
           toolsInvoked,
+          modelUsed: lastModelUsed,
+          primaryModel: lastPrimaryModel,
+          role: this.role,
+          attemptCount: totalAttempts,
         };
       }
+      lastFallbackUsed = lastFallbackUsed || res.fallbackModelUsed;
 
       const msg = res.payload.choices?.[0]?.message;
       const toolCalls = msg?.tool_calls;
@@ -631,6 +682,10 @@ export class NimClient {
           httpStatus: res.httpStatus,
           latencyMs: totalLatencyMs,
           toolsInvoked,
+          modelUsed: lastModelUsed,
+          primaryModel: lastPrimaryModel,
+          role: this.role,
+          attemptCount: totalAttempts,
         };
       }
 
@@ -645,7 +700,10 @@ export class NimClient {
           latencyMs: totalLatencyMs,
           toolsInvoked,
           modelUsed: res.modelUsed,
-          fallbackModelUsed: res.fallbackModelUsed,
+          primaryModel: lastPrimaryModel,
+          role: this.role,
+          attemptCount: totalAttempts,
+          fallbackModelUsed: lastFallbackUsed,
         };
       } catch {
         return {
@@ -658,6 +716,10 @@ export class NimClient {
           httpStatus: res.httpStatus,
           latencyMs: totalLatencyMs,
           toolsInvoked,
+          modelUsed: lastModelUsed,
+          primaryModel: lastPrimaryModel,
+          role: this.role,
+          attemptCount: totalAttempts,
         };
       }
     }
@@ -671,6 +733,10 @@ export class NimClient {
       errorMessage: 'NIM tool loop completed without returning final JSON.',
       latencyMs: totalLatencyMs,
       toolsInvoked,
+      modelUsed: lastModelUsed,
+      primaryModel: lastPrimaryModel,
+      role: this.role,
+      attemptCount: totalAttempts,
     };
   }
 }
