@@ -5,6 +5,7 @@
   - `/app/applet/evaluation-runs/after-120/` (`120` baseline live queries)
   - `/app/applet/evaluation-runs/full-1200/` (`1,200` full live benchmark queries)
   - `/app/applet/tests/fixtures/benchmark-dataset-v2.json` (`1,200`-query schema v2 dataset)
+  - Packaged review archive: [`hydrogen-review.zip`](./hydrogen-review.zip) (2.07 MB, contains all 120 baseline records, all 1,200 full benchmark records, provider/NIM telemetry, runner logs, test suites, and implementation source files)
 - **Workspace Root Note:** `/workspaces` does **not** exist in this container environment. All project, test, and benchmark files reside directly under `/app/applet/`.
 
 ---
