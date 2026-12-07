@@ -1406,18 +1406,24 @@ export function enforceSuperficialScoreCeiling(
   breakdown: MatchScoreBreakdown,
   options: SuperficialCapOptions = {},
 ): MatchScoreBreakdown {
-  const hasGenuinePremise = breakdown.premiseSimilarity >= 12 && !options.superficialOnly && !options.weakIncidentalOnly;
-  const lacksCoreDepth =
-    breakdown.premiseSimilarity === 0 &&
-    breakdown.narrativeSimilarity === 0 &&
-    breakdown.characterSimilarity === 0 &&
-    (breakdown.genreAlignment > 0 || breakdown.moodAtmosphere > 0);
-  const isWeakIncidental =
-    Boolean(options.weakIncidentalOnly) &&
-    breakdown.premiseSimilarity <= 10 &&
-    breakdown.narrativeSimilarity === 0 &&
-    breakdown.characterSimilarity === 0;
-  const isSuperficial = !hasGenuinePremise && (Boolean(options.superficialOnly) || lacksCoreDepth || isWeakIncidental);
+  const hasNoCoreCorroboration =
+    breakdown.narrativeSimilarity === 0 && breakdown.characterSimilarity === 0;
+  const isShallowIncidentalOrGenreOnly =
+    hasNoCoreCorroboration &&
+    breakdown.premiseSimilarity < 12 &&
+    (breakdown.premiseSimilarity > 0 ||
+      breakdown.genreAlignment > 0 ||
+      breakdown.moodAtmosphere > 0 ||
+      breakdown.userPreferences > 0);
+  const hasGenuinePremise =
+    breakdown.premiseSimilarity >= 12 &&
+    !options.superficialOnly &&
+    !options.weakIncidentalOnly;
+  const isSuperficial =
+    !hasGenuinePremise &&
+    (Boolean(options.superficialOnly) ||
+      Boolean(options.weakIncidentalOnly) ||
+      isShallowIncidentalOrGenreOnly);
 
   if (!isSuperficial) {
     return breakdown;

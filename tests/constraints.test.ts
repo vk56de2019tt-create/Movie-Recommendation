@@ -789,4 +789,189 @@ test('Deep Research restores persisted verification fields and falls back conser
   assert.equal(legacy.verified, false);
 });
 
+test('Superficial match enforcement gap is closed across all 3 modes and deterministic scoring', () => {
+  // 1. Deterministic scoring: shallow incidental keyword overlap (premise < 12, narrative = 0, char = 0)
+  // must be capped <= 28 even if superficialOnly is false, and personalization bonuses cannot bypass it.
+  const shallowIncidentalBreakdown = enforceSuperficialScoreCeiling(
+    {
+      premiseSimilarity: 7,
+      genreAlignment: 20,
+      narrativeSimilarity: 0,
+      characterSimilarity: 0,
+      moodAtmosphere: 15,
+      userPreferences: 10,
+      confidence: 'medium',
+      evidenceCount: 3,
+      evidenceDetails: [],
+    },
+    {superficialOnly: false},
+  );
+  const shallowIncidentalTotal = sumMatchScoreBreakdown(shallowIncidentalBreakdown);
+  assert.ok(
+    shallowIncidentalTotal <= REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap,
+    `expected shallow incidental total <= ${REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap}, got ${shallowIncidentalTotal}`,
+  );
+  assert.ok(shallowIncidentalBreakdown.userPreferences < 10, 'positive personalization bonus must be cut to prevent bypassing cap');
+  assert.equal(shallowIncidentalBreakdown.confidence, 'low');
+
+  // Genuinely strong single-dimension premise match (>= 12) must NOT be capped
+  const genuineStrongPremise = enforceSuperficialScoreCeiling(
+    {
+      premiseSimilarity: 14,
+      genreAlignment: 18,
+      narrativeSimilarity: 0,
+      characterSimilarity: 0,
+      moodAtmosphere: 0,
+      userPreferences: 5,
+      confidence: 'medium',
+      evidenceCount: 2,
+      evidenceDetails: [],
+    },
+    {superficialOnly: false},
+  );
+  const genuineTotal = sumMatchScoreBreakdown(genuineStrongPremise);
+  assert.equal(genuineTotal, 37);
+  assert.equal(genuineStrongPremise.premiseSimilarity, 14);
+
+  // 2. Discovery Mode (modes.ts): model proposes high scores and superficialOnly: false,
+  // but evidence has shallow incidental premise < 12 with no narrative/character corroboration.
+  const discoveryModelScores = {
+    premiseSimilarity: 25,
+    genreAlignment: 20,
+    narrativeSimilarity: 0,
+    characterSimilarity: 0,
+    moodAtmosphere: 15,
+  };
+  const discoveryEvidence = {
+    premiseSimilarity: 8,
+    genreAlignment: 18,
+    narrativeSimilarity: 0,
+    characterSimilarity: 0,
+    moodAtmosphere: 14,
+    userPreferences: 9,
+    confidence: 'medium' as const,
+    evidenceCount: 3,
+    evidenceDetails: [],
+  };
+  const discoveryConstrained = constrainModelScoresToEvidence(
+    discoveryModelScores,
+    discoveryEvidence,
+    {superficialOnly: false},
+  );
+  const discoveryTotal = sumMatchScoreBreakdown(discoveryConstrained);
+  assert.ok(
+    discoveryTotal <= REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap,
+    `Discovery Mode: expected superficial total <= ${REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap}, got ${discoveryTotal}`,
+  );
+  assert.ok(discoveryConstrained.userPreferences < 9, 'Discovery Mode: personalization bonus must not bypass cap');
+
+  // Discovery Mode: strong premise match (>= 12) is NOT capped
+  const discoveryStrongEvidence = {
+    ...discoveryEvidence,
+    premiseSimilarity: 16,
+  };
+  const discoveryStrongConstrained = constrainModelScoresToEvidence(
+    discoveryModelScores,
+    discoveryStrongEvidence,
+    {superficialOnly: false},
+  );
+  assert.ok(
+    sumMatchScoreBreakdown(discoveryStrongConstrained) > REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap,
+    'Discovery Mode: genuine premise match >= 12 must not be capped',
+  );
+
+  // 3. Similar-To Mode (similarityEngine.ts): even if weakIncidentalOnly is false and model returns superficialOnly: false,
+  // shallow premise < 12 with zero narrative/character corroboration is capped.
+  const similarToModelScores = {
+    premiseSimilarity: 22,
+    genreAlignment: 18,
+    narrativeSimilarity: 0,
+    characterSimilarity: 0,
+    moodAtmosphere: 12,
+  };
+  const similarToEvidence = {
+    premiseSimilarity: 6,
+    genreAlignment: 16,
+    narrativeSimilarity: 0,
+    characterSimilarity: 0,
+    moodAtmosphere: 12,
+    userPreferences: 8,
+    confidence: 'low' as const,
+    evidenceCount: 3,
+    evidenceDetails: [],
+  };
+  const similarToConstrained = constrainModelScoresToEvidence(
+    similarToModelScores,
+    similarToEvidence,
+    {superficialOnly: false, weakIncidentalOnly: false},
+  );
+  const similarToTotal = sumMatchScoreBreakdown(similarToConstrained);
+  assert.ok(
+    similarToTotal <= REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap,
+    `Similar-To Mode: expected superficial total <= ${REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap}, got ${similarToTotal}`,
+  );
+
+  // Similar-To Mode: strong premise match (>= 12) is NOT capped
+  const similarToStrongEvidence = {
+    ...similarToEvidence,
+    premiseSimilarity: 15,
+  };
+  const similarToStrongConstrained = constrainModelScoresToEvidence(
+    similarToModelScores,
+    similarToStrongEvidence,
+    {superficialOnly: false, weakIncidentalOnly: false},
+  );
+  assert.ok(
+    sumMatchScoreBreakdown(similarToStrongConstrained) > REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap,
+    'Similar-To Mode: genuine premise match >= 12 must not be capped',
+  );
+
+  // 4. Deep Research (deepResearch.ts): candidate ranking item with superficialOnly: false
+  // and shallow incidental premise < 12 is deterministically capped.
+  const deepResearchModelScores = {
+    premiseSimilarity: 24,
+    genreAlignment: 19,
+    narrativeSimilarity: 0,
+    characterSimilarity: 0,
+    moodAtmosphere: 14,
+  };
+  const deepResearchEvidence = {
+    premiseSimilarity: 9,
+    genreAlignment: 18,
+    narrativeSimilarity: 0,
+    characterSimilarity: 0,
+    moodAtmosphere: 13,
+    userPreferences: 7,
+    confidence: 'medium' as const,
+    evidenceCount: 3,
+    evidenceDetails: [],
+  };
+  const deepResearchConstrained = constrainModelScoresToEvidence(
+    deepResearchModelScores,
+    deepResearchEvidence,
+    {superficialOnly: false},
+  );
+  const deepResearchTotal = sumMatchScoreBreakdown(deepResearchConstrained);
+  assert.ok(
+    deepResearchTotal <= REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap,
+    `Deep Research: expected superficial total <= ${REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap}, got ${deepResearchTotal}`,
+  );
+
+  // Deep Research: strong premise match (>= 12) is NOT capped
+  const deepResearchStrongEvidence = {
+    ...deepResearchEvidence,
+    premiseSimilarity: 14,
+  };
+  const deepResearchStrongConstrained = constrainModelScoresToEvidence(
+    deepResearchModelScores,
+    deepResearchStrongEvidence,
+    {superficialOnly: false},
+  );
+  assert.ok(
+    sumMatchScoreBreakdown(deepResearchStrongConstrained) > REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap,
+    'Deep Research: genuine premise match >= 12 must not be capped',
+  );
+});
+
+
 

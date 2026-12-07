@@ -279,3 +279,20 @@ test('Discovery pipeline distinguishes evidence-gate-rejected valid picks from e
   }
 });
 
+test('NimClient routes deep_research to nemotron 3 ultra while retaining default models for analysis, ranking, and verification', () => {
+  const client = new NimClient(makeEnv());
+  const deepResearch = client.forRole('deep_research');
+  assert.equal(deepResearch.activeRole, 'deep_research');
+  assert.equal(deepResearch.modelName, 'nvidia/nemotron-3-ultra-550b-a55b');
+
+  const analysis = client.forRole('analysis');
+  assert.equal(analysis.modelName, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+
+  const ranking = client.forRole('ranking');
+  assert.equal(ranking.modelName, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+
+  const verification = client.forRole('verification');
+  assert.equal(verification.modelName, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+});
+
+

@@ -37,7 +37,7 @@ export type NimRole = 'analysis' | 'ranking' | 'deep_research' | 'verification';
 const NIM_ROLE_MODELS: Record<NimRole, string[]> = {
   analysis: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
   ranking: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
-  deep_research: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+  deep_research: ['nvidia/nemotron-3-ultra-550b-a55b', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
   verification: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
 };
 
@@ -267,7 +267,7 @@ export class NimClient {
       const modelTimeout = modelIndex === 0 ? timeoutMs : Math.max(4500, Math.min(timeoutMs, 5500));
       const maxAttempts = 2;
       const isNemotronReasoning =
-        model.includes('nemotron') && model.includes('reasoning');
+        model.includes('nemotron') && (model.includes('reasoning') || model.includes('ultra'));
 
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         if (!budget.canSpend(1)) {

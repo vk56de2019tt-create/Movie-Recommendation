@@ -12,7 +12,7 @@
     {
       "binding": "DB",
       "database_name": "reelmark-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "65c37f5a-08d4-4ef4-ada2-181f217f9780",
       "migrations_dir": "migrations"
     }
   ],
