@@ -98,7 +98,8 @@ export function ResultCard({
                   ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
                   : 'border-amber-400/30 bg-amber-500/10 text-amber-200';
                 const constraintBadge =
-                  status === 'fully_verified' && item.constraintsVerified === true
+                  (status === 'fully_verified' || status === 'constraints_verified_discovery_lead') &&
+                  item.constraintsVerified === true
                     ? {
                         label: 'Constraints verified',
                         style: 'border-sky-400/30 bg-sky-500/10 text-sky-200',

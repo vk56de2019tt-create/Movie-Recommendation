@@ -361,6 +361,10 @@ export interface ResearchCandidateView {
   sources: SourceLink[];
   investigated: boolean;
   verified: boolean;
+  catalogVerified?: boolean;
+  constraintsVerified?: boolean | null;
+  verificationStatus?: VerificationStatus;
+  unverifiedConstraints?: string[];
   excludedReason?: string | null;
   matchScore: number;
   matchRationale?: string | null;
@@ -482,6 +486,62 @@ export interface DiscoveryRunSummary {
   createdAt: string;
 }
 
+export type WorkspaceProviderId =
+  | 'nvidia_nim'
+  | 'serper'
+  | 'tavily'
+  | 'brave_search'
+  | 'searxng'
+  | 'tmdb'
+  | 'youtube';
+
+export type WorkspaceKeySource = 'workspace' | 'environment' | 'unset';
+
+export type WorkspaceKeyTestStatus =
+  | 'valid'
+  | 'invalid_or_unauthorized'
+  | 'rate_limited'
+  | 'unavailable'
+  | 'timeout'
+  | 'unconfigured'
+  | 'unsupported';
+
+export interface WorkspaceProviderKeyStatus {
+  provider: WorkspaceProviderId;
+  label: string;
+  envVar: string;
+  inputKind: 'api_key' | 'url';
+  optional: boolean;
+  purpose: string;
+  source: WorkspaceKeySource;
+  configured: boolean;
+  hasWorkspaceSecret: boolean;
+  hasEnvironmentSecret: boolean;
+  maskedPreview: string | null;
+  updatedAt: string | null;
+  lastTestedAt: string | null;
+  lastTestStatus: WorkspaceKeyTestStatus | null;
+  lastTestDetail: string | null;
+}
+
+export interface WorkspaceKeysListResponse {
+  encryptionConfigured: boolean;
+  encryptionSetupHint: string;
+  keylessSourcesActive: string[];
+  providers: WorkspaceProviderKeyStatus[];
+}
+
+export interface WorkspaceKeyTestResponse {
+  provider: WorkspaceProviderId;
+  status: WorkspaceKeyTestStatus;
+  ok: boolean;
+  httpStatus?: number;
+  latencyMs?: number;
+  detail: string;
+  testedAt: string;
+  source: WorkspaceKeySource;
+}
+
 export interface WorkspaceSessionInfo {
   workspaceId: string;
   label: string;
@@ -494,8 +554,8 @@ export interface WorkspaceSessionInfo {
   authEnabled: boolean;
   nimConfigured: boolean;
   nimModel: string;
-  nimConfigSource?: 'worker_binding' | 'process_env' | 'unset';
-  serperConfigSource?: 'worker_binding' | 'process_env' | 'unset';
+  nimConfigSource?: 'workspace' | 'worker_binding' | 'process_env' | 'unset';
+  serperConfigSource?: 'workspace' | 'worker_binding' | 'process_env' | 'unset';
   optionalSources: {
     tmdb: boolean;
     youtube: boolean;
@@ -509,7 +569,7 @@ export interface WorkspaceSessionInfo {
 export interface LiveProviderDiagnosticItem {
   provider: 'nvidia_nim' | 'serper';
   visibleToRuntime: boolean;
-  configSource: 'worker_binding' | 'process_env' | 'unset';
+  configSource: 'workspace' | 'worker_binding' | 'process_env' | 'unset';
   model?: string;
   statusCategory: ProviderStatusCategory;
   reachable: boolean;

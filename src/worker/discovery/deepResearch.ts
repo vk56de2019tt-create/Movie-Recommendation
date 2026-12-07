@@ -13,6 +13,7 @@ import type {
   SourceProviderStatus,
   StageTimingsMs,
   TemporaryOverrides,
+  VerificationStatus,
 } from '../../shared/types';
 import {resolveRuntimeConfig} from '../config';
 import {RequestBudget, type WorkerEnv} from '../env';
@@ -75,6 +76,73 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+const VALID_VERIFICATION_STATUSES = new Set<VerificationStatus>([
+  'fully_verified',
+  'catalog_verified_partial_constraints',
+  'constraints_verified_discovery_lead',
+  'discovery_lead',
+]);
+
+function resolvePersistedVerification(row: {
+  verified: number;
+  catalog_verified?: number | null;
+  constraints_verified?: number | null;
+  verification_status?: string | null;
+  unverified_constraints_json?: string | null;
+  fit_factors_json?: string | null;
+}): {
+  verified: boolean;
+  catalogVerified: boolean;
+  constraintsVerified: boolean | null;
+  verificationStatus: VerificationStatus;
+  unverifiedConstraints: string[];
+} {
+  const hasPersisted =
+    row.verification_status !== null &&
+    row.verification_status !== undefined ||
+    (row.catalog_verified !== null && row.catalog_verified !== undefined);
+
+  if (hasPersisted) {
+    const catalogVerified =
+      row.catalog_verified !== null && row.catalog_verified !== undefined
+        ? Boolean(row.catalog_verified)
+        : Boolean(row.verified);
+    const constraintsVerified: boolean | null =
+      row.constraints_verified === 1 ? true : row.constraints_verified === 0 ? false : null;
+    const unverifiedConstraints = safeJsonParse<string[]>(row.unverified_constraints_json, []);
+    const computed = computeVerificationFields(catalogVerified, unverifiedConstraints, constraintsVerified === false);
+    const verificationStatus =
+      row.verification_status && VALID_VERIFICATION_STATUSES.has(row.verification_status as VerificationStatus)
+        ? (row.verification_status as VerificationStatus)
+        : computed.verificationStatus;
+    return {
+      verified: catalogVerified && constraintsVerified === true,
+      catalogVerified,
+      constraintsVerified,
+      verificationStatus,
+      unverifiedConstraints,
+    };
+  }
+
+  // Conservative legacy fallback for historical rows created before migration 0003
+  const fitFactors = safeJsonParse<string[]>(row.fit_factors_json, []);
+  const hasUnverifiedNotes = fitFactors.some((f) => /remains unverified|not confirmed in retrieved metadata/i.test(f));
+  const legacyVerified = Boolean(row.verified);
+  const catalogVerified = legacyVerified;
+  const constraintsVerified: boolean | null = hasUnverifiedNotes ? null : legacyVerified ? true : null;
+  return {
+    verified: legacyVerified && !hasUnverifiedNotes,
+    catalogVerified,
+    constraintsVerified,
+    verificationStatus: legacyVerified
+      ? hasUnverifiedNotes
+        ? 'catalog_verified_partial_constraints'
+        : 'fully_verified'
+      : 'discovery_lead',
+    unverifiedConstraints: [],
+  };
 }
 
 /** Ensures array fields survive round-trips through storage even if a model emitted strings. */
@@ -166,6 +234,10 @@ export async function getResearchSessionView(
         sources_json: string;
         investigated: number;
         verified: number;
+        catalog_verified?: number | null;
+        constraints_verified?: number | null;
+        verification_status?: string | null;
+        unverified_constraints_json?: string | null;
         excluded_reason: string | null;
         match_score: number;
         match_rationale: string | null;
@@ -184,30 +256,37 @@ export async function getResearchSessionView(
     createdAt: s.created_at,
   }));
 
-  const candidates: ResearchCandidateView[] = (candidateRows.results || []).map((c) => ({
-    id: c.id,
-    normalizedKey: c.normalized_key,
-    title: c.title,
-    category: c.category,
-    year: c.year,
-    runtimeMinutes: c.runtime_minutes,
-    country: c.country,
-    language: c.language,
-    creators: c.creators,
-    description: c.description,
-    format: (c.format === 'animation' || c.format === 'live_action' || c.format === 'hybrid' ? c.format : 'unknown'),
-    genres: safeJsonParse<string[]>(c.genres_json, []),
-    moods: safeJsonParse<string[]>(c.moods_json, []),
-    themes: safeJsonParse<string[]>(c.themes_json, []),
-    sources: safeJsonParse<SourceLink[]>(c.sources_json, []),
-    investigated: Boolean(c.investigated),
-    verified: Boolean(c.verified),
-    excludedReason: c.excluded_reason,
-    matchScore: c.match_score,
-    matchRationale: c.match_rationale,
-    fitFactors: safeJsonParse<string[]>(c.fit_factors_json, []),
-    rankOrder: c.rank_order,
-  }));
+  const candidates: ResearchCandidateView[] = (candidateRows.results || []).map((c) => {
+    const verification = resolvePersistedVerification(c);
+    return {
+      id: c.id,
+      normalizedKey: c.normalized_key,
+      title: c.title,
+      category: c.category,
+      year: c.year,
+      runtimeMinutes: c.runtime_minutes,
+      country: c.country,
+      language: c.language,
+      creators: c.creators,
+      description: c.description,
+      format: (c.format === 'animation' || c.format === 'live_action' || c.format === 'hybrid' ? c.format : 'unknown'),
+      genres: safeJsonParse<string[]>(c.genres_json, []),
+      moods: safeJsonParse<string[]>(c.moods_json, []),
+      themes: safeJsonParse<string[]>(c.themes_json, []),
+      sources: safeJsonParse<SourceLink[]>(c.sources_json, []),
+      investigated: Boolean(c.investigated),
+      verified: verification.verified,
+      catalogVerified: verification.catalogVerified,
+      constraintsVerified: verification.constraintsVerified,
+      verificationStatus: verification.verificationStatus,
+      unverifiedConstraints: verification.unverifiedConstraints,
+      excludedReason: c.excluded_reason,
+      matchScore: c.match_score,
+      matchRationale: c.match_rationale,
+      fitFactors: safeJsonParse<string[]>(c.fit_factors_json, []),
+      rankOrder: c.rank_order,
+    };
+  });
 
   return {
     id: session.id,
@@ -775,21 +854,32 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         (!val.valid ? val.reason || 'Failed candidate validation' : null) ||
         categoryFail;
       const effectiveCategory = val.classifiedCategory !== 'unknown' ? val.classifiedCategory : c.category;
-      const isVerified =
-        constraintAssessment.unverified.length === 0 &&
+      const catalogVerified =
         isCrediblyVerifiedBySources(c.title, effectiveCategory, sources) &&
         Boolean((c.description || '').length >= 20);
+      const verification = computeVerificationFields(
+        catalogVerified,
+        constraintAssessment.unverified,
+        Boolean(constraintAssessment.violation),
+      );
+      const isVerified = verification.verifiedBySources;
       if (exclusionReason) {
         excludedCount += 1;
       } else if (isVerified) {
         verifiedCount += 1;
       }
+      const persistedConstraintsVerified =
+        verification.constraintsVerified === true ? 1 : verification.constraintsVerified === false ? 0 : null;
       return env.DB.prepare(
         `UPDATE research_candidates
-         SET verified = ?, excluded_reason = ?, category = ?
+         SET verified = ?, catalog_verified = ?, constraints_verified = ?, verification_status = ?, unverified_constraints_json = ?, excluded_reason = ?, category = ?
          WHERE id = ? AND workspace_id = ?`,
       ).bind(
         isVerified && !exclusionReason ? 1 : 0,
+        verification.catalogVerified ? 1 : 0,
+        persistedConstraintsVerified,
+        verification.verificationStatus,
+        JSON.stringify(verification.unverifiedConstraints),
         exclusionReason,
         effectiveCategory,
         c.id,
@@ -849,6 +939,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         format: string | null;
         sources_json: string;
         verified: number;
+        catalog_verified?: number | null;
       }>();
 
     const pool: RawCandidate[] = (candidateRows.results || []).map((c) => ({
@@ -865,7 +956,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       moods: safeJsonParse<string[]>(c.moods_json, []),
       themes: safeJsonParse<string[]>(c.themes_json, []),
       description: c.description || '',
-      popularityHint: c.verified ? 'cult_indie' : 'obscure_deep_cut',
+      popularityHint: c.verified || c.catalog_verified ? 'cult_indie' : 'obscure_deep_cut',
       sources: safeJsonParse<SourceLink[]>(c.sources_json, []),
     }));
 
@@ -1013,7 +1104,9 @@ Candidates: ${JSON.stringify(compact)}`,
           const candidateVerified = isCrediblyVerifiedBySources(raw.title, classified, raw.sources);
           const detBreak = computeEvidenceScore(raw, row.query, evidenceIntent, ctx, filters, 'obscurity');
 
-          const breakdown = constrainModelScoresToEvidence(modelScores, detBreak);
+          const breakdown = constrainModelScoresToEvidence(modelScores, detBreak, {
+            superficialOnly: Boolean(item.superficialOnly),
+          });
           const rawScore = sumMatchScoreBreakdown(breakdown);
           const confidence = breakdown.confidence;
           if (rawScore < 7 || (breakdown.evidenceDetails || []).length === 0) continue;
@@ -1111,11 +1204,37 @@ Candidates: ${JSON.stringify(compact)}`,
     const updateStmts = finalResults.map((res, idx) => {
       const candidateId = rowByKey.get(res.itemKey);
       if (!candidateId) return null;
+      const catalogVerified = res.catalogVerified ?? res.verifiedBySources;
+      const constraintsVerified =
+        res.constraintsVerified !== undefined
+          ? res.constraintsVerified
+          : res.verifiedBySources
+            ? true
+            : null;
+      const unverifiedConstraints = res.unverifiedConstraints || [];
+      const verificationStatus =
+        res.verificationStatus ||
+        computeVerificationFields(catalogVerified, unverifiedConstraints, constraintsVerified === false).verificationStatus;
+      const persistedConstraintsVerified =
+        constraintsVerified === true ? 1 : constraintsVerified === false ? 0 : null;
       return env.DB.prepare(
         `UPDATE research_candidates
-         SET match_score = ?, match_rationale = ?, fit_factors_json = ?, rank_order = ?
+         SET match_score = ?, match_rationale = ?, fit_factors_json = ?, rank_order = ?,
+             verified = ?, catalog_verified = ?, constraints_verified = ?, verification_status = ?, unverified_constraints_json = ?
          WHERE id = ? AND workspace_id = ?`,
-      ).bind(res.matchScore, res.rationale, JSON.stringify(res.fitFactors), idx + 1, candidateId, workspaceId);
+      ).bind(
+        res.matchScore,
+        res.rationale,
+        JSON.stringify(res.fitFactors),
+        idx + 1,
+        res.verifiedBySources ? 1 : 0,
+        catalogVerified ? 1 : 0,
+        persistedConstraintsVerified,
+        verificationStatus,
+        JSON.stringify(unverifiedConstraints),
+        candidateId,
+        workspaceId,
+      );
     }).filter((s): s is NonNullable<typeof s> => s !== null);
 
     stageTimingsMs.totalRequestMs = Date.now() - stage5Started;

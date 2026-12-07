@@ -50,22 +50,30 @@ export function parseCliArgs(argv) {
   };
 
   for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    const next = argv[i + 1];
-    if (token === '--base-url' && next) { args.baseUrl = next.replace(/\/+$/, ''); i += 1; }
-    else if (token === '--dataset' && next) { args.dataset = resolve(process.cwd(), next); i += 1; }
-    else if (token === '--judgments' && next) { args.judgments = resolve(process.cwd(), next); i += 1; }
+    let token = argv[i];
+    let value = argv[i + 1];
+    let consumedNext = true;
+    if (token.includes('=')) {
+      const eqIdx = token.indexOf('=');
+      value = token.slice(eqIdx + 1);
+      token = token.slice(0, eqIdx);
+      consumedNext = false;
+    }
+
+    if (token === '--base-url' && value) { args.baseUrl = value.replace(/\/+$/, ''); if (consumedNext) i += 1; }
+    else if (token === '--dataset' && value) { args.dataset = resolve(process.cwd(), value); if (consumedNext) i += 1; }
+    else if (token === '--judgments' && value) { args.judgments = resolve(process.cwd(), value); if (consumedNext) i += 1; }
     else if (token === '--no-judgments') { args.disableJudgments = true; }
-    else if (token === '--replay' && next) { args.replay = resolve(process.cwd(), next); i += 1; }
-    else if (token === '--out-dir' && next) { args.outDir = resolve(process.cwd(), next); i += 1; }
-    else if (token === '--baseline-summary' && next) { args.baselineSummary = resolve(process.cwd(), next); i += 1; }
-    else if (token === '--subset' && next) { args.subset = next; i += 1; }
-    else if (token === '--limit' && next) { args.limit = Number(next); i += 1; }
-    else if (token === '--offset' && next) { args.offset = Math.max(0, Number(next)); i += 1; }
-    else if (token === '--concurrency' && next) { args.concurrency = Math.max(1, Number(next)); i += 1; }
-    else if (token === '--timeout-ms' && next) { args.requestTimeoutMs = Math.max(10000, Number(next)); i += 1; }
-    else if (token === '--slow-ms' && next) { args.slowThresholdMs = Math.max(10000, Number(next)); i += 1; }
-    else if (token === '--run-id' && next) { args.runId = next; i += 1; }
+    else if (token === '--replay' && value) { args.replay = resolve(process.cwd(), value); if (consumedNext) i += 1; }
+    else if ((token === '--out-dir' || token === '--out') && value) { args.outDir = resolve(process.cwd(), value); if (consumedNext) i += 1; }
+    else if (token === '--baseline-summary' && value) { args.baselineSummary = resolve(process.cwd(), value); if (consumedNext) i += 1; }
+    else if (token === '--subset' && value) { args.subset = value; if (consumedNext) i += 1; }
+    else if (token === '--limit' && value) { args.limit = Number(value); if (consumedNext) i += 1; }
+    else if (token === '--offset' && value) { args.offset = Math.max(0, Number(value)); if (consumedNext) i += 1; }
+    else if (token === '--concurrency' && value) { args.concurrency = Math.max(1, Number(value)); if (consumedNext) i += 1; }
+    else if (token === '--timeout-ms' && value) { args.requestTimeoutMs = Math.max(10000, Number(value)); if (consumedNext) i += 1; }
+    else if (token === '--slow-ms' && value) { args.slowThresholdMs = Math.max(10000, Number(value)); if (consumedNext) i += 1; }
+    else if (token === '--run-id' && value) { args.runId = value; if (consumedNext) i += 1; }
     else if (token === '--resume') { args.resume = true; }
     else if (token === '--retry-failures') { args.retryFailures = true; }
   }
@@ -261,31 +269,122 @@ async function discover(baseUrl, credential, item, timeoutMs) {
 
 export function buildHumanJudgmentIndex(judgmentData) {
   const rows = Array.isArray(judgmentData?.judgments) ? judgmentData.judgments : [];
+  /** @type {Map<string, any[]>} */
   const byTitleKey = new Map();
+  /** @type {Map<string, any[]>} */
   const byItemKey = new Map();
+  const uniqueQueryIds = new Set();
+  const relevanceDistribution = {0: 0, 1: 0, 2: 0, 3: 0};
   const relevantThreshold = Number(judgmentData?.rubric?.relevantThreshold ?? 2);
+
   for (const row of rows) {
     const qid = String(row.queryId || '').trim();
     if (!qid) continue;
+    uniqueQueryIds.add(qid);
+
+    const relNum = Number(row.relevance);
+    if (relNum === 0 || relNum === 1 || relNum === 2 || relNum === 3) {
+      relevanceDistribution[relNum] += 1;
+    }
+
+    if (row.itemKey) {
+      const ik = `${qid}|${String(row.itemKey).trim().toLowerCase()}`;
+      const list = byItemKey.get(ik) || [];
+      list.push(row);
+      byItemKey.set(ik, list);
+    }
+
     const normT = normalizedTitle(row.title || '');
     if (normT) {
-      byTitleKey.set(`${qid}|${normT}`, row);
-    }
-    if (row.itemKey) {
-      byItemKey.set(`${qid}|${String(row.itemKey).trim().toLowerCase()}`, row);
+      const tk = `${qid}|${normT}`;
+      const list = byTitleKey.get(tk) || [];
+      list.push(row);
+      byTitleKey.set(tk, list);
     }
   }
+
+  /** @type {Array<{queryId: string; normalizedTitle: string; count: number; itemKeys: Array<string | null>; relevances: number[]}>} */
+  const ambiguousTitleGroups = [];
+  /** @type {Set<string>} */
+  const ambiguousTitleKeys = new Set();
+  for (const [tk, list] of byTitleKey.entries()) {
+    if (list.length > 1) {
+      ambiguousTitleKeys.add(tk);
+      const sepIdx = tk.indexOf('|');
+      ambiguousTitleGroups.push({
+        queryId: tk.slice(0, sepIdx),
+        normalizedTitle: tk.slice(sepIdx + 1),
+        count: list.length,
+        itemKeys: list.map((r) => (r.itemKey ? String(r.itemKey).trim() : null)),
+        relevances: list.map((r) => Number(r.relevance)),
+      });
+    }
+  }
+
+  /** @type {Array<{queryId: string; itemKey: string; count: number; relevances: number[]}>} */
+  const ambiguousItemKeyGroups = [];
+  for (const [ik, list] of byItemKey.entries()) {
+    if (list.length > 1) {
+      const sepIdx = ik.indexOf('|');
+      ambiguousItemKeyGroups.push({
+        queryId: ik.slice(0, sepIdx),
+        itemKey: ik.slice(sepIdx + 1),
+        count: list.length,
+        relevances: list.map((r) => Number(r.relevance)),
+      });
+    }
+  }
+
+  function lookupDetailed(queryId, result) {
+    const qid = String(queryId || '').trim();
+    if (!qid || !result) {
+      return {status: 'unmatched', record: null, ambiguous: false};
+    }
+
+    // 1. Exact queryId + itemKey match ALWAYS takes precedence over title fallback
+    const rawItemKey = String(result?.itemKey || '').trim().toLowerCase();
+    if (rawItemKey) {
+      const ik = `${qid}|${rawItemKey}`;
+      const itemMatches = byItemKey.get(ik);
+      if (itemMatches && itemMatches.length === 1) {
+        return {status: 'matched_item_key', record: itemMatches[0], ambiguous: false};
+      }
+      if (itemMatches && itemMatches.length > 1) {
+        return {status: 'ambiguous_item_key', record: null, ambiguous: true, candidates: itemMatches};
+      }
+    }
+
+    // 2. Fall back to normalized title ONLY when unambiguous for this queryId
+    const normT = normalizedTitle(result?.title || '');
+    if (normT) {
+      const tk = `${qid}|${normT}`;
+      const titleMatches = byTitleKey.get(tk);
+      if (titleMatches && titleMatches.length === 1) {
+        return {status: 'matched_title_fallback', record: titleMatches[0], ambiguous: false};
+      }
+      if (titleMatches && titleMatches.length > 1) {
+        return {status: 'ambiguous_title', record: null, ambiguous: true, candidates: titleMatches};
+      }
+    }
+
+    return {status: 'unmatched', record: null, ambiguous: false};
+  }
+
   return {
     schemaVersion: judgmentData?.schemaVersion || 'unknown',
     relevantThreshold,
     totalPairs: rows.length,
+    totalJudgedPairs: rows.length,
+    uniqueQueriesWithJudgments: uniqueQueryIds.size,
+    relevanceDistribution,
+    ambiguousTitleGroups,
+    ambiguousItemKeyGroups,
+    ambiguousRecordCount:
+      ambiguousTitleGroups.reduce((s, g) => s + g.count, 0) +
+      ambiguousItemKeyGroups.reduce((s, g) => s + g.count, 0),
+    lookupDetailed,
     lookup(queryId, result) {
-      const qid = String(queryId || '').trim();
-      const tKey = `${qid}|${normalizedTitle(result?.title || '')}`;
-      if (byTitleKey.has(tKey)) return byTitleKey.get(tKey);
-      const ik = `${qid}|${String(result?.itemKey || '').trim().toLowerCase()}`;
-      if (result?.itemKey && byItemKey.has(ik)) return byItemKey.get(ik);
-      return null;
+      return lookupDetailed(queryId, result).record;
     },
   };
 }
@@ -697,16 +796,39 @@ export function evaluateQuery(item, raw, credential, slowThresholdMs, humanIndex
   // Human-judged relevance: strictly N/A (null) when fewer than K judged items exist in top K
   const relevantThreshold = humanIndex?.relevantThreshold ?? 2;
   const judgedItems = [];
+  const ambiguousItems = [];
+  let unmatchedCount = 0;
+  let matchedByItemKeyCount = 0;
+  let matchedByTitleFallbackCount = 0;
+  const queryRelevanceDist = {0: 0, 1: 0, 2: 0, 3: 0};
+
   if (humanIndex) {
+    const detailedFn = typeof humanIndex.lookupDetailed === 'function'
+      ? (qId, resItem) => humanIndex.lookupDetailed(qId, resItem)
+      : (qId, resItem) => {
+          const rec = humanIndex.lookup(qId, resItem);
+          return {status: rec ? 'matched_title_fallback' : 'unmatched', record: rec, ambiguous: false};
+        };
+
     for (let i = 0; i < results.length; i += 1) {
       const r = results[i];
-      const match = humanIndex.lookup(item.id, r);
+      const lookupRes = detailedFn(item.id, r);
+      const match = lookupRes.record;
       if (match) {
         const relScore = Number(match.relevance);
+        if (relScore === 0 || relScore === 1 || relScore === 2 || relScore === 3) {
+          queryRelevanceDist[relScore] += 1;
+        }
+        if (lookupRes.status === 'matched_item_key') {
+          matchedByItemKeyCount += 1;
+        } else {
+          matchedByTitleFallbackCount += 1;
+        }
         judgedItems.push({
           rank: i + 1,
           title: r.title,
           itemKey: r.itemKey || null,
+          matchedBy: lookupRes.status,
           confidence: r.confidence || 'unknown',
           verifiedBySources: Boolean(r.verifiedBySources),
           matchScore: Number(r.matchScore ?? 0),
@@ -714,9 +836,22 @@ export function evaluateQuery(item, raw, credential, slowThresholdMs, humanIndex
           relevant: relScore >= relevantThreshold,
           rationale: match.rationale || '',
         });
+      } else if (lookupRes.ambiguous) {
+        ambiguousItems.push({
+          rank: i + 1,
+          title: r.title,
+          itemKey: r.itemKey || null,
+          reason: lookupRes.status,
+          candidateCount: Array.isArray(lookupRes.candidates) ? lookupRes.candidates.length : 0,
+        });
+      } else {
+        unmatchedCount += 1;
       }
     }
+  } else {
+    unmatchedCount = results.length;
   }
+
   const judgedTop3 = judgedItems.filter((j) => j.rank <= 3);
   const judgedTop5 = judgedItems.filter((j) => j.rank <= 5);
   const precisionAt3Human = results.length >= 3 && judgedTop3.length === 3
@@ -734,8 +869,15 @@ export function evaluateQuery(item, raw, credential, slowThresholdMs, humanIndex
     hasJudgments: judgedItems.length > 0,
     relevantThreshold,
     judgedCountTotal: judgedItems.length,
+    matchedByItemKeyCount,
+    matchedByTitleFallbackCount,
+    ambiguousLookupCount: ambiguousItems.length,
+    ambiguousItems,
+    unmatchedCount,
+    relevanceDistribution: queryRelevanceDist,
     judgedInTop3: judgedTop3.length,
     judgedInTop5: judgedTop5.length,
+    coverageRank1: results.length >= 1 ? (top1Judged ? 1 : 0) : null,
     coverageTop3: top3.length > 0 ? round2(judgedTop3.length / top3.length) : 0,
     coverageTop5: top5.length > 0 ? round2(judgedTop5.length / top5.length) : 0,
     precisionAt3: precisionAt3Human,
@@ -1068,7 +1210,12 @@ function csvEscape(val) {
   return s;
 }
 
-export function aggregate(records, meta) {
+/**
+ * @param {any[]} records
+ * @param {any} meta
+ * @param {any} [humanIndex]
+ */
+export function aggregate(records, meta, humanIndex = null) {
   const latencySorted = records.map((r) => r.latencyMs ?? 0).sort((a, b) => a - b);
   const count = (fn) => records.filter(fn).length;
 
@@ -1087,8 +1234,15 @@ export function aggregate(records, meta) {
     nimOutcomeCounts[nimOut] = (nimOutcomeCounts[nimOut] || 0) + 1;
   }
 
-  // Aggregate human-judged P@3, P@5, and global ECE / Brier across all judged items
+  // Aggregate human-judged P@3, P@5, coverage, ambiguity, relevance distribution, and global ECE / Brier
   const allJudgedItems = records.flatMap((r) => r.evaluation.humanJudgedRelevance?.judgedItems || []);
+  const matchedRelevanceDistribution = {0: 0, 1: 0, 2: 0, 3: 0};
+  for (const j of allJudgedItems) {
+    const rel = Number(j.relevance);
+    if (rel === 0 || rel === 1 || rel === 2 || rel === 3) {
+      matchedRelevanceDistribution[rel] += 1;
+    }
+  }
   const validP3 = records
     .map((r) => r.evaluation.humanJudgedRelevance?.precisionAt3)
     .filter((v) => typeof v === 'number');
@@ -1098,6 +1252,19 @@ export function aggregate(records, meta) {
   const observedPrecisionQueries = records
     .map((r) => r.evaluation.humanJudgedRelevance?.observedJudgedPrecision)
     .filter((v) => typeof v === 'number');
+  const rank1EligibleQueries = records.filter((r) => (r.rawResponse?.results || []).length >= 1).length;
+  const rank1CoveredQueries = records.filter((r) => r.evaluation.humanJudgedRelevance?.coverageRank1 === 1).length;
+  const rank3EligibleQueries = records.filter((r) => (r.rawResponse?.results || []).length >= 3).length;
+  const rank5EligibleQueries = records.filter((r) => (r.rawResponse?.results || []).length >= 5).length;
+  const ambiguousJudgmentMatches = records.reduce(
+    (s, r) => s + (r.evaluation.humanJudgedRelevance?.ambiguousLookupCount || 0),
+    0,
+  );
+  const unmatchedJudgmentResults = records.reduce(
+    (s, r) => s + (r.evaluation.humanJudgedRelevance?.unmatchedCount || 0),
+    0,
+  );
+  const judgmentFixtureMeta = humanIndex || meta?.humanJudgments || null;
 
   const globalBucketAgg = {};
   let globalBrierSum = 0;
@@ -1257,12 +1424,35 @@ export function aggregate(records, meta) {
           : null,
       },
       humanJudgedRelevance: {
+        totalJudgedPairs: judgmentFixtureMeta?.totalJudgedPairs ?? judgmentFixtureMeta?.totalPairs ?? allJudgedItems.length,
+        uniqueQueriesWithJudgments: judgmentFixtureMeta?.uniqueQueriesWithJudgments ?? observedPrecisionQueries.length,
         totalJudgedItems: allJudgedItems.length,
         relevantJudgedItems: allJudgedItems.filter((j) => j.relevant).length,
         observedJudgedItemPrecision: allJudgedItems.length > 0
           ? round3(allJudgedItems.filter((j) => j.relevant).length / allJudgedItems.length)
           : null,
         queriesWithAnyJudgment: observedPrecisionQueries.length,
+        coverageAtRank1: {
+          coveredQueries: rank1CoveredQueries,
+          eligibleQueries: rank1EligibleQueries,
+          rate: rank1EligibleQueries > 0 ? round3(rank1CoveredQueries / rank1EligibleQueries) : null,
+        },
+        coverageAtRank3: {
+          fullCoverageQueries: validP3.length,
+          eligibleQueries: rank3EligibleQueries,
+          rate: rank3EligibleQueries > 0 ? round3(validP3.length / rank3EligibleQueries) : null,
+        },
+        coverageAtRank5: {
+          fullCoverageQueries: validP5.length,
+          eligibleQueries: rank5EligibleQueries,
+          rate: rank5EligibleQueries > 0 ? round3(validP5.length / rank5EligibleQueries) : null,
+        },
+        ambiguousJudgmentCount: judgmentFixtureMeta?.ambiguousRecordCount ?? 0,
+        ambiguousTitleGroupCount: judgmentFixtureMeta?.ambiguousTitleGroups?.length ?? 0,
+        ambiguousLookupMatchesCount: ambiguousJudgmentMatches,
+        unmatchedResultsCount: unmatchedJudgmentResults,
+        relevanceDistribution: matchedRelevanceDistribution,
+        fixtureRelevanceDistribution: judgmentFixtureMeta?.relevanceDistribution ?? null,
         precisionAt3QueryCount: validP3.length,
         precisionAt3: validP3.length > 0 ? round3(validP3.reduce((s, v) => s + v, 0) / validP3.length) : null,
         precisionAt5QueryCount: validP5.length,
@@ -1340,10 +1530,15 @@ function renderReport(agg, comparison = null) {
   lines.push('');
   lines.push('## 3. Human-Judged Relevance & Confidence Calibration');
   lines.push('');
-  lines.push(`- Judged item pairs matched: ${summary.humanJudgedRelevance.totalJudgedItems} across ${summary.humanJudgedRelevance.queriesWithAnyJudgment} queries`);
-  lines.push(`- Observed judged-item precision (\`relevance >= 2\`): ${summary.humanJudgedRelevance.relevantJudgedItems}/${summary.humanJudgedRelevance.totalJudgedItems} (${fmtNullable(summary.humanJudgedRelevance.observedJudgedItemPrecision)})`);
-  lines.push(`- Exact Top-3 Precision (P@3, requires 3/3 judged ranks): ${fmtNullable(summary.humanJudgedRelevance.precisionAt3)} (coverage=${summary.humanJudgedRelevance.precisionAt3QueryCount} queries)`);
-  lines.push(`- Exact Top-5 Precision (P@5, requires 5/5 judged ranks): ${fmtNullable(summary.humanJudgedRelevance.precisionAt5)} (coverage=${summary.humanJudgedRelevance.precisionAt5QueryCount} queries)`);
+  const hj = summary.humanJudgedRelevance;
+  const dist = hj.relevanceDistribution || {0: 0, 1: 0, 2: 0, 3: 0};
+  lines.push(`- Fixture judgment pairs: ${hj.totalJudgedPairs} across ${hj.uniqueQueriesWithJudgments} unique queries (ambiguous fixture records: ${hj.ambiguousJudgmentCount} across ${hj.ambiguousTitleGroupCount} title group(s))`);
+  lines.push(`- Matched judged item pairs in run: ${hj.totalJudgedItems} across ${hj.queriesWithAnyJudgment} queries (ambiguous lookups blocked: ${hj.ambiguousLookupMatchesCount}, unmatched results: ${hj.unmatchedResultsCount})`);
+  lines.push(`- Matched relevance distribution (0..3): 0=${dist[0] ?? 0}, 1=${dist[1] ?? 0}, 2=${dist[2] ?? 0}, 3=${dist[3] ?? 0}`);
+  lines.push(`- Coverage: Rank 1=${hj.coverageAtRank1?.coveredQueries ?? 0}/${hj.coverageAtRank1?.eligibleQueries ?? 0}, Rank 3 (3/3)=${hj.coverageAtRank3?.fullCoverageQueries ?? 0}/${hj.coverageAtRank3?.eligibleQueries ?? 0}, Rank 5 (5/5)=${hj.coverageAtRank5?.fullCoverageQueries ?? 0}/${hj.coverageAtRank5?.eligibleQueries ?? 0}`);
+  lines.push(`- Observed judged-item precision (\`relevance >= 2\`): ${hj.relevantJudgedItems}/${hj.totalJudgedItems} (${fmtNullable(hj.observedJudgedItemPrecision)})`);
+  lines.push(`- Exact Top-3 Precision (P@3, requires 3/3 judged ranks): ${fmtNullable(hj.precisionAt3)} (coverage=${hj.precisionAt3QueryCount} queries)`);
+  lines.push(`- Exact Top-5 Precision (P@5, requires 5/5 judged ranks): ${fmtNullable(hj.precisionAt5)} (coverage=${hj.precisionAt5QueryCount} queries)`);
   lines.push(`- Confidence calibration (${summary.confidenceCalibration.status}): ECE=${fmtNullable(summary.confidenceCalibration.ece)}, Brier=${fmtNullable(summary.confidenceCalibration.brierScore)}, structural mismatches=${summary.confidenceCalibration.structuralMiscalibratedQueries}`);
   lines.push('');
 
@@ -1567,6 +1762,15 @@ export async function runOfflineReplay({
     replaySource: replayPath,
     datasetPath,
     judgmentsPath: humanIndex ? judgmentsPath : null,
+    humanJudgments: humanIndex
+      ? {
+          totalJudgedPairs: humanIndex.totalJudgedPairs,
+          uniqueQueriesWithJudgments: humanIndex.uniqueQueriesWithJudgments,
+          ambiguousRecordCount: humanIndex.ambiguousRecordCount,
+          ambiguousTitleGroups: humanIndex.ambiguousTitleGroups,
+          relevanceDistribution: humanIndex.relevanceDistribution,
+        }
+      : null,
     schemaVersion: rawDataset.schemaVersion || 'unknown',
     subset: replayedRecords.length <= 150 ? 'baseline' : 'all',
     startedAt,
@@ -1576,7 +1780,7 @@ export async function runOfflineReplay({
     nimModel: replayedRecords[0]?.providerExecution?.diagnostics?.primaryModel || 'historical',
   };
 
-  const agg = aggregate(replayedRecords, meta);
+  const agg = aggregate(replayedRecords, meta, humanIndex);
   const comparison = {
     replaySource: replayPath,
     totalCompared: replayedRecords.length,
@@ -1697,6 +1901,14 @@ async function main() {
     nimConfigured: initialCred.nimConfigured,
     nimModel: initialCred.nimModel,
     optionalSources: initialCred.optionalSources,
+    humanJudgments: humanIndex
+      ? {
+          totalPairs: humanIndex.totalJudgedPairs,
+          uniqueQueries: humanIndex.uniqueQueriesWithJudgments,
+          ambiguousTitleGroups: humanIndex.ambiguousTitleGroups.length,
+          ambiguousRecordCount: humanIndex.ambiguousRecordCount,
+        }
+      : null,
   };
   await writeFile(resolve(runDir, 'run_metadata.json'), JSON.stringify(meta, null, 2) + '\n');
 
@@ -1779,7 +1991,7 @@ async function main() {
   meta.finishedAt = new Date().toISOString();
   meta.executedCount = finalRecords.length;
 
-  const agg = aggregate(finalRecords, meta);
+  const agg = aggregate(finalRecords, meta, humanIndex);
   const failures = finalRecords
     .filter((r) => r.evaluation.automatedIntegrity.grade === 'fail' || !r.evaluation.reliability.ok)
     .map((r) => ({

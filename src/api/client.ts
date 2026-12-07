@@ -11,6 +11,10 @@ import type {
   ResearchSessionView,
   TasteSignal,
   TemporaryOverrides,
+  WorkspaceKeysListResponse,
+  WorkspaceKeyTestResponse,
+  WorkspaceProviderId,
+  WorkspaceProviderKeyStatus,
   WorkspaceSessionInfo,
 } from '../shared/types';
 
@@ -25,6 +29,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!headers.has('Content-Type') && init.body) {
     headers.set('Content-Type', 'application/json');
   }
+  headers.set('X-Requested-With', 'fetch');
   if (inMemoryCredential) {
     headers.set('X-Reelmark-Credential', inMemoryCredential);
   }
@@ -241,5 +246,35 @@ export const api = {
 
   async checkProviders(): Promise<ProviderDiagnosticsReport> {
     return apiFetch('/api/diagnostics/check', {method: 'POST'});
+  },
+
+  async getApiKeys(): Promise<WorkspaceKeysListResponse> {
+    return apiFetch('/api/keys');
+  },
+
+  async saveApiKey(
+    provider: WorkspaceProviderId,
+    value: string,
+  ): Promise<{provider: WorkspaceProviderKeyStatus}> {
+    return apiFetch(`/api/keys/${encodeURIComponent(provider)}`, {
+      method: 'PUT',
+      body: JSON.stringify({value}),
+    });
+  },
+
+  async deleteApiKey(provider: WorkspaceProviderId): Promise<{ok: boolean; provider: WorkspaceProviderId}> {
+    return apiFetch(`/api/keys/${encodeURIComponent(provider)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async testApiKey(
+    provider: WorkspaceProviderId,
+    value?: string,
+  ): Promise<WorkspaceKeyTestResponse> {
+    return apiFetch(`/api/keys/${encodeURIComponent(provider)}/test`, {
+      method: 'POST',
+      body: value !== undefined && value.trim() ? JSON.stringify({value}) : undefined,
+    });
   },
 };

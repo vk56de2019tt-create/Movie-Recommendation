@@ -465,7 +465,9 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     });
     if (!modelScores) continue;
 
-    const breakdown = constrainModelScoresToEvidence(modelScores, detBreak);
+    const breakdown = constrainModelScoresToEvidence(modelScores, detBreak, {
+      superficialOnly: Boolean(pick.superficialOnly),
+    });
     const rawScore = sumMatchScoreBreakdown(breakdown);
     const confidence = breakdown.confidence;
     if (rawScore < 7 || (breakdown.evidenceDetails || []).length === 0) continue;

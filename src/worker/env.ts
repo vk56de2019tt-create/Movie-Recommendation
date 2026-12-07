@@ -17,6 +17,7 @@ export interface WorkerEnv {
   TAVILY_API_KEY?: string;
   SERPER_API_KEY?: string;
   SEARXNG_BASE_URL?: string;
+  WORKSPACE_SECRETS_ENCRYPTION_KEY?: string;
   BETTER_AUTH_SECRET?: string;
   BETTER_AUTH_URL?: string;
 }

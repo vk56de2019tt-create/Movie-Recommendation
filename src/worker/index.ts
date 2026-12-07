@@ -22,6 +22,18 @@ import {executeDiscoveryMode} from './discovery/modes';
 import {probeProviderConnectivity, resolveRuntimeConfig} from './config';
 import type {WorkerEnv} from './env';
 import {createLibraryRouter, type AppVariables} from './libraryRoutes';
+import {
+  deleteWorkspaceProviderSecret,
+  listWorkspaceProviderStatuses,
+  resolveEnvForWorkspace,
+  testWorkspaceProviderConnection,
+  upsertWorkspaceProviderSecret,
+  verifyApiKeyMutationOrigin,
+  WorkspaceSecretsConfigError,
+  WorkspaceSecretsDecryptionError,
+  WorkspaceSecretsValidationError,
+} from './workspaceSecrets';
+import type {WorkspaceKeySource, WorkspaceProviderId} from '../shared/types';
 
 const app = new Hono<{Bindings: WorkerEnv; Variables: AppVariables}>();
 
@@ -46,14 +58,19 @@ app.all('/api/auth/*', async (c) => {
   return auth.handler(c.req.raw);
 });
 
-function buildCapabilities(env: WorkerEnv) {
+function buildCapabilities(
+  env: WorkerEnv,
+  sourceByProvider?: Record<WorkspaceProviderId, WorkspaceKeySource>,
+) {
   const cfg = resolveRuntimeConfig(env);
   return {
     authEnabled: isAuthConfigured(env),
     nimConfigured: cfg.nim.configured,
     nimModel: cfg.nim.configured ? cfg.nim.model : 'Not configured (using deterministic metadata ranking)',
-    nimConfigSource: cfg.nim.source,
-    serperConfigSource: cfg.serper.source,
+    nimConfigSource:
+      sourceByProvider?.nvidia_nim === 'workspace' ? ('workspace' as const) : cfg.nim.source,
+    serperConfigSource:
+      sourceByProvider?.serper === 'workspace' ? ('workspace' as const) : cfg.serper.source,
     optionalSources: {
       tmdb: cfg.tmdb.configured,
       youtube: cfg.youtube.configured,
@@ -65,11 +82,39 @@ function buildCapabilities(env: WorkerEnv) {
   };
 }
 
+function handleWorkspaceSecretsError(
+  c: {json: (d: unknown, s?: number) => Response},
+  err: unknown,
+): Response | null {
+  if (err instanceof WorkspaceSecretsValidationError) {
+    return c.json({error: err.message}, 400);
+  }
+  if (err instanceof WorkspaceSecretsConfigError) {
+    return c.json({error: err.message, encryptionConfigured: false}, 503);
+  }
+  if (err instanceof WorkspaceSecretsDecryptionError) {
+    return c.json({error: err.message}, 500);
+  }
+  return null;
+}
+
 // Initialize or verify cryptographically secured guest workspace
 app.post('/api/workspace/init', async (c) => {
   const existingCred = extractCredentialFromRequest(c.req.raw);
   const verified = await verifyWorkspaceCredential(c.env.DB, existingCred);
-  const caps = buildCapabilities(c.env);
+
+  let effectiveEnv = c.env;
+  let sourceByProvider: Record<WorkspaceProviderId, WorkspaceKeySource> | undefined;
+  if (verified) {
+    try {
+      const resolved = await resolveEnvForWorkspace(c.env, c.env.DB, verified.workspaceId);
+      effectiveEnv = resolved.env;
+      sourceByProvider = resolved.sourceByProvider;
+    } catch {
+      // Allow workspace shell to initialize even if master encryption key needs attention
+    }
+  }
+  const caps = buildCapabilities(effectiveEnv, sourceByProvider);
 
   let userInfo: WorkspaceSessionInfo['user'] = null;
   const auth = createAuth(c.env, c.req.url);
@@ -113,13 +158,22 @@ app.post('/api/workspace/recover', async (c) => {
   if (!verified) {
     return c.json({error: 'Invalid or unrecognized workspace recovery key.'}, 401);
   }
+  let effectiveEnv = c.env;
+  let sourceByProvider: Record<WorkspaceProviderId, WorkspaceKeySource> | undefined;
+  try {
+    const resolved = await resolveEnvForWorkspace(c.env, c.env.DB, verified.workspaceId);
+    effectiveEnv = resolved.env;
+    sourceByProvider = resolved.sourceByProvider;
+  } catch {
+    // Allow recovery even if WORKSPACE_SECRETS_ENCRYPTION_KEY is temporarily unset
+  }
   c.header('Set-Cookie', buildWorkspaceCookie(c.req.url, key));
   return c.json<WorkspaceSessionInfo>({
     workspaceId: verified.workspaceId,
     label: verified.label,
     recoveryKey: key,
     user: null,
-    ...buildCapabilities(c.env),
+    ...buildCapabilities(effectiveEnv, sourceByProvider),
   });
 });
 
@@ -217,6 +271,16 @@ const handleDiscover = async (c: {
     return c.json({error: 'Discovery rate limit reached. Please wait a moment and try again.'}, 429);
   }
 
+  let effectiveEnv: WorkerEnv;
+  try {
+    const resolved = await resolveEnvForWorkspace(c.env, c.env.DB, workspaceId);
+    effectiveEnv = resolved.env;
+  } catch (err) {
+    const handled = handleWorkspaceSecretsError(c, err);
+    if (handled) return handled;
+    throw err;
+  }
+
   const body = await c.req.json<{
     mode?: Exclude<DiscoveryMode, 'deep_research'>;
     query?: string;
@@ -227,7 +291,7 @@ const handleDiscover = async (c: {
 
   const mode = body.mode || 'quick_picks';
   const filters: DiscoveryFilters = body.filters || {category: 'everything'};
-  const result = await executeDiscoveryMode(c.env, workspaceId, {
+  const result = await executeDiscoveryMode(effectiveEnv, workspaceId, {
     mode,
     query: body.query || '',
     filters,
@@ -257,7 +321,15 @@ app.post('/api/research/start', requireVerifiedWorkspace, async (c) => {
   if (!body.query || !body.query.trim()) {
     return c.json({error: 'Please describe what you want to investigate.'}, 400);
   }
-  const sessionView = await startDeepResearch(c.env, workspaceId, {
+  let effectiveEnv: WorkerEnv;
+  try {
+    effectiveEnv = (await resolveEnvForWorkspace(c.env, c.env.DB, workspaceId)).env;
+  } catch (err) {
+    const handled = handleWorkspaceSecretsError(c, err);
+    if (handled) return handled;
+    throw err;
+  }
+  const sessionView = await startDeepResearch(effectiveEnv, workspaceId, {
     query: body.query,
     filters: body.filters || {category: 'everything'},
     overrides: body.overrides,
@@ -271,7 +343,15 @@ app.post('/api/research', requireVerifiedWorkspace, async (c) => {
   if (!body.query || !body.query.trim()) {
     return c.json({error: 'Query is required.'}, 400);
   }
-  const sessionView = await startDeepResearch(c.env, workspaceId, {
+  let effectiveEnv: WorkerEnv;
+  try {
+    effectiveEnv = (await resolveEnvForWorkspace(c.env, c.env.DB, workspaceId)).env;
+  } catch (err) {
+    const handled = handleWorkspaceSecretsError(c, err);
+    if (handled) return handled;
+    throw err;
+  }
+  const sessionView = await startDeepResearch(effectiveEnv, workspaceId, {
     query: body.query,
     filters: body.filters || {category: 'everything'},
     overrides: body.overrides,
@@ -290,7 +370,15 @@ app.get('/api/research/:id', requireVerifiedWorkspace, async (c) => {
 
 app.post('/api/research/:id/step', requireVerifiedWorkspace, async (c) => {
   const workspaceId = c.get('workspaceId');
-  const session = await stepDeepResearch(c.env, workspaceId, c.req.param('id'));
+  let effectiveEnv: WorkerEnv;
+  try {
+    effectiveEnv = (await resolveEnvForWorkspace(c.env, c.env.DB, workspaceId)).env;
+  } catch (err) {
+    const handled = handleWorkspaceSecretsError(c, err);
+    if (handled) return handled;
+    throw err;
+  }
+  const session = await stepDeepResearch(effectiveEnv, workspaceId, c.req.param('id'));
   if (!session) {
     return c.json({error: 'Research session not found.'}, 404);
   }
@@ -324,6 +412,120 @@ app.post('/api/research/:id/cancel', requireVerifiedWorkspace, async (c) => {
   return c.json(session);
 });
 
+// Encrypted Per-Workspace Optional API Key Management
+app.use('/api/keys/*', async (c, next) => {
+  await next();
+  c.header('Cache-Control', 'no-store');
+});
+app.use('/api/keys', async (c, next) => {
+  await next();
+  c.header('Cache-Control', 'no-store');
+});
+
+app.get('/api/keys', requireVerifiedWorkspace, async (c) => {
+  const workspaceId = c.get('workspaceId');
+  c.header('Cache-Control', 'no-store');
+  const data = await listWorkspaceProviderStatuses(c.env, c.env.DB, workspaceId);
+  return c.json(data);
+});
+
+app.put('/api/keys/:provider', requireVerifiedWorkspace, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  if (!verifyApiKeyMutationOrigin(c.req.raw)) {
+    return c.json({error: 'Origin verification failed for API key mutation.'}, 403);
+  }
+  const workspaceId = c.get('workspaceId');
+  const rl = await checkRateLimit(c.env, `keys_mut:${workspaceId}`, 20, 60);
+  if (!rl.allowed) {
+    return c.json({error: 'Too many API key updates. Please wait briefly.'}, 429);
+  }
+
+  let body: {value?: string};
+  try {
+    body = await c.req.json<{value?: string}>();
+  } catch {
+    return c.json({error: 'Invalid JSON request body.'}, 400);
+  }
+
+  try {
+    const updated = await upsertWorkspaceProviderSecret(
+      c.env,
+      c.env.DB,
+      workspaceId,
+      c.req.param('provider'),
+      body.value,
+    );
+    return c.json({provider: updated});
+  } catch (err) {
+    const handled = handleWorkspaceSecretsError(c, err);
+    if (handled) return handled;
+    throw err;
+  }
+});
+
+app.delete('/api/keys/:provider', requireVerifiedWorkspace, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  if (!verifyApiKeyMutationOrigin(c.req.raw)) {
+    return c.json({error: 'Origin verification failed for API key mutation.'}, 403);
+  }
+  const workspaceId = c.get('workspaceId');
+  const rl = await checkRateLimit(c.env, `keys_mut:${workspaceId}`, 20, 60);
+  if (!rl.allowed) {
+    return c.json({error: 'Too many API key updates. Please wait briefly.'}, 429);
+  }
+
+  try {
+    const res = await deleteWorkspaceProviderSecret(
+      c.env,
+      c.env.DB,
+      workspaceId,
+      c.req.param('provider'),
+    );
+    return c.json({ok: res.deleted, provider: res.provider});
+  } catch (err) {
+    const handled = handleWorkspaceSecretsError(c, err);
+    if (handled) return handled;
+    throw err;
+  }
+});
+
+app.post('/api/keys/:provider/test', requireVerifiedWorkspace, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  if (!verifyApiKeyMutationOrigin(c.req.raw)) {
+    return c.json({error: 'Origin verification failed for API key probe.'}, 403);
+  }
+  const workspaceId = c.get('workspaceId');
+  const rl = await checkRateLimit(c.env, `keys_test:${workspaceId}`, 10, 60);
+  if (!rl.allowed) {
+    return c.json({error: 'Provider test rate limit reached. Please wait briefly.'}, 429);
+  }
+
+  let body: {value?: string} = {};
+  try {
+    const rawText = await c.req.text();
+    if (rawText.trim()) {
+      body = JSON.parse(rawText) as {value?: string};
+    }
+  } catch {
+    return c.json({error: 'Invalid JSON request body.'}, 400);
+  }
+
+  try {
+    const result = await testWorkspaceProviderConnection(
+      c.env,
+      c.env.DB,
+      workspaceId,
+      c.req.param('provider'),
+      body.value,
+    );
+    return c.json(result);
+  } catch (err) {
+    const handled = handleWorkspaceSecretsError(c, err);
+    if (handled) return handled;
+    throw err;
+  }
+});
+
 // Personal Library, Collections, Taste Profile & Exclusions
 const libraryRouter = createLibraryRouter();
 app.use('/api/library/*', requireVerifiedWorkspace);
@@ -341,7 +543,21 @@ app.post('/api/diagnostics/check', requireVerifiedWorkspace, async (c) => {
   if (!rl.allowed) {
     return c.json({error: 'Diagnostics rate limit reached. Wait briefly before retrying.'}, 429);
   }
-  const report = await probeProviderConnectivity(c.env);
+  let resolved: Awaited<ReturnType<typeof resolveEnvForWorkspace>>;
+  try {
+    resolved = await resolveEnvForWorkspace(c.env, c.env.DB, workspaceId);
+  } catch (err) {
+    const handled = handleWorkspaceSecretsError(c, err);
+    if (handled) return handled;
+    throw err;
+  }
+  const report = await probeProviderConnectivity(resolved.env);
+  if (resolved.sourceByProvider.nvidia_nim === 'workspace') {
+    report.nim.configSource = 'workspace' as typeof report.nim.configSource;
+  }
+  if (resolved.sourceByProvider.serper === 'workspace') {
+    report.serper.configSource = 'workspace' as typeof report.serper.configSource;
+  }
   return c.json(report);
 });
 

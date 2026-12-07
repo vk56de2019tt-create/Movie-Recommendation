@@ -1727,7 +1727,25 @@ Candidates: ${JSON.stringify(compact)}`,
         });
         if (!modelScores) continue;
 
-        const breakdown = constrainModelScoresToEvidence(modelScores, detBreak);
+        const descTextLower = `${raw.description || ''} ${raw.themes.join(' ')}`.toLowerCase();
+        const hasSharedPremiseHit = profile.sharedPremiseTraits.some(
+          (trait) => trait.trim().length >= 3 && descTextLower.includes(trait.trim().toLowerCase()),
+        );
+        const hasIncidentalHit = (profile.incidentalTraits || []).some(
+          (trait) => trait.trim().length >= 3 && descTextLower.includes(trait.trim().toLowerCase()),
+        );
+        const weakIncidentalOnly =
+          detBreak.premiseSimilarity > 0 &&
+          detBreak.premiseSimilarity <= 10 &&
+          detBreak.narrativeSimilarity === 0 &&
+          detBreak.characterSimilarity === 0 &&
+          hasIncidentalHit &&
+          !hasSharedPremiseHit;
+
+        const breakdown = constrainModelScoresToEvidence(modelScores, detBreak, {
+          superficialOnly: Boolean(pick.superficialOnly),
+          weakIncidentalOnly,
+        });
         const total = sumMatchScoreBreakdown(breakdown);
         const confidence = breakdown.confidence;
         if (total < 7 || (breakdown.evidenceDetails || []).length === 0) continue;

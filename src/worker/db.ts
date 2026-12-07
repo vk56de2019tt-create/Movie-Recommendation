@@ -4,12 +4,17 @@ import type {WorkerEnv} from './env';
 
 let schemaReady = false;
 let researchMetadataReady = false;
+let workspaceSecretsTableReady = false;
 
 const RESEARCH_METADATA_COLUMNS: Array<{name: string; definition: string}> = [
   {name: 'genres_json', definition: 'TEXT'},
   {name: 'moods_json', definition: 'TEXT'},
   {name: 'themes_json', definition: 'TEXT'},
   {name: 'format', definition: 'TEXT'},
+  {name: 'catalog_verified', definition: 'INTEGER'},
+  {name: 'constraints_verified', definition: 'INTEGER'},
+  {name: 'verification_status', definition: 'TEXT'},
+  {name: 'unverified_constraints_json', definition: 'TEXT'},
 ];
 
 const BOOTSTRAP_STATEMENTS = [
@@ -204,6 +209,10 @@ const BOOTSTRAP_STATEMENTS = [
     sources_json TEXT NOT NULL,
     investigated INTEGER NOT NULL DEFAULT 0,
     verified INTEGER NOT NULL DEFAULT 0,
+    catalog_verified INTEGER,
+    constraints_verified INTEGER,
+    verification_status TEXT,
+    unverified_constraints_json TEXT,
     excluded_reason TEXT,
     match_score REAL NOT NULL DEFAULT 0,
     match_rationale TEXT,
@@ -212,6 +221,22 @@ const BOOTSTRAP_STATEMENTS = [
     created_at TEXT NOT NULL,
     UNIQUE(session_id, normalized_key)
   )`,
+  `CREATE TABLE IF NOT EXISTS workspace_provider_secrets (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    encrypted_value TEXT NOT NULL,
+    iv TEXT NOT NULL,
+    key_version INTEGER NOT NULL DEFAULT 1,
+    last_four TEXT NOT NULL,
+    last_tested_at TEXT,
+    last_test_status TEXT,
+    last_test_detail TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(workspace_id, provider)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_workspace_secrets_workspace ON workspace_provider_secrets(workspace_id)`,
 ];
 
 async function ensureResearchMetadataColumns(db: D1Database): Promise<void> {
@@ -237,15 +262,50 @@ async function ensureResearchMetadataColumns(db: D1Database): Promise<void> {
   }
 }
 
+async function ensureWorkspaceSecretsTable(db: D1Database): Promise<void> {
+  if (workspaceSecretsTableReady) {
+    return;
+  }
+  try {
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS workspace_provider_secrets (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+          provider TEXT NOT NULL,
+          encrypted_value TEXT NOT NULL,
+          iv TEXT NOT NULL,
+          key_version INTEGER NOT NULL DEFAULT 1,
+          last_four TEXT NOT NULL,
+          last_tested_at TEXT,
+          last_test_status TEXT,
+          last_test_detail TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(workspace_id, provider)
+        )`,
+      )
+      .run();
+    await db
+      .prepare(`CREATE INDEX IF NOT EXISTS idx_workspace_secrets_workspace ON workspace_provider_secrets(workspace_id)`)
+      .run();
+    workspaceSecretsTableReady = true;
+  } catch {
+    // Non-fatal in restricted mocks; table operations will surface D1 errors if genuinely unavailable.
+  }
+}
+
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady) {
     await ensureResearchMetadataColumns(db);
+    await ensureWorkspaceSecretsTable(db);
     return;
   }
   try {
     await db.prepare('SELECT 1 FROM workspaces LIMIT 1').first();
     schemaReady = true;
     await ensureResearchMetadataColumns(db);
+    await ensureWorkspaceSecretsTable(db);
     return;
   } catch {
     // Fresh local database — initialize tables and category registry
@@ -253,6 +313,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
 
   await db.batch(BOOTSTRAP_STATEMENTS.map((sql) => db.prepare(sql)));
   researchMetadataReady = true;
+  workspaceSecretsTableReady = true;
 
   const seedStmts = DEFAULT_CATEGORIES.map((cat) =>
     db

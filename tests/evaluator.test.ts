@@ -292,3 +292,93 @@ test('AB model harness grader detects superficial IP/keyword traps accurately wi
   assert.equal(scored.jsonValidityRate, 1);
   assert.equal(aggregate([], {runId: 'empty'}).summary.totalQueries, 0);
 });
+
+test('Human judgment lookup prioritizes exact itemKey, avoids duplicate-title overwrites, and reports ambiguity (PG003 The Bridge 2011 vs 2018)', async () => {
+  const bridge2011 = {
+    queryId: 'PG003',
+    title: 'The Bridge',
+    itemKey: 'the bridge::2011',
+    relevance: 3,
+    rationale: 'Scandinavian original',
+  };
+  const bridge2018 = {
+    queryId: 'PG003',
+    title: 'The Bridge',
+    itemKey: 'the bridge::2018',
+    relevance: 1,
+    rationale: 'Malaysian adaptation',
+  };
+
+  for (const judgmentsOrder of [
+    [bridge2011, bridge2018],
+    [bridge2018, bridge2011],
+  ]) {
+    const index = buildHumanJudgmentIndex({
+      schemaVersion: 'test_bridge',
+      rubric: {relevantThreshold: 2},
+      judgments: judgmentsOrder,
+    });
+
+    assert.equal(index.totalJudgedPairs, 2);
+    assert.equal(index.uniqueQueriesWithJudgments, 1);
+    assert.equal(index.ambiguousTitleGroups.length, 1);
+    assert.equal(index.ambiguousTitleGroups[0].queryId, 'PG003');
+    assert.equal(index.ambiguousTitleGroups[0].normalizedTitle, 'the bridge');
+    assert.equal(index.ambiguousRecordCount, 2);
+
+    // Distinct itemKeys resolve cleanly regardless of insertion order
+    const m2011 = index.lookup('PG003', {title: 'The Bridge', itemKey: 'the bridge::2011'});
+    const m2018 = index.lookup('PG003', {title: 'The Bridge', itemKey: 'the bridge::2018'});
+    assert.equal(m2011?.relevance, 3);
+    assert.equal(m2018?.relevance, 1);
+
+    // Unqualified or mismatched itemKey must NOT silently fall back to an ambiguous title
+    const ambiguousFallback = index.lookupDetailed('PG003', {title: 'The Bridge', itemKey: ''});
+    assert.equal(ambiguousFallback.record, null);
+    assert.equal(ambiguousFallback.ambiguous, true);
+    assert.equal(ambiguousFallback.status, 'ambiguous_title');
+  }
+
+  // Verify evaluateQuery + aggregate report rank coverage, ambiguity counts, and relevance distribution
+  const fixtureRaw = await readFile(join(process.cwd(), 'tests/fixtures/human-judgments-v1.json'), 'utf8');
+  const fixtureIndex = buildHumanJudgmentIndex(JSON.parse(fixtureRaw));
+  assert.equal(fixtureIndex.totalJudgedPairs, 65);
+  assert.ok(fixtureIndex.ambiguousTitleGroups.some((g: {queryId: string; normalizedTitle: string}) => g.queryId === 'PG003' && g.normalizedTitle === 'the bridge'));
+
+  const evPg003 = evaluateQuery(
+    {id: 'PG003', categoryGroup: 'plot_genre_taste', mode: 'quick_picks', query: 'bleak Scandinavian crime series', filters: {category: 'television_series'}, expect: {}},
+    {
+      ok: true,
+      status: 200,
+      latencyMs: 250,
+      data: {
+        results: [
+          makeDiscoveredItem({title: 'The Bridge', itemKey: 'the bridge::2011', year: 2011}),
+          makeDiscoveredItem({title: 'The Bridge', itemKey: 'the bridge::2018', year: 2018}),
+          makeDiscoveredItem({title: 'The Bridge', itemKey: 'the bridge::2025', year: 2025}),
+          makeDiscoveredItem({title: 'Unmatched Series', itemKey: 'unmatched::2020', year: 2020}),
+        ],
+        sourcesConsulted: [],
+      },
+    },
+    {nimConfigured: true},
+    90000,
+    fixtureIndex,
+  );
+  assert.equal(evPg003.humanJudgedRelevance.judgedCountTotal, 2);
+  assert.equal(evPg003.humanJudgedRelevance.ambiguousLookupCount, 1);
+  assert.equal(evPg003.humanJudgedRelevance.unmatchedCount, 1);
+  assert.equal(evPg003.humanJudgedRelevance.judgedItems[0].relevance, 3);
+  assert.equal(evPg003.humanJudgedRelevance.judgedItems[1].relevance, 1);
+  assert.equal(evPg003.humanJudgedRelevance.relevanceDistribution[3], 1);
+  assert.equal(evPg003.humanJudgedRelevance.relevanceDistribution[1], 1);
+
+  const agg = aggregate([{id: 'PG003', categoryGroup: 'plot_genre_taste', input: {mode: 'quick_picks', query: 'x'}, latencyMs: 250, rawResponse: {results: [{}, {}, {}, {}]}, evaluation: evPg003}], {runId: 'test'}, fixtureIndex);
+  assert.equal(agg.summary.humanJudgedRelevance.totalJudgedPairs, 65);
+  assert.equal(agg.summary.humanJudgedRelevance.ambiguousLookupMatchesCount, 1);
+  assert.equal(agg.summary.humanJudgedRelevance.unmatchedResultsCount, 1);
+  assert.equal(agg.summary.humanJudgedRelevance.coverageAtRank1.coveredQueries, 1);
+  assert.equal(agg.summary.humanJudgedRelevance.relevanceDistribution[3], 1);
+  assert.equal(agg.summary.humanJudgedRelevance.relevanceDistribution[1], 1);
+});
+

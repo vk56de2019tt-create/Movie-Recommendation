@@ -1,4 +1,4 @@
-export type ActiveTab = 'discover' | 'explore' | 'library' | 'taste';
+export type ActiveTab = 'discover' | 'explore' | 'library' | 'taste' | 'api_keys';
 
 interface TopNavProps {
   activeTab: ActiveTab;
@@ -13,6 +13,7 @@ export function TopNav({activeTab, onSelectTab, onOpenAccountModal, accountLabel
     {id: 'explore', label: 'Explore'},
     {id: 'library', label: 'Library'},
     {id: 'taste', label: 'Taste & Setup'},
+    {id: 'api_keys', label: 'API Keys'},
   ];
 
   return (

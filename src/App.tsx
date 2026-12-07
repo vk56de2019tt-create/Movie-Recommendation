@@ -2,6 +2,7 @@ import {ArrowRight, Loader2, Search, Sparkles} from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {api} from './api/client';
 import {AccountSyncModal} from './components/AccountSyncModal';
+import {ApiKeysView} from './components/ApiKeysView';
 import {DeepResearchPanel} from './components/DeepResearchPanel';
 import {ExploreView} from './components/ExploreView';
 import {MediaConstraintConflictNotice} from './components/MediaConstraintConflictNotice';
@@ -870,6 +871,15 @@ export default function App() {
             onRemoveExclusion={async (id) => {
               await api.removeExclusion(id);
               await refreshWorkspaceData();
+            }}
+          />
+        )}
+
+        {activeTab === 'api_keys' && (
+          <ApiKeysView
+            onKeysChanged={async () => {
+              const ws = await api.initWorkspace();
+              setWorkspace(ws);
             }}
           />
         )}

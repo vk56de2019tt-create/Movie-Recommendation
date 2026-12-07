@@ -499,7 +499,7 @@ Inspected all system/role prompts and orchestration stages in `src/worker/discov
 - Built an A/B evaluation harness (`CANDIDATE_MODEL_MATRIX`) comparing control against `nvidia/nemotron-3.5-lightning-30b-a3b` (analysis/ranking latency), `qwen/qwen2.5-72b-instruct` (long-context semantic & deep-research reasoning), and `meta/llama-3.3-70b-instruct` (JSON schema & cross-medium comparison) on 6 fixed identical-pool trap cases (`AB01..AB06`: genre/keyword decoys, multi-reference shared DNA, cross-medium translation, modifier balancing) scored by an independent deterministic grader (`scoreAbPredictions`).
 - `--dry-run` verified cleanly (`historical_keyword_bias_baseline_fixture`: Top-2 precision `0.667`, superficial trap rate `0.333`, cap compliance `0.25`; `rubric_v1_target_fixture`: `1.000`, `0.000`, `1.000`). **Live NIM model-vs-model `--live` A/B results remain `N/A`** pending dedicated live benchmarking with `NVIDIA_NIM_API_KEY`.
 
-### D. Core Fixes Implemented & Verified (`npm test`: `67 / 67`)
+### D. Core Fixes Implemented & Verified (`npm test`: `75 / 75`)
 1. **Candidate Validation & Text Normalization (`src/shared/textNormalization.ts`, `src/worker/sources/candidateValidator.ts`):**
    - Rejected social/forum embeds, listicles/numbered countdowns (including colon/hash-prefixed headlines), retail book/ISBN pages, fan wikis, `:: <Publisher>` B2B/trade press releases, video game guides/walkthroughs, and `"Watch ... Full ... Movie"` / `1080p` piracy/release bundles.
    - Protected legitimate numeric titles (`1917`, `12 Angry Men`, `2001: A Space Odyssey`), creator categories, and valid web discovery leads; exempted domain compounds (`film editing`, `film history`, `film criticism`, `film theory`) from triggering `movies` conflicts when `youtube_videos` is selected (`MCF092`).
@@ -507,12 +507,17 @@ Inspected all system/role prompts and orchestration stages in `src/worker/discov
    - Added `in\s+the\s+spirit\s+of` to lead-in extraction, normalized Unicode curly quotes/apostrophes (`Pan’s Labyrinth` -> `Pan's Labyrinth`), stripped trailing punctuation/dashes, decoupled reference resolution from target-category overrides so cross-medium works resolve cleanly, and excluded canonical/alias references from final results.
 3. **Provider Resilience & Bounded Fan-Out (`src/worker/sources/providerHealth.ts`, `src/worker/sources/webSearchAdapter.ts`, `src/worker/sources/catalogSources.ts`):**
    - Added circuit-breaker cooldowns for timed-out/rate-limited web providers, `AbortController`-bounded deadline fan-out canceling slow keyless endpoints while keeping clean leads, raised Jikan timeout from `2500ms` to `4000ms`, and preserved strict `SERPER_API_KEY` last-resort behavior (`< 3` clean free leads).
-4. **Honest Split Verification & UI (`src/shared/discoveryResults.ts`, `src/shared/types.ts`, `src/components/ResultCard.tsx`, `src/components/DeepResearchPanel.tsx`):**
-   - Split `catalogVerified`, `constraintsVerified` (`boolean | null`), `unverifiedConstraints`, and four-state `verificationStatus` (`fully_verified`, `catalog_verified_unverified_constraints`, `constraints_verified_discovery_lead`, `unverified_discovery_lead`), reserving `verifiedBySources: true` exclusively for `catalogVerified`.
-5. **Oracle & Evaluator Overhaul (`tests/fixtures/benchmark-dataset-v2.json`, `tests/fixtures/human-judgments-v1.json`, `scripts/evaluate-recommender.mjs`):**
-   - Fixed false-conflict benchmark oracle `CA047` (`"documentaries only about chess"`, filter `movies` -> `expectConflict: false`, `allowedCategories: ["documentaries"]`).
-   - Built a 64-pair stratified human-judgment fixture (`human-judgments-v1.json`, `0–3` rubric) across all 9 category groups.
-   - Rebuilt `evaluate-recommender.mjs` with zero-network `--replay`, strict integrity vs. lexical vs. human-judged separation (`N/A` when unjudged or rank coverage `< k`), non-title junk detection, ECE/Brier calibration (`deterministic_match_score_is_not_a_calibrated_probability`), and distinct NIM evidence-gate vs. technical-failure taxonomy.
+4. **Honest Split Verification & Persistence (`src/shared/discoveryResults.ts`, `src/shared/types.ts`, `migrations/0003_research_candidate_verification.sql`, `src/worker/discovery/deepResearch.ts`, `src/components/ResultCard.tsx`, `src/components/DeepResearchPanel.tsx`):**
+   - Split and persisted `catalogVerified` (`catalog_verified INTEGER`), `constraintsVerified` (`constraints_verified INTEGER`), `verificationStatus` (`verification_status TEXT`), and `unverifiedConstraints` (`unverified_constraints_json TEXT`), reserving `verifiedBySources: true` exclusively for `catalogVerified`. Added conservative fallback for pre-migration `NULL` rows.
+5. **Superficial-Match Score Ceiling (`<= 28`) (`src/worker/discovery/contextBuilder.ts`, `modes.ts`, `similarityEngine.ts`, `deepResearch.ts`):**
+   - Downstream deterministic enforcement (`enforceSuperficialScoreCeiling`) guarantees that candidates matching solely on genre, setting, or shallow incidental keywords cannot exceed `28` points total (forcing confidence `'low'`/`'insufficient'`), and positive personalization bonuses cannot inflate scores beyond this ceiling while genuine strong single-dimension premise matches (score `>= 12`) are preserved.
+6. **Encrypted Per-Workspace API Keys & Keyless-First Architecture (`migrations/0004_workspace_provider_secrets.sql`, `src/worker/workspaceSecrets.ts`, `src/components/ApiKeysView.tsx`):**
+   - Implemented AES-256-GCM encryption with fresh 12-byte random IVs, workspace/provider AAD binding, and `WORKSPACE_SECRETS_ENCRYPTION_KEY` (fail-closed if unset/malformed; never exposes raw secrets or returns plaintext). Added strict SSRF prevention on SearXNG URLs, same-origin/custom-header CSRF protection, and connection tests with sanitized diagnostics. Prominently framed built-in keyless open sources (Wikipedia, Wikidata, TVMaze, Jikan, Internet Archive, DuckDuckGo, Community Index, HN Algolia) as primary defaults requiring zero search API keys.
+7. **Evaluator Collision Fix & Coverage Reporting (`scripts/evaluate-recommender.mjs`, `tests/fixtures/human-judgments-v1.json`, `tests/evaluator.test.ts`):**
+   - Replaced title-first lookup with exact `queryId + itemKey` matching. Normalized title fallback is permitted only when unambiguous for that query; collision between identical titles across different release years (`PG003`: *The Bridge* 2011 relevance 3 vs. *The Bridge* 2018 relevance 1) resolves correctly regardless of insertion order.
+   - Updated documentation to reflect exact fixture count: **65 rows** (34 unique queries, all annotated under `engineering_audit_v1` as an engineering-audited relevance evaluation set). Added rank coverage (`coverageAtRank1`, `coverageAtRank3`, `coverageAtRank5`), ambiguous match tracking, unmatched counts, and full relevance distribution reporting; P@3 and P@5 remain `null` unless all ranks being measured have applicable judgments.
+8. **Repository Asset Cleanup:**
+   - Moved initial prompt artifact out of `public/assets/aistudio/` into `docs/notes/session-prompt-2026-12-07.txt` to ensure Vite production client bundles (`dist/client/`) do not expose internal prompts.
 
 ### E. Offline Replay Summary on Archived Historical Runs
 | Metric | `after-120` (Historical v2 -> Revised Replay) | `full-1200` (Historical v2 -> Revised Replay) |
@@ -521,12 +526,12 @@ Inspected all system/role prompts and orchestration stages in `src/worker/discov
 | Grade Diffs (`v2->revised`) | `14` `pass->fail` (junk leakage), `1` `fail->pass` | `103` `pass->fail` (junk leakage), `13` `fail->pass` (incl. `CA047`) |
 | Suspicious Junk Leakage | `14` queries flagged | `103` queries flagged |
 | NIM Taxonomy | `101` valid picks, `9` evidence-gate rejected, `0` technical fail | `939` valid picks, `114` evidence-gate rejected, `18` technical fail (`15` parse, `3` timeout), `15` budget-skipped, `19` skipped-no-candidates, `21` valid-empty (`95` unlogged empty/fallback pre-refactor) |
-| Human-Judged Precision (`>= 2`) | `17/26` (`0.654`), `P@3=0.917` (4 full queries), `P@5=N/A` | `37/56` (`0.661`), `P@3=0.714` (7 full queries), `P@5=N/A` |
-| Calibration (on judged items) | `ECE=0.304`, `Brier=0.319` | `ECE=0.311`, `Brier=0.321` |
+| Human-Judged Precision (`>= 2`) | `18/26` (`0.692`), `P@3=0.917` (4 full queries), `P@5=N/A` | `37/56` (`0.661`), `P@3=0.714` (7 full queries), `P@5=N/A` |
+| Calibration (on judged items) | `ECE=0.342`, `Brier=0.330` | `ECE=0.311`, `Brier=0.321` |
 
 ### F. Verification Run After Final Code Edits
 - `npm run lint` (`tsc --noEmit`): passed (`0` errors).
-- `npm test`: `67 / 67` passed across `tests/{coercion,constraints,dataset,evaluator,nim,providers,similarity,validation}.test.ts`.
-- `npm run build` (`vite build`): succeeded (server & client bundles).
-- Targeted live localhost worker sanity check (`/api/discover` on restarted dev server): confirmed `CA047` returns chess documentaries cleanly (`conflict=false`), `MCF092` resolves `youtube_videos` (`conflict=false`), `CA080` blocks contradictory runtimes (`121m > 44m`, `0` provider calls), and `MRS013` returns `MINDHUNTER` (`fully_verified`) without repeating *True Detective*.
+- `npm test`: **`75 / 75`** passed across `tests/{coercion,constraints,dataset,evaluator,nim,providers,similarity,validation,apikeys}.test.ts`.
+- `npm run build` (`vite build`): succeeded (`dist/client/` contains only static assets; no internal prompt notes, no `.env` or `.dev.vars`).
+- Targeted localhost dev server verification: confirmed keyless `/api/discover` executes cleanly without search API keys, `/api/keys` enforces authenticated access, fail-closed master encryption behavior, SSRF blocking on SearXNG inputs, and AES-256-GCM secret masking.
 

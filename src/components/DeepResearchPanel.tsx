@@ -45,7 +45,33 @@ const PROGRESS_MILESTONES = [
 
 function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): DiscoveredTitle {
   const score = Math.round(c.matchScore || 0);
-  const unverifiedNotes = c.fitFactors.some((f) => /remains unverified|not confirmed in retrieved metadata/i.test(f));
+  const hasPersistedVerification =
+    c.verificationStatus !== undefined || c.catalogVerified !== undefined;
+  const legacyUnverifiedNotes = c.fitFactors.some((f) =>
+    /remains unverified|not confirmed in retrieved metadata/i.test(f),
+  );
+  const catalogVerified = hasPersistedVerification
+    ? Boolean(c.catalogVerified ?? c.verified)
+    : c.verified;
+  const constraintsVerified = hasPersistedVerification
+    ? (c.constraintsVerified ?? (c.verified ? true : null))
+    : legacyUnverifiedNotes
+      ? null
+      : c.verified
+        ? true
+        : null;
+  const unverifiedConstraints = c.unverifiedConstraints || [];
+  const verificationStatus =
+    c.verificationStatus ||
+    (catalogVerified && constraintsVerified === true
+      ? 'fully_verified'
+      : catalogVerified
+        ? 'catalog_verified_partial_constraints'
+        : constraintsVerified === true
+          ? 'constraints_verified_discovery_lead'
+          : 'discovery_lead');
+  const verifiedBySources = catalogVerified && constraintsVerified === true;
+
   return {
     itemKey: c.normalizedKey,
     title: c.title,
@@ -62,25 +88,26 @@ function toDiscoveredTitle(c: ResearchCandidateView, fallbackCategory: string): 
     summary: c.description || 'Investigated across independent entertainment records.',
     rationale:
       c.matchRationale ||
-      (c.verified
+      (verifiedBySources
         ? 'Verified match identified during multi-stage Deep Research.'
-        : 'Discovery lead awaiting independent source corroboration.'),
+        : catalogVerified
+          ? 'Catalog-verified title awaiting confirmation on one or more explicit constraints.'
+          : 'Discovery lead awaiting independent source corroboration.'),
     fitFactors: c.fitFactors.length
       ? c.fitFactors
-      : c.verified
+      : verifiedBySources
         ? ['Multi-source verified']
-        : ['Independent catalog corroboration still needed'],
+        : catalogVerified
+          ? ['Catalog record verified; check remaining constraint notes']
+          : ['Independent catalog corroboration still needed'],
     obscurityLabel: 'Deep Cut',
     sources: c.sources,
     matchScore: score,
-    verifiedBySources: c.verified,
-    catalogVerified: c.verified,
-    constraintsVerified: unverifiedNotes ? null : c.verified ? true : null,
-    verificationStatus: c.verified
-      ? unverifiedNotes
-        ? 'catalog_verified_partial_constraints'
-        : 'fully_verified'
-      : 'discovery_lead',
+    verifiedBySources,
+    catalogVerified,
+    constraintsVerified,
+    verificationStatus,
+    unverifiedConstraints,
   };
 }
 

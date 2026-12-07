@@ -4,11 +4,16 @@ import type {D1Database} from '@cloudflare/workers-types';
 import {
   assessHardConstraints,
   checkCandidateExcluded,
+  computeEvidenceScore,
+  constrainModelScoresToEvidence,
   deterministicScoreAndFormat,
+  enforceSuperficialScoreCeiling,
   recheckDiscoveredTitles,
   resolveHardConstraints,
+  sumMatchScoreBreakdown,
   validateModelEvidenceScores,
 } from '../src/worker/discovery/contextBuilder.ts';
+import {REELMARK_SCORE_CEILINGS} from '../src/worker/discovery/rubric.ts';
 import {ensureSchema} from '../src/worker/db.ts';
 import {getResearchSessionView} from '../src/worker/discovery/deepResearch.ts';
 import {executeDiscoveryMode} from '../src/worker/discovery/modes.ts';
@@ -254,8 +259,17 @@ test('ensureSchema upgrades existing databases with research metadata columns on
 
   await ensureSchema(db);
   const alters = executed.filter((sql) => /alter table research_candidates/i.test(sql));
-  assert.equal(alters.length, 4, `expected 4 ALTER statements, got: ${alters.join(' | ')}`);
-  for (const column of ['genres_json', 'moods_json', 'themes_json', 'format']) {
+  assert.equal(alters.length, 8, `expected 8 ALTER statements, got: ${alters.join(' | ')}`);
+  for (const column of [
+    'genres_json',
+    'moods_json',
+    'themes_json',
+    'format',
+    'catalog_verified',
+    'constraints_verified',
+    'verification_status',
+    'unverified_constraints_json',
+  ]) {
     assert.ok(alters.some((sql) => sql.includes(column)), `missing ALTER for ${column}`);
   }
 
@@ -573,4 +587,206 @@ test('Split catalog/constraint verification status distinguishes partial states 
   const britishFilm = resolveHardConstraints('quiet British film about family', {category: 'movies'});
   assert.equal(britishFilm.country, 'United Kingdom');
 });
+
+test('enforceSuperficialScoreCeiling caps superficial matches <= 28 even with positive userPreferences while preserving strong single-dimension premise matches', () => {
+  const ctx = {
+    workspaceId: 'ws-cap',
+    positiveSignals: [
+      {dimension: 'genre', value: 'thriller', weight: 4},
+      {dimension: 'genre', value: 'mystery', weight: 4},
+      {dimension: 'mood', value: 'tense', weight: 4},
+    ],
+    negativeSignals: [],
+    exclusions: [],
+    hiddenItemKeys: new Set<string>(),
+    watchedItemKeys: new Set<string>(),
+    dislikedTitles: new Set<string>(),
+    likedTitles: [],
+  };
+
+  // Pure genre + mood decoy (zero premise/narrative/character alignment) + strong positive taste signals (+10)
+  const decoy = makeCandidate({
+    title: 'Generic Thriller Decoy',
+    genres: ['Thriller', 'Mystery'],
+    moods: ['Tense', 'Suspenseful'],
+    description: 'A thriller mystery full of tense suspenseful twists in a city.',
+  });
+  const intent = {
+    moods: ['tense'],
+    genres: ['thriller', 'mystery'],
+    themes: ['time loop memory erasure'],
+    narrativeStyle: ['nonlinear puzzle box'],
+    characterArchetypes: ['unreliable amnesiac'],
+    obscurityTarget: 'any' as const,
+    avoid: [],
+    anchorTitles: [],
+    searchQueries: [],
+  };
+
+  const detBreakdown = computeEvidenceScore(decoy, 'time loop memory thriller', intent, ctx, {category: 'movies'});
+  const detTotal = sumMatchScoreBreakdown(detBreakdown);
+  assert.ok(
+    detTotal <= REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap,
+    `expected superficial genre+mood+taste total <= ${REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap}, got ${detTotal}`,
+  );
+  assert.equal(detBreakdown.confidence, 'low');
+
+  // Model explicitly flags superficialOnly even on high proposed scores
+  const constrainedFlagged = constrainModelScoresToEvidence(
+    {
+      premiseSimilarity: 20,
+      genreAlignment: 20,
+      narrativeSimilarity: 15,
+      characterSimilarity: 10,
+      moodAtmosphere: 15,
+    },
+    {
+      premiseSimilarity: 15,
+      genreAlignment: 16,
+      narrativeSimilarity: 12,
+      characterSimilarity: 8,
+      moodAtmosphere: 12,
+      userPreferences: 9,
+      confidence: 'high',
+      evidenceCount: 5,
+      evidenceDetails: [],
+    },
+    {superficialOnly: true},
+  );
+  assert.ok(sumMatchScoreBreakdown(constrainedFlagged) <= REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap);
+  assert.equal(constrainedFlagged.confidence, 'low');
+
+  // Strong genuine single-dimension premise match (>= 12) must NOT be penalized down to <= 28
+  const genuinePremiseOnly = enforceSuperficialScoreCeiling({
+    premiseSimilarity: 24,
+    genreAlignment: 0,
+    narrativeSimilarity: 0,
+    characterSimilarity: 0,
+    moodAtmosphere: 0,
+    userPreferences: 8,
+    confidence: 'low',
+    evidenceCount: 1,
+    evidenceDetails: [],
+  });
+  assert.equal(sumMatchScoreBreakdown(genuinePremiseOnly), 32);
+  assert.equal(genuinePremiseOnly.premiseSimilarity, 24);
+});
+
+test('Deep Research restores persisted verification fields and falls back conservatively for legacy NULL rows', async () => {
+  const persistedRow = {
+    id: 'cand-persisted',
+    normalized_key: 'la-jetee|1962',
+    title: 'La Jetée',
+    category: 'short_films',
+    year: 1962,
+    runtime_minutes: 28,
+    country: 'France',
+    language: 'French',
+    creators: 'Chris Marker',
+    description: 'Time travel told through still photographs.',
+    genres_json: JSON.stringify(['Sci-Fi']),
+    moods_json: JSON.stringify(['melancholic']),
+    themes_json: JSON.stringify(['memory']),
+    format: 'live_action',
+    sources_json: JSON.stringify([{source: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/La_Jet%C3%A9e', verified: true}]),
+    investigated: 1,
+    verified: 0,
+    catalog_verified: 1,
+    constraints_verified: null,
+    verification_status: 'catalog_verified_partial_constraints',
+    unverified_constraints_json: JSON.stringify(['runtime']),
+    excluded_reason: null,
+    match_score: 52,
+    match_rationale: 'Retrieved evidence supports premise.',
+    fit_factors_json: JSON.stringify(['Premise (+20)']),
+    rank_order: 1,
+  };
+
+  const legacyNullRow = {
+    id: 'cand-legacy',
+    normalized_key: 'obscure-web-series|2019',
+    title: 'Obscure Web Series',
+    category: 'web_series',
+    year: 2019,
+    runtime_minutes: null,
+    country: null,
+    language: null,
+    creators: null,
+    description: 'Indie mystery lead.',
+    genres_json: JSON.stringify(['Mystery']),
+    moods_json: JSON.stringify([]),
+    themes_json: JSON.stringify([]),
+    format: 'live_action',
+    sources_json: JSON.stringify([{source: 'DuckDuckGo Web', url: 'https://example.com/series', verified: false}]),
+    investigated: 1,
+    verified: 0,
+    catalog_verified: null,
+    constraints_verified: null,
+    verification_status: null,
+    unverified_constraints_json: null,
+    excluded_reason: null,
+    match_score: 26,
+    match_rationale: 'Discovery lead.',
+    fit_factors_json: JSON.stringify([]),
+    rank_order: 2,
+  };
+
+  const db = {
+    prepare(sql: string) {
+      return {
+        bind() { return this; },
+        async first<T>() {
+          if (/from research_sessions/i.test(sql)) {
+            return {
+              id: 'sess-verif',
+              status: 'completed',
+              current_stage: 5,
+              stage_label: 'Completed',
+              query: 'French sci-fi',
+              category: 'everything',
+              custom_category_detail: null,
+              interpreted_intent_json: null,
+              search_plan_json: null,
+              sources_status_json: '[]',
+              final_synthesis_json: null,
+              error_message: null,
+              subrequests_used: 3,
+              created_at: '2026-12-07T00:00:00.000Z',
+              updated_at: '2026-12-07T00:00:00.000Z',
+            } as T;
+          }
+          return null as T | null;
+        },
+        async all<T>() {
+          if (/from research_steps/i.test(sql)) {
+            return {results: [] as T[], success: true, meta: {}};
+          }
+          if (/from research_candidates/i.test(sql)) {
+            return {results: [persistedRow, legacyNullRow] as T[], success: true, meta: {}};
+          }
+          return {results: [] as T[], success: true, meta: {}};
+        },
+        async run() { return {success: true, meta: {}}; },
+      };
+    },
+  } as unknown as D1Database;
+
+  const view = await getResearchSessionView({DB: db} as never, 'ws-1', 'sess-verif');
+  assert.ok(view);
+  assert.equal(view.candidates.length, 2);
+
+  const persisted = view.candidates[0];
+  assert.equal(persisted.catalogVerified, true);
+  assert.equal(persisted.constraintsVerified, null);
+  assert.equal(persisted.verificationStatus, 'catalog_verified_partial_constraints');
+  assert.deepEqual(persisted.unverifiedConstraints, ['runtime']);
+  assert.equal(persisted.verified, false);
+
+  const legacy = view.candidates[1];
+  assert.equal(legacy.catalogVerified, false);
+  assert.equal(legacy.constraintsVerified, null);
+  assert.equal(legacy.verificationStatus, 'discovery_lead');
+  assert.equal(legacy.verified, false);
+});
+
 

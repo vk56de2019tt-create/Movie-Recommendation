@@ -15,6 +15,7 @@ import {
   validateWatchableCandidate,
 } from '../sources/candidateValidator';
 import type {RawCandidate} from '../sources/types';
+import {REELMARK_SCORE_CEILINGS} from './rubric';
 
 export interface WorkspaceDiscoveryContext {
   workspaceId: string;
@@ -1273,7 +1274,7 @@ export function computeEvidenceScore(
     confidence = 'low';
   }
 
-  return {
+  return enforceSuperficialScoreCeiling({
     premiseSimilarity: cappedPremise,
     genreAlignment: cappedGenre,
     narrativeSimilarity: cappedNarrative,
@@ -1283,7 +1284,7 @@ export function computeEvidenceScore(
     confidence,
     evidenceCount: evidencedDimensionCount,
     evidenceDetails,
-  };
+  });
 }
 
 export function sumMatchScoreBreakdown(b: MatchScoreBreakdown): number {
@@ -1396,9 +1397,120 @@ export function validateModelEvidenceScores(model: ModelEvidenceScores): ModelEv
   return out;
 }
 
+export interface SuperficialCapOptions {
+  superficialOnly?: boolean;
+  weakIncidentalOnly?: boolean;
+}
+
+export function enforceSuperficialScoreCeiling(
+  breakdown: MatchScoreBreakdown,
+  options: SuperficialCapOptions = {},
+): MatchScoreBreakdown {
+  const hasGenuinePremise = breakdown.premiseSimilarity >= 12 && !options.superficialOnly && !options.weakIncidentalOnly;
+  const lacksCoreDepth =
+    breakdown.premiseSimilarity === 0 &&
+    breakdown.narrativeSimilarity === 0 &&
+    breakdown.characterSimilarity === 0 &&
+    (breakdown.genreAlignment > 0 || breakdown.moodAtmosphere > 0);
+  const isWeakIncidental =
+    Boolean(options.weakIncidentalOnly) &&
+    breakdown.premiseSimilarity <= 10 &&
+    breakdown.narrativeSimilarity === 0 &&
+    breakdown.characterSimilarity === 0;
+  const isSuperficial = !hasGenuinePremise && (Boolean(options.superficialOnly) || lacksCoreDepth || isWeakIncidental);
+
+  if (!isSuperficial) {
+    return breakdown;
+  }
+
+  const cap = REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap;
+  let premiseSimilarity = Math.max(0, Math.round(breakdown.premiseSimilarity));
+  let genreAlignment = Math.max(0, Math.round(breakdown.genreAlignment));
+  let narrativeSimilarity = Math.max(0, Math.round(breakdown.narrativeSimilarity));
+  let characterSimilarity = Math.max(0, Math.round(breakdown.characterSimilarity));
+  let moodAtmosphere = Math.max(0, Math.round(breakdown.moodAtmosphere));
+  let userPreferences = Math.round(breakdown.userPreferences);
+
+  let positiveTotal =
+    premiseSimilarity +
+    genreAlignment +
+    narrativeSimilarity +
+    characterSimilarity +
+    moodAtmosphere +
+    Math.max(0, userPreferences);
+
+  if (positiveTotal > cap) {
+    let excess = positiveTotal - cap;
+    if (userPreferences > 0 && excess > 0) {
+      const cut = Math.min(userPreferences, excess);
+      userPreferences -= cut;
+      excess -= cut;
+    }
+    if (moodAtmosphere > 0 && excess > 0) {
+      const cut = Math.min(moodAtmosphere, excess);
+      moodAtmosphere -= cut;
+      excess -= cut;
+    }
+    if (genreAlignment > 0 && excess > 0) {
+      const cut = Math.min(genreAlignment, excess);
+      genreAlignment -= cut;
+      excess -= cut;
+    }
+    if (characterSimilarity > 0 && excess > 0) {
+      const cut = Math.min(characterSimilarity, excess);
+      characterSimilarity -= cut;
+      excess -= cut;
+    }
+    if (narrativeSimilarity > 0 && excess > 0) {
+      const cut = Math.min(narrativeSimilarity, excess);
+      narrativeSimilarity -= cut;
+      excess -= cut;
+    }
+    if (premiseSimilarity > 0 && excess > 0) {
+      const cut = Math.min(premiseSimilarity, excess);
+      premiseSimilarity -= cut;
+    }
+  }
+
+  const adjustedScores: Record<MatchEvidenceDetail['dimension'], number> = {
+    premise: premiseSimilarity,
+    genre: genreAlignment,
+    narrative: narrativeSimilarity,
+    character: characterSimilarity,
+    mood: moodAtmosphere,
+  };
+  const evidenceDetails = (breakdown.evidenceDetails || []).filter(
+    (detail) => adjustedScores[detail.dimension] > 0,
+  );
+  const evidenceCount = [
+    premiseSimilarity > 0,
+    genreAlignment > 0,
+    narrativeSimilarity > 0,
+    characterSimilarity > 0,
+    moodAtmosphere > 0,
+  ].filter(Boolean).length;
+  const semanticTotal =
+    premiseSimilarity + genreAlignment + narrativeSimilarity + characterSimilarity + moodAtmosphere;
+  const confidence: MatchScoreBreakdown['confidence'] =
+    semanticTotal >= 7 && evidenceCount >= 1 ? 'low' : 'insufficient';
+
+  return {
+    premiseSimilarity,
+    genreAlignment,
+    narrativeSimilarity,
+    characterSimilarity,
+    moodAtmosphere,
+    userPreferences,
+    confidence,
+    evidenceCount,
+    evidenceDetails,
+  };
+}
+
 export function constrainModelScoresToEvidence(
   model: ModelEvidenceScores,
   evidence: MatchScoreBreakdown,
+  options: SuperficialCapOptions = {},
 ): MatchScoreBreakdown {
   const capToObserved = (proposed: number | undefined, observed: number, maximum: number): number => {
     const requested = typeof proposed === 'number' && Number.isFinite(proposed)
@@ -1449,7 +1561,7 @@ export function constrainModelScoresToEvidence(
           ? 'low'
           : 'insufficient';
 
-  return breakdown;
+  return enforceSuperficialScoreCeiling(breakdown, options);
 }
 
 export function recheckDiscoveredTitles(
