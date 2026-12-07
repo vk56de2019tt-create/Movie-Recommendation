@@ -326,7 +326,7 @@ export function ApiKeysView({onKeysChanged}: ApiKeysViewProps) {
           API Keys &amp; Keyless Open Sources
         </h1>
         <p className="text-sm leading-relaxed text-[#9C9890]">
-          Reelmark does not require search or catalog API keys to work. Built-in open sources handle structured catalogs
+          Ms. Carter's App does not require search or catalog API keys to work. Built-in open sources handle structured catalogs
           and web discovery out of the box; optional keys below are strictly additive and stored encrypted at rest
           with AES-256-GCM per workspace.
         </p>
