@@ -1,5 +1,5 @@
 /**
- * Version-controlled Reelmark recommendation rubric & AI prompt specifications.
+ * Version-controlled Ms. Carter's App recommendation rubric & AI prompt specifications.
  * Preserves deterministic evidence caps and hard constraints while making scoring
  * priorities, superficial-similarity resistance, multi-reference DNA separation,
  * and uncertainty communication explicit.
@@ -27,7 +27,7 @@ export const REELMARK_SCORE_CEILINGS = {
 } as const;
 
 export function buildDiscoveryAnalysisSystemPrompt(): string {
-  return `You are Reelmark's Search & Intent Analyst (rubric ${REELMARK_RUBRIC_VERSION}).
+  return `You are Ms. Carter's App's Search & Intent Analyst (rubric ${REELMARK_RUBRIC_VERSION}).
 Interpret the user's watch request WITHOUT inventing facts or over-specifying unstated constraints.
 Return ONLY valid JSON matching this schema:
 {
@@ -52,13 +52,13 @@ Return ONLY valid JSON matching this schema:
 RULES:
 - Leave optional string fields ("pacing", "animationStyle", "setting", "preferredLength", "releasePeriod", "language") empty ("") if the user did not ask for them.
 - Populate "uncertaintyNotes" when the prompt is ambiguous, contradictory, or underspecified.
-- Generate 3 concise, plain-keyword searchQueries (2-6 words each) suitable for catalogs and web search.
+- Generate 3 to 5 concise, independent, non-overlapping plain-keyword searchQueries (2-6 words each) spanning core premise, conceptual synonyms/paraphrases, and atmosphere/category angles.
 - NEVER include "List of", "site:", URLs, or "under X minutes" search operators in searchQueries.
 - NEVER invent titles in anchorTitles; include only titles explicitly named by the user.`;
 }
 
 export function buildDiscoveryRankingSystemPrompt(): string {
-  return `You are Reelmark's Grounded Recommendation Ranker (rubric ${REELMARK_RUBRIC_VERSION}).
+  return `You are Ms. Carter's App's Grounded Recommendation Ranker (rubric ${REELMARK_RUBRIC_VERSION}).
 Select and score candidates ONLY from the provided array by numeric "index". NEVER invent titles, years, creators, or URLs.
 
 RECOMMENDATION RUBRIC (priority order):
@@ -97,7 +97,7 @@ Return ONLY valid JSON:
 
 export function buildSimilarityAnalysisSystemPrompt(targetCategory: string, categoryDetail?: string): string {
   const catText = categoryDetail ? `${targetCategory} (${categoryDetail})` : targetCategory;
-  return `You are Reelmark's Similar-To Intelligence Analyst powered by NVIDIA Nemotron (rubric ${REELMARK_RUBRIC_VERSION}).
+  return `You are Ms. Carter's App's Similar-To Intelligence Analyst powered by NVIDIA Nemotron (rubric ${REELMARK_RUBRIC_VERSION}).
 Given resolved metadata for one or more reference works, separate TRUE SHARED NARRATIVE DNA from traits unique to only ONE reference, capture user modifiers (e.g., "but darker", "with more humor"), and formulate multi-angle catalog/web search queries.
 
 MULTI-REFERENCE RULES:
@@ -143,7 +143,7 @@ CONSTRAINTS:
 }
 
 export function buildSimilarityRankingSystemPrompt(refLabel: string): string {
-  return `You are Reelmark's Similar-To Grounded Curator (rubric ${REELMARK_RUBRIC_VERSION}).
+  return `You are Ms. Carter's App's Similar-To Grounded Curator (rubric ${REELMARK_RUBRIC_VERSION}).
 Evaluate ONLY the provided candidates by numeric "index" against the Similarity Profile for "${refLabel}". NEVER invent titles or URLs.
 
 RANKING RUBRIC (strict priority order):
@@ -181,9 +181,9 @@ Return ONLY valid JSON:
 }
 
 export function buildDeepResearchRankingSystemPrompt(): string {
-  return `You are Reelmark's Deep Research Grounded Synthesizer (rubric ${REELMARK_RUBRIC_VERSION}).
+  return `You are Ms. Carter's App's Deep Research Grounded Synthesizer (rubric ${REELMARK_RUBRIC_VERSION}).
 Rank candidates ONLY from the provided array by numeric "index". NEVER invent titles, years, or sources.
-Follow the Reelmark Rubric: premise > narrative/structure > character archetypes/dynamics > tone/atmosphere > themes > genre compatibility > diversity.
+Follow the Ms. Carter's App Rubric: premise > narrative/structure > character archetypes/dynamics > tone/atmosphere > themes > genre compatibility > diversity.
 Genre compatibility alone MUST score <= ${REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap} total.
 Report uncertainty cleanly when metadata lacks runtime/country/synopsis depth.
 Return ONLY valid JSON:

@@ -30,15 +30,58 @@ export type NimErrorType =
 
 export type NimRole = 'analysis' | 'ranking' | 'deep_research' | 'verification';
 
+export interface NimRoleExecutionProfile {
+  models: string[];
+  enableThinking: boolean;
+  reasoningBudget?: number;
+  maxTokens: number;
+  minOutputReserve: number;
+  temperature: number;
+  timeoutMs: number;
+}
+
 /**
- * NIM subagent routing. Every AI stage runs on NVIDIA NIM; Nemotron Nano Omni Reasoning
- * (with enable_thinking=false) leads all roles with Nemotron Lightning as secondary fallback.
+ * NIM role- and model-specific execution profiles.
+ * Bounded reasoning (`enable_thinking: true` + `reasoning_budget`) is enabled where semantic
+ * decomposition or synthesis benefits, while strictly reserving `minOutputReserve` tokens inside
+ * `max_tokens` so structured JSON output is never starved.
  */
-const NIM_ROLE_MODELS: Record<NimRole, string[]> = {
-  analysis: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
-  ranking: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
-  deep_research: ['nvidia/nemotron-3-ultra-550b-a55b', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
-  verification: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+const NIM_ROLE_PROFILES: Record<NimRole, NimRoleExecutionProfile> = {
+  analysis: {
+    models: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+    enableThinking: true,
+    reasoningBudget: 1536,
+    maxTokens: 4608,
+    minOutputReserve: 1536,
+    temperature: 0.25,
+    timeoutMs: 22000,
+  },
+  ranking: {
+    models: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+    enableThinking: true,
+    reasoningBudget: 3072,
+    maxTokens: 7168,
+    minOutputReserve: 2048,
+    temperature: 0.2,
+    timeoutMs: 26000,
+  },
+  deep_research: {
+    models: ['nvidia/nemotron-3-ultra-550b-a55b', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+    enableThinking: true,
+    reasoningBudget: 4096,
+    maxTokens: 10240,
+    minOutputReserve: 2560,
+    temperature: 0.25,
+    timeoutMs: 28000,
+  },
+  verification: {
+    models: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+    enableThinking: false,
+    maxTokens: 1536,
+    minOutputReserve: 1024,
+    temperature: 0,
+    timeoutMs: 12000,
+  },
 };
 
 const NIM_ROLE_ENV_KEYS: Record<NimRole, keyof WorkerEnv> = {
@@ -47,6 +90,15 @@ const NIM_ROLE_ENV_KEYS: Record<NimRole, keyof WorkerEnv> = {
   deep_research: 'NVIDIA_NIM_DEEP_RESEARCH_MODEL',
   verification: 'NVIDIA_NIM_VERIFICATION_MODEL',
 };
+
+export function isNemotronThinkingModel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower.includes('nemotron') && (lower.includes('reasoning') || lower.includes('ultra'));
+}
+
+export function getRoleExecutionProfile(role: NimRole): NimRoleExecutionProfile {
+  return NIM_ROLE_PROFILES[role];
+}
 
 export interface NimCallResult<T> {
   ok: boolean;
@@ -63,6 +115,14 @@ export interface NimCallResult<T> {
   role?: NimRole;
   attemptCount?: number;
   fallbackModelUsed?: boolean;
+  reasoningEnabled?: boolean;
+  reasoningBudget?: number;
+  maxTokens?: number;
+  finishReason?: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  reasoningTokens?: number;
+  totalTokens?: number;
 }
 
 export interface NimToolDefinition {
@@ -76,18 +136,19 @@ export interface NimToolDefinition {
 
 export type NimToolExecutor = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 
-export function getNimConfig(env: Partial<WorkerEnv> | undefined): NimConfig | null {
+export function getNimConfig(env: Partial<WorkerEnv> | undefined, role: NimRole = 'analysis'): NimConfig | null {
   const cfg = resolveRuntimeConfig(env);
   if (!cfg.nim.configured) {
     return null;
   }
+  const profile = NIM_ROLE_PROFILES[role];
   return {
     apiKey: cfg.nim.apiKey,
     baseUrl: cfg.nim.baseUrl,
     model: cfg.nim.model,
-    timeoutMs: 28000,
-    temperature: 0.25,
-    maxTokens: 16384,
+    timeoutMs: profile.timeoutMs,
+    temperature: profile.temperature,
+    maxTokens: profile.maxTokens,
     source: cfg.nim.source,
   };
 }
@@ -111,9 +172,20 @@ function errorTypeToStatusCategory(errType: NimErrorType): ProviderStatusCategor
   }
 }
 
-function extractJsonObject(rawText: string): string | null {
-  const cleaned = rawText
+export function stripThinkBlocks(rawText: string): string {
+  // Remove complete <think>...</think> blocks AND any unclosed trailing <think>... block
+  return rawText
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim();
+}
+
+export function extractJsonObject(rawText: string): string | null {
+  const withoutThinking = stripThinkBlocks(rawText);
+  if (!withoutThinking) {
+    return null;
+  }
+  const cleaned = withoutThinking
     .replace(/```json\s*/gi, '')
     .replace(/```\s*/g, '')
     .trim();
@@ -127,6 +199,7 @@ function extractJsonObject(rawText: string): string | null {
 
 interface ChatCompletionPayload {
   choices?: Array<{
+    finish_reason?: string | null;
     message?: {
       role?: string;
       content?: string | null;
@@ -138,6 +211,14 @@ interface ChatCompletionPayload {
       }>;
     };
   }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+    completion_tokens_details?: {
+      reasoning_tokens?: number;
+    };
+  };
   error?: {message?: string};
 }
 
@@ -165,11 +246,13 @@ export class NimClient {
   private readonly config: NimConfig | null;
   private readonly rawEnv: Partial<WorkerEnv> | undefined;
   private readonly role: NimRole;
+  private readonly profile: NimRoleExecutionProfile;
 
   constructor(env: Partial<WorkerEnv> | undefined, role: NimRole = 'analysis') {
     this.rawEnv = env;
-    this.config = getNimConfig(env);
     this.role = role;
+    this.profile = NIM_ROLE_PROFILES[role];
+    this.config = getNimConfig(env, role);
   }
 
   get isConfigured(): boolean {
@@ -189,7 +272,7 @@ export class NimClient {
     const envKey = NIM_ROLE_ENV_KEYS[this.role];
     const explicit = this.rawEnv?.[envKey];
     const base = this.config.model;
-    const roleDefaults = NIM_ROLE_MODELS[this.role];
+    const roleDefaults = this.profile.models;
     const primary = typeof explicit === 'string' && explicit.trim() ? explicit.trim() : roleDefaults[0];
     const fallback = roleDefaults.find((model) => model !== primary) || base;
     return [...new Set([primary, fallback, base].filter((model): model is string => Boolean(model)))].slice(0, 3);
@@ -203,12 +286,76 @@ export class NimClient {
     return role === this.role ? this : new NimClient(this.rawEnv, role);
   }
 
+  private buildModelRequestPayload(
+    bodyObj: Record<string, unknown>,
+    model: string,
+  ): {
+    payload: Record<string, unknown>;
+    reasoningEnabled: boolean;
+    reasoningBudget?: number;
+    maxTokens: number;
+  } {
+    const requestPayload: Record<string, unknown> = {...bodyObj, model};
+    const requestedMaxTokens =
+      typeof bodyObj.max_tokens === 'number' && Number.isFinite(bodyObj.max_tokens)
+        ? Math.round(bodyObj.max_tokens)
+        : this.profile.maxTokens;
+
+    if (isNemotronThinkingModel(model)) {
+      if (this.profile.enableThinking) {
+        const desiredBudget = this.profile.reasoningBudget ?? 2048;
+        const reserve = this.profile.minOutputReserve;
+        const maxTokens = Math.max(requestedMaxTokens, Math.min(14336, desiredBudget + reserve));
+        const safeBudget = Math.max(512, Math.min(desiredBudget, maxTokens - reserve));
+        requestPayload.max_tokens = maxTokens;
+        requestPayload.reasoning_budget = safeBudget;
+        requestPayload.chat_template_kwargs = {enable_thinking: true};
+        return {
+          payload: requestPayload,
+          reasoningEnabled: true,
+          reasoningBudget: safeBudget,
+          maxTokens,
+        };
+      }
+      requestPayload.chat_template_kwargs = {enable_thinking: false};
+      delete requestPayload.reasoning_budget;
+      requestPayload.max_tokens = Math.min(requestedMaxTokens, this.profile.maxTokens);
+      return {
+        payload: requestPayload,
+        reasoningEnabled: false,
+        maxTokens: requestPayload.max_tokens as number,
+      };
+    }
+
+    delete requestPayload.chat_template_kwargs;
+    delete requestPayload.reasoning_budget;
+    const nonThinkingCap = Math.min(requestedMaxTokens, this.profile.maxTokens);
+    requestPayload.max_tokens = nonThinkingCap;
+    return {
+      payload: requestPayload,
+      reasoningEnabled: false,
+      maxTokens: nonThinkingCap,
+    };
+  }
+
   private async postCompletion(
     bodyObj: Record<string, unknown>,
     budget: RequestBudget,
     timeoutMs: number,
   ): Promise<
-    | {ok: true; payload: ChatCompletionPayload; latencyMs: number; httpStatus: number; modelUsed: string; primaryModel: string; attemptCount: number; fallbackModelUsed: boolean}
+    | {
+        ok: true;
+        payload: ChatCompletionPayload;
+        latencyMs: number;
+        httpStatus: number;
+        modelUsed: string;
+        primaryModel: string;
+        attemptCount: number;
+        fallbackModelUsed: boolean;
+        reasoningEnabled: boolean;
+        reasoningBudget?: number;
+        maxTokens: number;
+      }
     | {
         ok: false;
         errorType: NimErrorType;
@@ -219,6 +366,9 @@ export class NimClient {
         modelUsed?: string;
         primaryModel?: string;
         attemptCount: number;
+        reasoningEnabled?: boolean;
+        reasoningBudget?: number;
+        maxTokens?: number;
       }
   > {
     if (!this.config) {
@@ -251,6 +401,9 @@ export class NimClient {
     }
     let totalLatencyMs = 0;
     let totalAttempts = 0;
+    let lastReasoningEnabled = false;
+    let lastReasoningBudget: number | undefined;
+    let lastMaxTokens = this.profile.maxTokens;
     let lastError: {
       errorType: NimErrorType;
       statusCategory: ProviderStatusCategory;
@@ -264,10 +417,8 @@ export class NimClient {
 
     for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
       const model = models[modelIndex];
-      const modelTimeout = modelIndex === 0 ? timeoutMs : Math.max(4500, Math.min(timeoutMs, 5500));
+      const modelTimeout = modelIndex === 0 ? timeoutMs : Math.max(4500, Math.min(timeoutMs, 6500));
       const maxAttempts = 2;
-      const isNemotronReasoning =
-        model.includes('nemotron') && (model.includes('reasoning') || model.includes('ultra'));
 
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         if (!budget.canSpend(1)) {
@@ -280,16 +431,17 @@ export class NimClient {
             modelUsed: model,
             primaryModel,
             attemptCount: totalAttempts,
+            reasoningEnabled: lastReasoningEnabled,
+            reasoningBudget: lastReasoningBudget,
+            maxTokens: lastMaxTokens,
           };
         }
 
         totalAttempts += 1;
-        const requestPayload: Record<string, unknown> = {...bodyObj, model};
-        if (isNemotronReasoning) {
-          requestPayload.chat_template_kwargs = {enable_thinking: false};
-        } else {
-          delete requestPayload.chat_template_kwargs;
-        }
+        const prepared = this.buildModelRequestPayload(bodyObj, model);
+        lastReasoningEnabled = prepared.reasoningEnabled;
+        lastReasoningBudget = prepared.reasoningBudget;
+        lastMaxTokens = prepared.maxTokens;
 
         const started = Date.now();
         const response = await budget.runFetch(
@@ -300,7 +452,7 @@ export class NimClient {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${this.config.apiKey}`,
             },
-            body: JSON.stringify(requestPayload),
+            body: JSON.stringify(prepared.payload),
           },
           modelTimeout,
         );
@@ -333,6 +485,9 @@ export class NimClient {
             modelUsed: model,
             primaryModel,
             attemptCount: totalAttempts,
+            reasoningEnabled: prepared.reasoningEnabled,
+            reasoningBudget: prepared.reasoningBudget,
+            maxTokens: prepared.maxTokens,
           };
         }
 
@@ -390,6 +545,9 @@ export class NimClient {
             modelUsed: model,
             primaryModel,
             attemptCount: totalAttempts,
+            reasoningEnabled: prepared.reasoningEnabled,
+            reasoningBudget: prepared.reasoningBudget,
+            maxTokens: prepared.maxTokens,
           };
         }
 
@@ -405,6 +563,9 @@ export class NimClient {
             primaryModel,
             attemptCount: totalAttempts,
             fallbackModelUsed: modelIndex > 0,
+            reasoningEnabled: prepared.reasoningEnabled,
+            reasoningBudget: prepared.reasoningBudget,
+            maxTokens: prepared.maxTokens,
           };
         } catch {
           lastError = {
@@ -437,6 +598,25 @@ export class NimClient {
       modelUsed: models[models.length - 1],
       primaryModel,
       attemptCount: totalAttempts,
+      reasoningEnabled: lastReasoningEnabled,
+      reasoningBudget: lastReasoningBudget,
+      maxTokens: lastMaxTokens,
+    };
+  }
+
+  private extractUsageTelemetry(payload: ChatCompletionPayload) {
+    const choice = payload.choices?.[0];
+    const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : undefined;
+    const usage = payload.usage;
+    return {
+      finishReason,
+      promptTokens: typeof usage?.prompt_tokens === 'number' ? usage.prompt_tokens : undefined,
+      completionTokens: typeof usage?.completion_tokens === 'number' ? usage.completion_tokens : undefined,
+      reasoningTokens:
+        typeof usage?.completion_tokens_details?.reasoning_tokens === 'number'
+          ? usage.completion_tokens_details.reasoning_tokens
+          : undefined,
+      totalTokens: typeof usage?.total_tokens === 'number' ? usage.total_tokens : undefined,
     };
   }
 
@@ -463,12 +643,12 @@ export class NimClient {
         {role: 'system', content: systemPrompt},
         {role: 'user', content: userPrompt},
       ],
-      temperature: options.temperature ?? this.config.temperature,
-      max_tokens: options.maxTokens ?? this.config.maxTokens,
+      temperature: options.temperature ?? this.profile.temperature,
+      max_tokens: options.maxTokens ?? this.profile.maxTokens,
       stream: false,
     };
 
-    const res = await this.postCompletion(bodyObj, budget, options.timeoutMs ?? this.config.timeoutMs);
+    const res = await this.postCompletion(bodyObj, budget, options.timeoutMs ?? this.profile.timeoutMs);
 
     if (!res.ok) {
       return {
@@ -484,29 +664,46 @@ export class NimClient {
         primaryModel: res.primaryModel,
         role: this.role,
         attemptCount: res.attemptCount,
+        reasoningEnabled: res.reasoningEnabled,
+        reasoningBudget: res.reasoningBudget,
+        maxTokens: res.maxTokens,
       };
     }
 
+    const telemetry = this.extractUsageTelemetry(res.payload);
     const msg = res.payload.choices?.[0]?.message;
-    const rawContent = msg?.content || msg?.reasoning_content || '';
-    if (!rawContent) {
+    // Security & integrity rule: NEVER read or parse JSON from `reasoning_content`,
+    // and never expose private reasoning traces in diagnostics or outputs.
+    const visibleContent = stripThinkBlocks(typeof msg?.content === 'string' ? msg.content : '');
+    const hadReasoningOnly =
+      visibleContent.length === 0 &&
+      typeof msg?.reasoning_content === 'string' &&
+      msg.reasoning_content.trim().length > 0;
+
+    if (!visibleContent) {
       return {
         ok: false,
         data: null,
         providerLabel: 'deterministic-metadata-fallback',
         errorType: 'invalid_response',
         statusCategory: 'invalid_response',
-        errorMessage: 'NIM returned empty message content.',
+        errorMessage: hadReasoningOnly
+          ? 'NVIDIA NIM model spent its completion budget on internal reasoning before emitting structured JSON.'
+          : 'NVIDIA NIM returned empty message content.',
         httpStatus: res.httpStatus,
         latencyMs: res.latencyMs,
         modelUsed: res.modelUsed,
         primaryModel: res.primaryModel,
         role: this.role,
         attemptCount: res.attemptCount,
+        reasoningEnabled: res.reasoningEnabled,
+        reasoningBudget: res.reasoningBudget,
+        maxTokens: res.maxTokens,
+        ...telemetry,
       };
     }
 
-    const jsonStr = extractJsonObject(rawContent);
+    const jsonStr = extractJsonObject(visibleContent);
     if (!jsonStr) {
       return {
         ok: false,
@@ -514,13 +711,20 @@ export class NimClient {
         providerLabel: 'deterministic-metadata-fallback',
         errorType: 'invalid_response',
         statusCategory: 'invalid_response',
-        errorMessage: 'NIM output did not contain a valid JSON object.',
+        errorMessage:
+          telemetry.finishReason === 'length'
+            ? 'NVIDIA NIM response truncated before closing structured JSON.'
+            : 'NVIDIA NIM output did not contain a valid JSON object.',
         httpStatus: res.httpStatus,
         latencyMs: res.latencyMs,
         modelUsed: res.modelUsed,
         primaryModel: res.primaryModel,
         role: this.role,
         attemptCount: res.attemptCount,
+        reasoningEnabled: res.reasoningEnabled,
+        reasoningBudget: res.reasoningBudget,
+        maxTokens: res.maxTokens,
+        ...telemetry,
       };
     }
 
@@ -538,6 +742,10 @@ export class NimClient {
         role: this.role,
         attemptCount: res.attemptCount,
         fallbackModelUsed: res.fallbackModelUsed,
+        reasoningEnabled: res.reasoningEnabled,
+        reasoningBudget: res.reasoningBudget,
+        maxTokens: res.maxTokens,
+        ...telemetry,
       };
     } catch {
       return {
@@ -546,13 +754,20 @@ export class NimClient {
         providerLabel: 'deterministic-metadata-fallback',
         errorType: 'invalid_response',
         statusCategory: 'invalid_response',
-        errorMessage: 'NIM JSON output could not be parsed.',
+        errorMessage:
+          telemetry.finishReason === 'length'
+            ? 'NVIDIA NIM structured JSON was truncated at the token limit.'
+            : 'NVIDIA NIM JSON output could not be parsed.',
         httpStatus: res.httpStatus,
         latencyMs: res.latencyMs,
         modelUsed: res.modelUsed,
         primaryModel: res.primaryModel,
         role: this.role,
         attemptCount: res.attemptCount,
+        reasoningEnabled: res.reasoningEnabled,
+        reasoningBudget: res.reasoningBudget,
+        maxTokens: res.maxTokens,
+        ...telemetry,
       };
     }
   }
@@ -594,14 +809,19 @@ export class NimClient {
     let lastPrimaryModel = this.modelName;
     let lastModelUsed: string | undefined;
     let lastFallbackUsed = false;
+    let promptTokensSum = 0;
+    let completionTokensSum = 0;
+    let reasoningTokensSum = 0;
+    let totalTokensSum = 0;
+    let hasUsage = false;
 
     for (let round = 0; round <= maxRounds; round += 1) {
       const includeTools = round < maxRounds && tools.length > 0;
       const body: Record<string, unknown> = {
         model: this.config.model,
         messages,
-        temperature: options.temperature ?? this.config.temperature,
-        max_tokens: options.maxTokens ?? this.config.maxTokens,
+        temperature: options.temperature ?? this.profile.temperature,
+        max_tokens: options.maxTokens ?? this.profile.maxTokens,
         stream: false,
       };
       if (includeTools) {
@@ -609,7 +829,7 @@ export class NimClient {
         body.tool_choice = 'auto';
       }
 
-      const res = await this.postCompletion(body, budget, options.timeoutMs ?? this.config.timeoutMs);
+      const res = await this.postCompletion(body, budget, options.timeoutMs ?? this.profile.timeoutMs);
       totalLatencyMs += res.latencyMs;
       totalAttempts += res.attemptCount;
       if (res.primaryModel) lastPrimaryModel = res.primaryModel;
@@ -630,9 +850,20 @@ export class NimClient {
           primaryModel: lastPrimaryModel,
           role: this.role,
           attemptCount: totalAttempts,
+          reasoningEnabled: res.reasoningEnabled,
+          reasoningBudget: res.reasoningBudget,
+          maxTokens: res.maxTokens,
         };
       }
       lastFallbackUsed = lastFallbackUsed || res.fallbackModelUsed;
+      const telemetry = this.extractUsageTelemetry(res.payload);
+      if (telemetry.totalTokens !== undefined) {
+        hasUsage = true;
+        promptTokensSum += telemetry.promptTokens || 0;
+        completionTokensSum += telemetry.completionTokens || 0;
+        reasoningTokensSum += telemetry.reasoningTokens || 0;
+        totalTokensSum += telemetry.totalTokens || 0;
+      }
 
       const msg = res.payload.choices?.[0]?.message;
       const toolCalls = msg?.tool_calls;
@@ -640,7 +871,7 @@ export class NimClient {
       if (includeTools && toolCalls && toolCalls.length > 0) {
         messages.push({
           role: 'assistant',
-          content: msg?.content || '',
+          content: stripThinkBlocks(typeof msg?.content === 'string' ? msg.content : ''),
           tool_calls: toolCalls,
         });
 
@@ -669,8 +900,12 @@ export class NimClient {
         continue;
       }
 
-      const finalText = msg?.content || msg?.reasoning_content || '';
-      const jsonStr = extractJsonObject(finalText);
+      const visibleFinalText = stripThinkBlocks(typeof msg?.content === 'string' ? msg.content : '');
+      const hadReasoningOnly =
+        visibleFinalText.length === 0 &&
+        typeof msg?.reasoning_content === 'string' &&
+        msg.reasoning_content.trim().length > 0;
+      const jsonStr = extractJsonObject(visibleFinalText);
       if (!jsonStr) {
         return {
           ok: false,
@@ -678,7 +913,11 @@ export class NimClient {
           providerLabel: 'deterministic-metadata-fallback',
           errorType: 'invalid_response',
           statusCategory: 'invalid_response',
-          errorMessage: 'NIM tool-agent final reply did not contain valid JSON.',
+          errorMessage: hadReasoningOnly
+            ? 'NIM tool-agent spent its output budget in internal reasoning before returning final JSON.'
+            : telemetry.finishReason === 'length'
+              ? 'NIM tool-agent response truncated before completing final JSON.'
+              : 'NIM tool-agent final reply did not contain valid JSON.',
           httpStatus: res.httpStatus,
           latencyMs: totalLatencyMs,
           toolsInvoked,
@@ -686,6 +925,18 @@ export class NimClient {
           primaryModel: lastPrimaryModel,
           role: this.role,
           attemptCount: totalAttempts,
+          reasoningEnabled: res.reasoningEnabled,
+          reasoningBudget: res.reasoningBudget,
+          maxTokens: res.maxTokens,
+          finishReason: telemetry.finishReason,
+          ...(hasUsage
+            ? {
+                promptTokens: promptTokensSum,
+                completionTokens: completionTokensSum,
+                reasoningTokens: reasoningTokensSum || undefined,
+                totalTokens: totalTokensSum,
+              }
+            : {}),
         };
       }
 
@@ -704,6 +955,18 @@ export class NimClient {
           role: this.role,
           attemptCount: totalAttempts,
           fallbackModelUsed: lastFallbackUsed,
+          reasoningEnabled: res.reasoningEnabled,
+          reasoningBudget: res.reasoningBudget,
+          maxTokens: res.maxTokens,
+          finishReason: telemetry.finishReason,
+          ...(hasUsage
+            ? {
+                promptTokens: promptTokensSum,
+                completionTokens: completionTokensSum,
+                reasoningTokens: reasoningTokensSum || undefined,
+                totalTokens: totalTokensSum,
+              }
+            : {}),
         };
       } catch {
         return {
@@ -720,6 +983,18 @@ export class NimClient {
           primaryModel: lastPrimaryModel,
           role: this.role,
           attemptCount: totalAttempts,
+          reasoningEnabled: res.reasoningEnabled,
+          reasoningBudget: res.reasoningBudget,
+          maxTokens: res.maxTokens,
+          finishReason: telemetry.finishReason,
+          ...(hasUsage
+            ? {
+                promptTokens: promptTokensSum,
+                completionTokens: completionTokensSum,
+                reasoningTokens: reasoningTokensSum || undefined,
+                totalTokens: totalTokensSum,
+              }
+            : {}),
         };
       }
     }

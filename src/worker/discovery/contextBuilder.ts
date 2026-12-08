@@ -72,9 +72,9 @@ export async function loadWorkspaceDiscoveryContext(
       if (suspended.has(row.dimension.toLowerCase())) {
         continue;
       }
-      if (row.weight >= 0) {
+      if (row.weight > 0) {
         positiveSignals.push(row);
-      } else {
+      } else if (row.weight < 0) {
         negativeSignals.push(row);
       }
     }
@@ -778,11 +778,44 @@ export function deterministicInterpretPrompt(
     fallbackCore ||
     query.slice(0, 60);
 
-  const searchQueries = [...new Set([
+  const synonymAngles: string[] = [];
+  for (const group of CONCEPT_SYNONYM_GROUPS) {
+    if (group.some((phrase) => lower.includes(phrase))) {
+      const alt = group.find((phrase) => !lower.includes(phrase) && phrase.split(/\s+/).length <= 3);
+      if (alt) {
+        synonymAngles.push([alt, genrePhrase || catPhrase].filter(Boolean).join(' ').trim());
+      }
+    }
+    if (synonymAngles.length >= 2) break;
+  }
+
+  const moodGenreQuery = [moodPhrase, genrePhrase, catPhrase].filter(Boolean).join(' ').trim();
+  const obscurityTag = obscurityTarget === 'obscure_deep_cut' ? 'indie cult' : '';
+  const keywordCatQuery = [strongKeywords.slice(0, 3).join(' '), catPhrase || genrePhrase || 'film series', obscurityTag]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+
+  const rawQueries = [
     baseQuery,
+    ...synonymAngles,
+    keywordCatQuery,
+    moodGenreQuery,
     fallbackCore,
-    [strongKeywords.slice(0, 3).join(' '), genrePhrase, catPhrase || 'film series'].filter(Boolean).join(' ').trim(),
-  ])].filter((q) => q.length > 0);
+  ]
+    .map((q) => q.replace(/\s+/g, ' ').trim())
+    .filter((q) => q.length >= 3);
+
+  const searchQueries: string[] = [];
+  const seenQueryKeys = new Set<string>();
+  for (const q of rawQueries) {
+    const norm = q.toLowerCase();
+    if (!seenQueryKeys.has(norm)) {
+      seenQueryKeys.add(norm);
+      searchQueries.push(q);
+    }
+    if (searchQueries.length >= 5) break;
+  }
 
   return {
     moods: [...new Set(moodTokens)],
@@ -834,6 +867,65 @@ const BROAD_GENRE_TOKENS = new Set([
   'western', 'police', 'detective',
 ]);
 
+const CONCEPT_SYNONYM_GROUPS: string[][] = [
+  ['time loop', 'time-loop', 'reliving the same day', 'repeating the same day', 'trapped in a day', 'looping day', 'temporal loop', 'groundhog day'],
+  ['amnesia', 'memory loss', 'lost memory', 'lost memories', 'wiped memory', 'severed memories', 'identity crisis', 'forgotten past'],
+  ['corporate dystopia', 'alienated workplace', 'severed workers', 'soulless corporation', 'bureaucratic dystopia', 'workplace surveillance', 'office dystopia'],
+  ['grief', 'mourning', 'bereavement', 'loss of a child', 'coping with death', 'grieving parents', 'dealing with loss', 'widowed'],
+  ['unreliable narrator', 'fractured memory', 'deceptive narration', 'subjective reality', 'hallucinated perspective', 'questionable reality'],
+  ['isolated outpost', 'remote station', 'snowbound', 'antarctic research', 'deep space station', 'cutoff settlement', 'cabin fever', 'trapped in isolation'],
+  ['small town secrets', 'small-town secrets', 'hidden conspiracy', 'occult folklore', 'quiet town mystery', 'folk horror', 'rural cult'],
+  ['slow burn paranoia', 'slow-burn paranoia', 'surveillance dread', 'creeping paranoia', 'conspiracy thriller', 'psychological dread'],
+  ['found family', 'ragtag crew', 'misfit crew', 'unlikely allies', 'makeshift family', 'band of misfits'],
+  ['reluctant partners', 'odd couple', 'buddy cops', 'mismatched detectives', 'bickering partners'],
+  ['nonlinear narrative', 'nonlinear timeline', 'fragmented timeline', 'reverse chronology', 'anthology', 'anthological'],
+  ['whodunit', 'murder mystery', 'closed circle mystery', 'locked room', 'sleuth', 'amateur detective', 'forensic investigation'],
+  ['heist', 'caper', 'elaborate robbery', 'con artist', 'confidence game', 'high stakes theft'],
+  ['coming of age', 'coming-of-age', 'adolescent awakening', 'growing up', 'teenage transition', 'rite of passage'],
+  ['first contact', 'alien arrival', 'extraterrestrial encounter', 'deciphering alien', 'unknown signal'],
+  ['cat and mouse', 'cat-and-mouse', 'obsessive pursuit', 'hunting a killer', 'dueling intellects', 'mutual obsession'],
+  ['revenge', 'vengeance', 'avenging', 'blood feud', 'retribution', 'settle a score'],
+  ['ethical dilemma', 'moral ambiguity', 'morally grey', 'corrupting power', 'descent into criminality'],
+  ['satire', 'satirical', 'biting satire', 'deadpan comedy', 'dark humor', 'black comedy', 'absurdist humor'],
+  ['melancholic', 'wistful', 'bittersweet', 'poignant', 'bleak', 'somber', 'elegiac'],
+  ['eerie', 'unsettling', 'uncanny', 'claustrophobic', 'foreboding', 'ominous', 'atmospheric dread'],
+  ['warm', 'heartwarming', 'gentle', 'comforting', 'cozy', 'tender', 'sincere'],
+  ['strong female character', 'capable female character', 'female protagonist', 'female hero', 'capable women', 'resourceful woman', 'formidable heroine'],
+  ['serialized overarching plot', 'serialized arc', 'overarching mystery', 'multi-season arc', 'long-form serialization'],
+];
+
+const GENRE_SYNONYM_GROUPS: Array<{genre: string; synonyms: string[]}> = [
+  {genre: 'sci-fi', synonyms: ['sci-fi', 'science fiction', 'cyberpunk', 'space opera']},
+  {genre: 'comedy', synonyms: ['comedy', 'comedic', 'sitcom', 'mockumentary', 'satirical', 'satire', 'humorous']},
+  {genre: 'thriller', synonyms: ['thriller', 'suspense', 'espionage', 'spy']},
+  {genre: 'documentary', synonyms: ['documentary', 'docuseries', 'non-fiction film']},
+  {genre: 'romance', synonyms: ['romance', 'romantic']},
+  {genre: 'animation', synonyms: ['animation', 'animated', 'stop-motion', 'cartoon', 'anime']},
+  {genre: 'horror', synonyms: ['horror', 'scary', 'gothic', 'haunted', 'slasher', 'folk horror']},
+  {genre: 'mystery', synonyms: ['mystery', 'whodunit', 'detective', 'sleuth']},
+];
+
+function findConceptSynonyms(cleanPhrase: string): string[] {
+  const synonyms = new Set<string>();
+  for (const group of CONCEPT_SYNONYM_GROUPS) {
+    const matchesGroup = group.some((entry) => {
+      if (entry === cleanPhrase) return true;
+      if (cleanPhrase.includes(' ') && (entry.includes(cleanPhrase) || cleanPhrase.includes(entry))) {
+        return true;
+      }
+      return false;
+    });
+    if (matchesGroup) {
+      for (const entry of group) {
+        if (entry !== cleanPhrase) {
+          synonyms.add(entry);
+        }
+      }
+    }
+  }
+  return Array.from(synonyms);
+}
+
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -850,14 +942,9 @@ function buildAnchorTokenSet(anchorTitles: string[]): Set<string> {
   return tokens;
 }
 
-function phraseMatchesText(phrase: string, textBlob: string, anchorTokens: Set<string>): 'exact' | 'concept' | 'none' {
-  const clean = phrase.trim().toLowerCase();
-  if (clean.length < 3) return 'none';
-
-  // Exact multi-word or hyphenated phrase match (with word boundaries)
+function directPhraseMatch(clean: string, textBlob: string, anchorTokens: Set<string>): 'exact' | 'concept' | 'none' {
   const boundaryRe = new RegExp(`\\b${escapeRegExp(clean).replace(/\s+/g, '[\\s-]+')}\\b`, 'i');
   if (boundaryRe.test(textBlob)) {
-    // Reject single generic tokens or anchor title words when passed as standalone terms
     if (!clean.includes(' ') && !clean.includes('-')) {
       if (anchorTokens.has(clean) || GENERIC_WEAK_TOKENS.has(clean)) {
         return 'none';
@@ -866,7 +953,6 @@ function phraseMatchesText(phrase: string, textBlob: string, anchorTokens: Set<s
     return 'exact';
   }
 
-  // Multi-word phrase: require at least 2 meaningful domain tokens to co-occur in the text
   const subTokens = clean
     .split(/[^a-z0-9]+/)
     .filter((w) => w.length >= 4 && !GENERIC_WEAK_TOKENS.has(w) && !anchorTokens.has(w));
@@ -880,6 +966,29 @@ function phraseMatchesText(phrase: string, textBlob: string, anchorTokens: Set<s
     const threshold = subTokens.length === 2 ? 2 : Math.max(2, Math.ceil(subTokens.length * 0.6));
     if (matched >= threshold) {
       return 'concept';
+    }
+  }
+
+  return 'none';
+}
+
+function phraseMatchesText(phrase: string, textBlob: string, anchorTokens: Set<string>): 'exact' | 'concept' | 'none' {
+  const clean = phrase.trim().toLowerCase();
+  if (clean.length < 3) return 'none';
+
+  const direct = directPhraseMatch(clean, textBlob, anchorTokens);
+  if (direct !== 'none') {
+    return direct;
+  }
+
+  // Conceptual paraphrase matching: recognize genuine domain synonyms in retrieved text
+  // without broadening weak single generic words or anchor-title words.
+  if (!anchorTokens.has(clean) && !GENERIC_WEAK_TOKENS.has(clean)) {
+    const synonyms = findConceptSynonyms(clean);
+    for (const syn of synonyms) {
+      if (directPhraseMatch(syn, textBlob, anchorTokens) !== 'none') {
+        return 'concept';
+      }
     }
   }
 
@@ -921,18 +1030,39 @@ function scoreConceptPool(
   return {score: Math.min(options.maxScore, total), hits, matchedTerms};
 }
 
+function sentenceMatchesTerm(sentenceLower: string, termLower: string): boolean {
+  const boundaryRe = new RegExp(`\\b${escapeRegExp(termLower).replace(/\s+/g, '[\\s-]+')}\\b`, 'i');
+  if (boundaryRe.test(sentenceLower)) {
+    return true;
+  }
+  const words = termLower.split(/[^a-z0-9]+/).filter((word) => word.length >= 4 && !GENERIC_WEAK_TOKENS.has(word));
+  return words.length >= 2 && words.filter((word) => sentenceLower.includes(word)).length >= 2;
+}
+
 function extractEvidenceExcerpt(text: string, term: string): string | null {
   const clean = term.trim();
   if (!clean) return null;
   const normalized = clean.toLowerCase();
-  const words = normalized.split(/[^a-z0-9]+/).filter((word) => word.length >= 4);
   const sentences = text.split(/(?<=[.!?])\s+/);
-  const sentence = sentences.find((part) => {
-    const lower = part.toLowerCase();
-    return lower.includes(normalized) || (words.length >= 2 && words.filter((word) => lower.includes(word)).length >= 2);
-  });
-  if (sentence) return sentence.trim().slice(0, 180);
-  return text.toLowerCase().includes(normalized) ? text.trim().slice(0, 180) : null;
+
+  const directSentence = sentences.find((part) => sentenceMatchesTerm(part.toLowerCase(), normalized));
+  if (directSentence) return directSentence.trim().slice(0, 180);
+
+  const synonyms = findConceptSynonyms(normalized);
+  for (const syn of synonyms) {
+    const synSentence = sentences.find((part) => sentenceMatchesTerm(part.toLowerCase(), syn));
+    if (synSentence) return synSentence.trim().slice(0, 180);
+  }
+
+  if (text.toLowerCase().includes(normalized)) {
+    return text.trim().slice(0, 180);
+  }
+  for (const syn of synonyms) {
+    if (new RegExp(`\\b${escapeRegExp(syn).replace(/\s+/g, '[\\s-]+')}\\b`, 'i').test(text)) {
+      return text.trim().slice(0, 180);
+    }
+  }
+  return null;
 }
 
 function genreMatchesText(genre: string, textBlob: string): boolean {
@@ -942,7 +1072,7 @@ function genreMatchesText(genre: string, textBlob: string): boolean {
     return /\b(?:sci[-\s]?fi|science[\s-]+fiction)\b/i.test(textBlob);
   }
   if (clean === 'comedy') {
-    return /\b(?:comedy|comedic|sitcom|mockumentary|satiric(?:al)?|humorous)\b/i.test(textBlob);
+    return /\b(?:comedy|comedic|sitcom|mockumentary|satiric(?:al)?|satire|humorous)\b/i.test(textBlob);
   }
   if (clean === 'thriller') {
     return /\b(?:thriller|suspense|espionage|spy)\b/i.test(textBlob);
@@ -959,6 +1089,89 @@ function genreMatchesText(genre: string, textBlob: string): boolean {
   return new RegExp(`\\b${escapeRegExp(clean)}\\b`, 'i').test(textBlob);
 }
 
+function candidateMatchesTasteSignal(
+  sig: {dimension: string; value: string; weight: number},
+  candidate: RawCandidate,
+  descLower: string,
+  themeBlob: string,
+  moodBlob: string,
+  creatorLower: string,
+  fullBlob: string,
+): boolean {
+  const dim = sig.dimension.toLowerCase();
+  const val = sig.value.trim().toLowerCase();
+  if (!val) return false;
+  const wordRe = new RegExp(`\\b${escapeRegExp(val).replace(/\s+/g, '[\\s-]+')}\\b`, 'i');
+
+  switch (dim) {
+    case 'genre':
+      return (
+        candidate.genres.some((g) => g.toLowerCase() === val || wordRe.test(g.toLowerCase())) ||
+        genreMatchesText(val, descLower)
+      );
+    case 'mood':
+      return (
+        candidate.moods.some((m) => m.toLowerCase() === val || wordRe.test(m.toLowerCase())) ||
+        wordRe.test(moodBlob) ||
+        wordRe.test(descLower) ||
+        phraseMatchesText(val, descLower, new Set()) !== 'none'
+      );
+    case 'theme':
+      return (
+        candidate.themes.some((t) => t.toLowerCase() === val || wordRe.test(t.toLowerCase())) ||
+        wordRe.test(themeBlob) ||
+        phraseMatchesText(val, descLower, new Set()) !== 'none'
+      );
+    case 'creator':
+      return Boolean(creatorLower && (creatorLower === val || wordRe.test(creatorLower)));
+    case 'language':
+      return Boolean(
+        candidate.language &&
+          (fieldContainsLanguage(candidate, val) || wordRe.test(candidate.language.toLowerCase())),
+      );
+    case 'era': {
+      if (candidate.year == null) return false;
+      const decadeMatch = val.match(/^(\d{4})s$/);
+      if (decadeMatch) {
+        const start = Number(decadeMatch[1]);
+        return candidate.year >= start && candidate.year <= start + 9;
+      }
+      const exactYear = Number(val);
+      if (Number.isInteger(exactYear) && exactYear >= 1880 && exactYear <= 2040) {
+        return candidate.year === exactYear;
+      }
+      return false;
+    }
+    case 'style': {
+      const catText = candidate.categoryHint.replace(/_/g, ' ').toLowerCase();
+      return (
+        catText === val ||
+        wordRe.test(catText) ||
+        (candidate.format ? wordRe.test(candidate.format.replace(/_/g, ' ')) : false) ||
+        candidate.genres.some((g) => wordRe.test(g.toLowerCase())) ||
+        candidate.themes.some((t) => wordRe.test(t.toLowerCase()))
+      );
+    }
+    case 'runtime': {
+      if (candidate.runtimeMinutes == null) return false;
+      if (/\b(?:short|under\s*30)\b/.test(val)) return candidate.runtimeMinutes < 30;
+      if (/\bunder\s*90\b/.test(val)) return candidate.runtimeMinutes < 90;
+      if (/\bunder\s*120\b/.test(val)) return candidate.runtimeMinutes < 120;
+      if (/\b(?:feature|long|120)\b/.test(val)) return candidate.runtimeMinutes >= 120;
+      return false;
+    }
+    case 'obscurity': {
+      if (!candidate.popularityHint || candidate.popularityHint === 'unknown') return false;
+      if (val.includes('obscure') || val.includes('deep')) return candidate.popularityHint === 'obscure_deep_cut';
+      if (val.includes('cult') || val.includes('indie')) return candidate.popularityHint === 'cult_indie';
+      if (val.includes('mainstream')) return candidate.popularityHint === 'mainstream';
+      return false;
+    }
+    default:
+      return wordRe.test(fullBlob);
+  }
+}
+
 function evidenceDetail(
   dimension: MatchEvidenceDetail['dimension'],
   terms: string[],
@@ -972,23 +1185,24 @@ function evidenceDetail(
   for (const term of terms) {
     const clean = term.trim().toLowerCase();
     for (const field of fields) {
-      if (dimension === 'genre' && (clean === 'sci-fi' || clean === 'science fiction')) {
-        const altTerm = /\bsci[-\s]?fi\b/i.test(field.text)
-          ? 'sci-fi'
-          : /\bscience[\s-]+fiction\b/i.test(field.text)
-            ? 'science fiction'
-            : null;
-        if (altTerm) {
-          const excerpt = extractEvidenceExcerpt(field.text, altTerm);
-          if (excerpt) {
-            return {
-              dimension,
-              source: field.source,
-              field: field.field,
-              excerpt,
-              provider: provenance?.source || 'Retrieved catalog metadata',
-              sourceUrl: provenance?.url || '',
-            };
+      if (dimension === 'genre') {
+        const group = GENRE_SYNONYM_GROUPS.find((entry) => entry.genre === clean || entry.synonyms.includes(clean));
+        if (group) {
+          const matchedSyn = group.synonyms.find((syn) =>
+            new RegExp(`\\b${escapeRegExp(syn).replace(/\s+/g, '[\\s-]+')}\\b`, 'i').test(field.text),
+          );
+          if (matchedSyn) {
+            const excerpt = extractEvidenceExcerpt(field.text, matchedSyn);
+            if (excerpt) {
+              return {
+                dimension,
+                source: field.source,
+                field: field.field,
+                excerpt,
+                provider: provenance?.source || 'Retrieved catalog metadata',
+                sourceUrl: provenance?.url || '',
+              };
+            }
           }
         }
       }
@@ -1132,15 +1346,18 @@ export function computeEvidenceScore(
   }
 
   // 6. User Preferences (-15..+10) — excluded from semantic evidenceDimensions!
+  // Zero-weight signals contribute nothing; dimension-aware matching prevents creator/era/language false hits.
   let userPreferences = 0;
   for (const sig of ctx.positiveSignals) {
-    if (fullBlob.includes(sig.value.toLowerCase())) {
-      userPreferences += Math.min(4, Math.max(1, sig.weight));
+    if (sig.weight <= 0) continue;
+    if (candidateMatchesTasteSignal(sig, c, descLower, themeBlob, moodBlob, creatorLower, fullBlob)) {
+      userPreferences += Math.min(4.5, sig.weight * 0.9);
     }
   }
   for (const sig of ctx.negativeSignals) {
-    if (fullBlob.includes(sig.value.toLowerCase())) {
-      userPreferences -= 6;
+    if (sig.weight >= 0) continue;
+    if (candidateMatchesTasteSignal(sig, c, descLower, themeBlob, moodBlob, creatorLower, fullBlob)) {
+      userPreferences += Math.max(-7.5, sig.weight * 1.5);
     }
   }
   if (modeBoost === 'serendipity' && ctx.watchedItemKeys.has(c.normalizedKey)) {

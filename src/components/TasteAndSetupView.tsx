@@ -141,7 +141,13 @@ export function TasteAndSetupView({
                   <div className="min-w-0">
                     <span className="capitalize text-[#9C9890]">{sig.dimension}: </span>
                     <span className="font-medium text-[#F3F1EC]">{sig.value}</span>
-                    <span className="ml-2 text-[11px] text-[#6B6860]">({sig.source})</span>
+                    <span className="ml-2 text-[11px] text-[#6B6860]">
+                      (
+                      {sig.source === 'learned' && sig.supportingItemsCount
+                        ? `learned from ${sig.supportingItemsCount} ${sig.supportingItemsCount === 1 ? 'item' : 'items'}`
+                        : sig.source}
+                      )
+                    </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <button

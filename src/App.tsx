@@ -651,16 +651,30 @@ export default function App() {
                       <p className="text-sm text-[#F3F1EC]">
                         {discoveryResponse.mediaConstraintConflict
                           ? 'No search was run because the category constraints conflict.'
-                          : 'No candidates matched your active filters.'}
+                          : 'No verified recommendations qualified for this request.'}
                       </p>
                       <p className="text-xs text-[#9C9890]">
                         {discoveryResponse.mediaConstraintConflict
                           ? 'Resolve the category conflict above, then submit the request again.'
-                          : 'Try loosening runtime, country, or exclusion constraints—or run Deep Research to search more broadly.'}
+                          : discoveryResponse.fallbackReason ||
+                            discoveryResponse.editorialNote ||
+                            'Try loosening runtime, country, or exclusion constraints—or run Deep Research to search more broadly.'}
                       </p>
                     </div>
                   ) : (
                     <div className="space-y-6">
+                      {discoveryResultGroups.verified.length === 0 && discoveryResultGroups.discoveryLeads.length > 0 && (
+                        <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-4 text-xs text-amber-100 space-y-1">
+                          <p className="font-medium text-amber-200">
+                            0 candidates passed full multi-source and constraint verification.
+                          </p>
+                          <p className="text-amber-100/80">
+                            {discoveryResponse.fallbackReason ||
+                              discoveryResponse.editorialNote ||
+                              'Unverified leads are preserved below so you can inspect promising matches separately without counting them as verified picks.'}
+                          </p>
+                        </div>
+                      )}
                       {discoveryResultGroups.verified.length > 0 && (
                         <section className="space-y-3">
                           <h3 className="font-display text-lg text-[#F3F1EC]">

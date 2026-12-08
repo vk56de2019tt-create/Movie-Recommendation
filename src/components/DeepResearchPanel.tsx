@@ -331,6 +331,19 @@ export function DeepResearchPanel({
 
           {verificationComplete ? (
             <div className="space-y-6">
+              {resultGroups.verified.length === 0 && (
+                <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-4 text-xs text-amber-100 space-y-1">
+                  <p className="font-medium text-amber-200">
+                    No candidates met full multi-source and constraint verification.
+                  </p>
+                  <p className="text-amber-100/80">
+                    {session.finalSynthesis?.fallbackReason ||
+                      (resultGroups.discoveryLeads.length > 0
+                        ? 'Promising unverified discovery leads are preserved separately below and are not counted as verified recommendations.'
+                        : 'Try loosening constraints or broadening the query.')}
+                  </p>
+                </div>
+              )}
               {resultGroups.verified.length > 0 && (
                 <section className="space-y-3">
                   <h4 className="font-display text-lg text-[#F3F1EC]">

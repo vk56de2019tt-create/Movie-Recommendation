@@ -137,3 +137,36 @@ export function mergeRawCandidates(list: RawCandidate[]): RawCandidate[] {
   }
   return Array.from(map.values());
 }
+
+/**
+ * Interleaves candidate lists round-robin across independent providers so no single
+ * catalog dominates early ranking slices, merges duplicates via `mergeRawCandidates`,
+ * and gently promotes multi-source corroborated candidates while preserving diversity.
+ */
+export function interleaveCandidatesBySource(groups: RawCandidate[][]): RawCandidate[] {
+  const nonEmpty = groups.filter((group) => group.length > 0);
+  if (nonEmpty.length === 0) {
+    return [];
+  }
+  const interleaved: RawCandidate[] = [];
+  const maxLen = Math.max(...nonEmpty.map((g) => g.length));
+  for (let i = 0; i < maxLen; i += 1) {
+    for (const group of nonEmpty) {
+      if (i < group.length) {
+        interleaved.push(group[i]);
+      }
+    }
+  }
+  const merged = mergeRawCandidates(interleaved);
+  // Stable promotion: corroborated multi-source candidates surface ahead of single-source
+  // records, while relative round-robin source diversity order is preserved within tiers.
+  return merged
+    .map((candidate, index) => ({candidate, index, sourceCount: candidate.sources.length}))
+    .sort((a, b) => {
+      const aTier = a.sourceCount >= 2 ? 0 : 1;
+      const bTier = b.sourceCount >= 2 ? 0 : 1;
+      if (aTier !== bTier) return aTier - bTier;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.candidate);
+}

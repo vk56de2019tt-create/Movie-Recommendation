@@ -12,21 +12,49 @@ function makeEnv(overrides: Partial<WorkerEnv> = {}): Partial<WorkerEnv> {
   };
 }
 
-test('NimClient routes roles, tracks attemptCount, and sends enable_thinking=false only on reasoning models', async () => {
+test('NimClient routes roles, configures role-specific reasoning budgets, and tracks token telemetry', async () => {
   const originalFetch = globalThis.fetch;
-  const requests: Array<{model?: string; chat_template_kwargs?: unknown}> = [];
+  const requests: Array<{
+    model?: string;
+    chat_template_kwargs?: unknown;
+    reasoning_budget?: number;
+    max_tokens?: number;
+  }> = [];
   let callIndex = 0;
 
   globalThis.fetch = (async (_url, init) => {
     callIndex += 1;
-    const body = JSON.parse(String(init?.body || '{}')) as {model?: string; chat_template_kwargs?: unknown};
-    requests.push({model: body.model, chat_template_kwargs: body.chat_template_kwargs});
+    const body = JSON.parse(String(init?.body || '{}')) as {
+      model?: string;
+      chat_template_kwargs?: unknown;
+      reasoning_budget?: number;
+      max_tokens?: number;
+    };
+    requests.push({
+      model: body.model,
+      chat_template_kwargs: body.chat_template_kwargs,
+      reasoning_budget: body.reasoning_budget,
+      max_tokens: body.max_tokens,
+    });
     if (callIndex === 1) {
-      // First model fails with 429 so secondary reasoning model handles the request
+      // First model fails with 429 so secondary non-thinking model handles the request
       return new Response(JSON.stringify({error: {message: 'rate limit'}}), {status: 429});
     }
     return new Response(
-      JSON.stringify({choices: [{message: {role: 'assistant', content: JSON.stringify({picks: [{index: 0}]})}}]}),
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {role: 'assistant', content: JSON.stringify({picks: [{index: 0}]})},
+          },
+        ],
+        usage: {
+          prompt_tokens: 120,
+          completion_tokens: 45,
+          total_tokens: 165,
+          completion_tokens_details: {reasoning_tokens: 12},
+        },
+      }),
       {status: 200, headers: {'Content-Type': 'application/json'}},
     );
   }) as typeof fetch;
@@ -48,9 +76,16 @@ test('NimClient routes roles, tracks attemptCount, and sends enable_thinking=fal
     assert.equal(res.modelUsed, 'nvidia/nemotron-3.5-lightning-30b-a3b');
     assert.equal(res.fallbackModelUsed, true);
     assert.equal(res.attemptCount, 2);
+    assert.equal(res.finishReason, 'stop');
+    assert.equal(res.promptTokens, 120);
+    assert.equal(res.completionTokens, 45);
+    assert.equal(res.reasoningTokens, 12);
+    assert.equal(res.totalTokens, 165);
 
     assert.equal(requests[0].model, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
-    assert.deepEqual(requests[0].chat_template_kwargs, {enable_thinking: false});
+    assert.deepEqual(requests[0].chat_template_kwargs, {enable_thinking: true});
+    assert.equal(typeof requests[0].reasoning_budget, 'number');
+    assert.ok((requests[0].max_tokens || 0) > (requests[0].reasoning_budget || 0));
     assert.equal(requests[1].model, 'nvidia/nemotron-3.5-lightning-30b-a3b');
     assert.equal(requests[1].chat_template_kwargs, undefined);
   } finally {
@@ -294,5 +329,140 @@ test('NimClient routes deep_research to nemotron 3 ultra while retaining default
   const verification = client.forRole('verification');
   assert.equal(verification.modelName, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
 });
+
+test('NimClient strips <think> blocks, rejects reasoning-only/truncated outputs safely, and disables thinking on verification', async () => {
+  const originalFetch = globalThis.fetch;
+  let scenario: 'think_wrapped' | 'reasoning_only' | 'truncated_json' | 'verification' = 'think_wrapped';
+  const bodies: Array<{chat_template_kwargs?: unknown; reasoning_budget?: number; max_tokens?: number}> = [];
+
+  globalThis.fetch = (async (_url, init) => {
+    const req = JSON.parse(String(init?.body || '{}')) as {
+      chat_template_kwargs?: unknown;
+      reasoning_budget?: number;
+      max_tokens?: number;
+    };
+    bodies.push(req);
+
+    if (scenario === 'think_wrapped') {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: '<think>secret internal thoughts {"bad":1}</think>\n```json\n{"picks":[{"index":2}]}\n```',
+                reasoning_content: 'CONFIDENTIAL_TRACE_SHOULD_NEVER_SURFACE',
+              },
+            },
+          ],
+          usage: {prompt_tokens: 50, completion_tokens: 30, total_tokens: 80},
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+
+    if (scenario === 'reasoning_only') {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'length',
+              message: {
+                content: '',
+                reasoning_content: 'SECRET_CHAIN_OF_THOUGHT {"picks":[{"index":0}]}',
+              },
+            },
+          ],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 1536,
+            total_tokens: 1636,
+            completion_tokens_details: {reasoning_tokens: 1536},
+          },
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+
+    if (scenario === 'truncated_json') {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'length',
+              message: {
+                content: '{"picks":[{"index":0,"premiseSimila',
+              },
+            },
+          ],
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [{finish_reason: 'stop', message: {content: '{"verified":true}'}}],
+      }),
+      {status: 200, headers: {'Content-Type': 'application/json'}},
+    );
+  }) as typeof fetch;
+
+  try {
+    const client = new NimClient(makeEnv());
+
+    // 1. Valid JSON preceded by <think>...</think>
+    scenario = 'think_wrapped';
+    const thinkRes = await client.forRole('analysis').completeJson<{picks: Array<{index: number}>}>(
+      'sys',
+      'usr',
+      new RequestBudget(10, 4),
+    );
+    assert.equal(thinkRes.ok, true);
+    assert.deepEqual(thinkRes.data, {picks: [{index: 2}]});
+    assert.equal(thinkRes.reasoningEnabled, true);
+    assert.equal(thinkRes.finishReason, 'stop');
+
+    // 2. Reasoning-only exhaustion must NEVER extract JSON from reasoning_content or leak it in errorMessage
+    scenario = 'reasoning_only';
+    const reasonOnlyRes = await client.forRole('analysis').completeJson(
+      'sys',
+      'usr',
+      new RequestBudget(10, 4),
+    );
+    assert.equal(reasonOnlyRes.ok, false);
+    assert.equal(reasonOnlyRes.errorType, 'invalid_response');
+    assert.equal(reasonOnlyRes.finishReason, 'length');
+    assert.equal(reasonOnlyRes.reasoningTokens, 1536);
+    assert.equal((reasonOnlyRes.errorMessage || '').includes('SECRET_CHAIN_OF_THOUGHT'), false);
+
+    // 3. Truncated JSON due to length limit reports cleanly without crashing
+    scenario = 'truncated_json';
+    const truncRes = await client.forRole('ranking').completeJson(
+      'sys',
+      'usr',
+      new RequestBudget(10, 4),
+    );
+    assert.equal(truncRes.ok, false);
+    assert.equal(truncRes.errorType, 'invalid_response');
+    assert.equal(truncRes.finishReason, 'length');
+
+    // 4. Verification role explicitly sets enable_thinking=false and omits reasoning_budget
+    scenario = 'verification';
+    bodies.length = 0;
+    const verRes = await client.forRole('verification').completeJson<{verified: boolean}>(
+      'sys',
+      'usr',
+      new RequestBudget(10, 4),
+    );
+    assert.equal(verRes.ok, true);
+    assert.deepEqual(verRes.data, {verified: true});
+    assert.deepEqual(bodies[0].chat_template_kwargs, {enable_thinking: false});
+    assert.equal(bodies[0].reasoning_budget, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 
 

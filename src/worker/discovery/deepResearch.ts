@@ -4,6 +4,7 @@ import type {
   DiscoveryFilters,
   InterpretedIntent,
   NimRoleAttemptDiagnostic,
+  PipelineStageCounts,
   ProviderStatusCategory,
   ResearchCandidateView,
   ResearchSessionView,
@@ -38,7 +39,7 @@ import {
 import {computeVerificationFields} from '../../shared/discoveryResults';
 import {REELMARK_RUBRIC_VERSION, buildDeepResearchRankingSystemPrompt} from './rubric';
 import {asStringArray} from '../../shared/coerce';
-import {mergeRawCandidates, type RawCandidate} from '../sources/types';
+import {interleaveCandidatesBySource, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
   assessHardConstraints,
@@ -514,7 +515,7 @@ Filters: ${JSON.stringify(filters)}
 Taste profile signals: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dimension}:${s.value}`).join(', ') || 'none'}
 Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         budget,
-        {temperature: 0.3, maxTokens: 4096, timeoutMs: 16000},
+        {temperature: 0.3, timeoutMs: 16000},
       );
 
       stage1LatencyMs = nimRes.latencyMs;
@@ -527,6 +528,14 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         latencyMs: nimRes.latencyMs,
         attemptCount: nimRes.attemptCount ?? 1,
         ok: Boolean(nimRes.ok && nimRes.data),
+        reasoningEnabled: nimRes.reasoningEnabled,
+        reasoningBudget: nimRes.reasoningBudget,
+        maxTokens: nimRes.maxTokens,
+        finishReason: nimRes.finishReason,
+        promptTokens: nimRes.promptTokens,
+        completionTokens: nimRes.completionTokens,
+        reasoningTokens: nimRes.reasoningTokens,
+        totalTokens: nimRes.totalTokens,
       };
       if (nimRes.ok && nimRes.data) {
         stage1NimOk = true;
@@ -650,17 +659,20 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       ...web.statuses,
     ];
 
-    const merged = mergeRawCandidates([
-      ...wiki1.candidates,
-      ...wiki2.candidates,
-      ...wd.candidates,
-      ...tv.candidates,
-      ...jikan.candidates,
-      ...ia.candidates,
-      ...tmdb.candidates,
-      ...yt.candidates,
-      ...web.candidates,
-    ]).slice(0, 60);
+    const rawCandidateGroups: RawCandidate[][] = [
+      wiki1.candidates,
+      wiki2.candidates,
+      wd.candidates,
+      tv.candidates,
+      jikan.candidates,
+      ia.candidates,
+      tmdb.candidates,
+      yt.candidates,
+      web.candidates,
+    ];
+    const rawRetrievedCount = rawCandidateGroups.reduce((sum, group) => sum + group.length, 0);
+    const allDeduped = interleaveCandidatesBySource(rawCandidateGroups);
+    const merged = allDeduped.slice(0, 60);
 
     const candidateStmts = merged.map((c) =>
       env.DB.prepare(
@@ -706,7 +718,12 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         sessionId,
         workspaceId,
         `Polled ${statuses.length} catalog and web-search endpoints (${activeSourcesCount} returned active records) and deduplicated ${merged.length} unique candidates.`,
-        JSON.stringify({activeSources: activeSourcesCount, candidatesDiscovered: merged.length}),
+        JSON.stringify({
+          activeSources: activeSourcesCount,
+          rawRetrieved: rawRetrievedCount,
+          dedupedUnique: allDeduped.length,
+          candidatesDiscovered: merged.length,
+        }),
         now,
       ),
     ]);
@@ -814,6 +831,9 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
     const rows = candidateRows.results || [];
     let verifiedCount = 0;
     let excludedCount = 0;
+    let hardConstraintViolations = 0;
+    let validationRejected = 0;
+    let otherExcluded = 0;
     const allowFranchises = /\b(franchise|cinematic universe)\b/i.test(row.query);
     const queryTerms = row.query
       .toLowerCase()
@@ -849,10 +869,9 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
           ? `Media type (${val.classifiedCategory}) does not match requested category (${filters.category})`
           : null;
       const constraintAssessment = assessHardConstraints(rawLike, hardConstraints);
-      const exclusionReason =
-        checkCandidateExcluded(rawLike, ctx, filters, intent.avoid, [], hardConstraints) ||
-        (!val.valid ? val.reason || 'Failed candidate validation' : null) ||
-        categoryFail;
+      const workspaceOrHardReason = checkCandidateExcluded(rawLike, ctx, filters, intent.avoid, [], hardConstraints);
+      const validationFailReason = !val.valid ? val.reason || 'Failed candidate validation' : categoryFail;
+      const exclusionReason = workspaceOrHardReason || validationFailReason;
       const effectiveCategory = val.classifiedCategory !== 'unknown' ? val.classifiedCategory : c.category;
       const catalogVerified =
         isCrediblyVerifiedBySources(c.title, effectiveCategory, sources) &&
@@ -865,6 +884,13 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       const isVerified = verification.verifiedBySources;
       if (exclusionReason) {
         excludedCount += 1;
+        if (workspaceOrHardReason && constraintAssessment.violation) {
+          hardConstraintViolations += 1;
+        } else if (workspaceOrHardReason) {
+          otherExcluded += 1;
+        } else {
+          validationRejected += 1;
+        }
       } else if (isVerified) {
         verifiedCount += 1;
       }
@@ -902,7 +928,14 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         sessionId,
         workspaceId,
         `Cross-checked source provenance across ${rows.length} candidates: ${verifiedCount} verified, ${excludedCount} filtered by exclusions/constraints.`,
-        JSON.stringify({verified: verifiedCount, filteredOut: excludedCount}),
+        JSON.stringify({
+          verified: verifiedCount,
+          filteredOut: excludedCount,
+          totalDeduped: rows.length,
+          hardConstraintViolations,
+          validationRejected,
+          otherExcluded,
+        }),
         now,
       ),
     ]);
@@ -1012,8 +1045,10 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         : savedPlan.nimErrorMessage;
     let nimErrorType: string | undefined = !nim.isConfigured ? 'unconfigured' : savedPlan.nimErrorType;
 
+    let submittedToNimCount = 0;
     if (nim.isConfigured && pool.length > 0) {
       const rankPool = pool.slice(0, 36);
+      submittedToNimCount = rankPool.length;
       const compact = rankPool.map((c, idx) => ({
         index: idx,
         title: c.title,
@@ -1050,7 +1085,7 @@ Category: ${row.category}${row.custom_category_detail ? ` (${row.custom_category
 Interpreted Intent: ${JSON.stringify(intent)}
 Candidates: ${JSON.stringify(compact)}`,
         budget,
-        {temperature: 0.25, maxTokens: 12288, timeoutMs: 28000},
+        {temperature: 0.25, timeoutMs: 28000},
       );
 
       if (nimRes.latencyMs !== undefined) {
@@ -1069,6 +1104,14 @@ Candidates: ${JSON.stringify(compact)}`,
         latencyMs: nimRes.latencyMs,
         attemptCount: nimRes.attemptCount ?? 1,
         ok: nimRes.ok,
+        reasoningEnabled: nimRes.reasoningEnabled,
+        reasoningBudget: nimRes.reasoningBudget,
+        maxTokens: nimRes.maxTokens,
+        finishReason: nimRes.finishReason,
+        promptTokens: nimRes.promptTokens,
+        completionTokens: nimRes.completionTokens,
+        reasoningTokens: nimRes.reasoningTokens,
+        totalTokens: nimRes.totalTokens,
       };
       nimRoleAttempts.push(attemptEntry);
 
@@ -1176,7 +1219,7 @@ Candidates: ${JSON.stringify(compact)}`,
           attemptEntry.ok = true;
           attemptEntry.statusCategory = 'valid_model_response_all_candidates_rejected_by_evidence_gate';
           fallbackReason =
-            'NIM returned valid candidate picks, all of which failed Reelmark deterministic evidence or constraint thresholds.';
+            'NIM returned valid candidate picks, all of which failed Ms. Carter\'s App deterministic evidence or constraint thresholds.';
         }
       } else if (!nimRes.ok) {
         fallbackReason = nimRes.errorMessage || 'NIM synthesis failed; deterministic scoring applied.';
@@ -1239,6 +1282,34 @@ Candidates: ${JSON.stringify(compact)}`,
 
     stageTimingsMs.totalRequestMs = Date.now() - stage5Started;
 
+    const priorStepsRows = await env.DB.prepare(
+      `SELECT stage_number, metrics_json FROM research_steps WHERE session_id = ? AND workspace_id = ? AND stage_number IN (2, 4)`,
+    )
+      .bind(sessionId, workspaceId)
+      .all<{stage_number: number; metrics_json: string | null}>();
+    const stage2Metrics = safeJsonParse<{rawRetrieved?: number; candidatesDiscovered?: number}>(
+      priorStepsRows.results?.find((s) => s.stage_number === 2)?.metrics_json,
+      {},
+    );
+    const stage4Metrics = safeJsonParse<{
+      totalDeduped?: number;
+      hardConstraintViolations?: number;
+      validationRejected?: number;
+      otherExcluded?: number;
+    }>(priorStepsRows.results?.find((s) => s.stage_number === 4)?.metrics_json, {});
+
+    const pipelineCounts: PipelineStageCounts = {
+      rawRetrieved: stage2Metrics.rawRetrieved ?? stage2Metrics.candidatesDiscovered ?? pool.length,
+      dedupedUnique: stage4Metrics.totalDeduped ?? stage2Metrics.candidatesDiscovered ?? pool.length,
+      excludedByWorkspaceOrFilter: stage4Metrics.otherExcluded ?? 0,
+      hardConstraintViolations: stage4Metrics.hardConstraintViolations ?? 0,
+      validationRejected: stage4Metrics.validationRejected ?? 0,
+      passedValidation: pool.length,
+      submittedToNim: submittedToNimCount,
+      verifiedCount: verifiedFinalCount,
+      discoveryLeadCount,
+    };
+
     const diagnostics: AiDiagnostics = {
       configuredModel: nim.modelName,
       activeProvider: aiProviderUsed,
@@ -1257,6 +1328,7 @@ Candidates: ${JSON.stringify(compact)}`,
       toolsInvoked: [],
       stageTimingsMs,
       nimRoleAttempts,
+      pipelineCounts,
       rubricVersion: REELMARK_RUBRIC_VERSION,
     };
 

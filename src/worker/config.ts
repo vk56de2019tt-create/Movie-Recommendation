@@ -284,7 +284,7 @@ export async function probeProviderConnectivity(
         };
       }
       const payload = (await resp.json()) as {choices?: Array<{message?: {content?: string | null}}>};
-      const hasChoice = Boolean(payload.choices?.[0]?.message);
+      const hasChoice = Boolean(payload.choices?.[0]?.message?.content);
       return {
         provider: 'nvidia_nim',
         visibleToRuntime: true,

@@ -14,6 +14,7 @@ import type {
   InterpretedIntent,
   MediaConstraintConflict,
   NimRoleAttemptDiagnostic,
+  PipelineStageCounts,
   ProviderStatusCategory,
   ResolvedReferenceWork,
   SimilarityProfile,
@@ -41,7 +42,12 @@ import {
   searchWikidata,
   searchWikipedia,
 } from '../sources/catalogSources';
-import {mergeRawCandidates, normalizeTitleKey, type RawCandidate} from '../sources/types';
+import {
+  interleaveCandidatesBySource,
+  mergeRawCandidates,
+  normalizeTitleKey,
+  type RawCandidate,
+} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
   assessHardConstraints,
@@ -1205,7 +1211,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
         return {error: 'Unknown tool'};
       },
       budget,
-      {maxRounds: 1, maxTokens: 12288, timeoutMs: 24000},
+      {maxRounds: 1, timeoutMs: 24000},
     );
 
     if (!nimRes.ok && nimRes.errorType !== 'unconfigured' && nimRes.errorType !== 'unauthorized' && budget.canSpend(1)) {
@@ -1213,7 +1219,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
         systemPrompt,
         userPrompt,
         budget,
-        {maxTokens: 12288, timeoutMs: 26000, temperature: 0.2},
+        {timeoutMs: 26000, temperature: 0.2},
       );
     }
 
@@ -1307,6 +1313,14 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
       latencyMs: nimRes.latencyMs,
       attemptCount: nimRes.attemptCount ?? 1,
       ok: Boolean(nimRes.ok && nimRes.data),
+      reasoningEnabled: nimRes.reasoningEnabled,
+      reasoningBudget: nimRes.reasoningBudget,
+      maxTokens: nimRes.maxTokens,
+      finishReason: nimRes.finishReason,
+      promptTokens: nimRes.promptTokens,
+      completionTokens: nimRes.completionTokens,
+      reasoningTokens: nimRes.reasoningTokens,
+      totalTokens: nimRes.totalTokens,
     });
   }
   stageTimingsMs.nimAnalysis = Date.now() - nimAnalysisStarted;
@@ -1446,15 +1460,18 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
     verifiedLookupPool.push(...iaRes.candidates);
   }
 
-  const titleDeduped = mergeCandidatesByNormalizedTitle([
-    ...verifiedLookupPool,
-    ...tvRes.candidates,
-    ...wikiPremise.candidates,
-    ...wikiProt.candidates,
-    ...wdPremise.candidates,
-    ...jikanRes.candidates,
-    ...tmdbRes.candidates,
-  ]);
+  const rawGroups: RawCandidate[][] = [
+    verifiedLookupPool,
+    tvRes.candidates,
+    wikiPremise.candidates,
+    wikiProt.candidates,
+    wdPremise.candidates,
+    jikanRes.candidates,
+    tmdbRes.candidates,
+  ];
+  let totalRawRetrieved = rawGroups.reduce((sum, group) => sum + group.length, 0);
+  const titleDeduped = mergeCandidatesByNormalizedTitle(interleaveCandidatesBySource(rawGroups));
+  let totalDedupedUnique = titleDeduped.length;
   stageTimingsMs.providerFetch = Date.now() - fetchStarted;
 
   // Investigate top ambiguous or brief Wikipedia candidates in bounded parallel batches
@@ -1584,7 +1601,11 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
       6,
     );
     allStatuses.push(extra.status);
-    validCandidates = extra.candidates.filter(similarityCandidateOk);
+    const existingKeys = new Set(enrichedPool.map((c) => c.normalizedKey));
+    const novelExtra = extra.candidates.filter((c) => !existingKeys.has(c.normalizedKey));
+    totalRawRetrieved += extra.candidates.length;
+    totalDedupedUnique += novelExtra.length;
+    validCandidates = novelExtra.filter(similarityCandidateOk);
   }
   stageTimingsMs.constraintFiltering = Date.now() - filterStarted;
 
@@ -1610,8 +1631,10 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
   stageTimingsMs.deterministicScoring = Date.now() - detStarted;
 
   const nimRankStarted = Date.now();
+  let submittedToNimCount = 0;
   if (rankingNim.isConfigured && validCandidates.length > 0 && budget.canSpend(1)) {
     const rankPool = validCandidates.slice(0, 30);
+    submittedToNimCount = rankPool.length;
     const compact = rankPool.map((c, idx) => ({
       index: idx,
       title: c.title,
@@ -1672,7 +1695,7 @@ User Request: ${payload.query}
 Target Category: ${effectiveFilters.category}
 Candidates: ${JSON.stringify(compact)}`,
       budget,
-      {temperature: 0.25, maxTokens: 12288, timeoutMs: 28000},
+      {temperature: 0.25, timeoutMs: 28000},
     );
 
     if (rankRes.latencyMs !== undefined) {
@@ -1692,6 +1715,14 @@ Candidates: ${JSON.stringify(compact)}`,
       latencyMs: rankRes.latencyMs,
       attemptCount: rankRes.attemptCount ?? 1,
       ok: rankRes.ok,
+      reasoningEnabled: rankRes.reasoningEnabled,
+      reasoningBudget: rankRes.reasoningBudget,
+      maxTokens: rankRes.maxTokens,
+      finishReason: rankRes.finishReason,
+      promptTokens: rankRes.promptTokens,
+      completionTokens: rankRes.completionTokens,
+      reasoningTokens: rankRes.reasoningTokens,
+      totalTokens: rankRes.totalTokens,
     });
 
     let validIndexCount = 0;
@@ -1811,7 +1842,7 @@ Candidates: ${JSON.stringify(compact)}`,
         nimStatusCategory = 'valid_model_response_all_candidates_rejected_by_evidence_gate';
         fallbackReason =
           fallbackReason ||
-          'NIM returned valid candidate picks, all of which failed Reelmark deterministic evidence or constraint thresholds.';
+          'NIM returned valid candidate picks, all of which failed Ms. Carter\'s App deterministic evidence or constraint thresholds.';
         // Valid model response rejected locally is NOT a technical failure.
       }
     } else if (!rankRes.ok) {
@@ -1857,6 +1888,20 @@ Candidates: ${JSON.stringify(compact)}`,
   const fallbackUsed = !nim.isConfigured || !analysisStageSuccess || !rankingStageSuccess;
   stageTimingsMs.totalRequestMs = Date.now() - requestStartedAt;
 
+  const verifiedCount = results.filter((r) => r.verifiedBySources).length;
+  const discoveryLeadCount = results.length - verifiedCount;
+  const pipelineCounts: PipelineStageCounts = {
+    rawRetrieved: totalRawRetrieved,
+    dedupedUnique: totalDedupedUnique,
+    excludedByWorkspaceOrFilter: exclusionCounts.otherExcluded,
+    hardConstraintViolations: exclusionCounts.hardConstraintViolations,
+    validationRejected: exclusionCounts.validationRejected,
+    passedValidation: validCandidates.length,
+    submittedToNim: submittedToNimCount,
+    verifiedCount,
+    discoveryLeadCount,
+  };
+
   const serperStatus = allStatuses.find((s) => s.provider === 'Serper Web Search');
   const diagnostics: AiDiagnostics = {
     configuredModel: nim.modelName,
@@ -1879,6 +1924,7 @@ Candidates: ${JSON.stringify(compact)}`,
     stageTimingsMs,
     nimRoleAttempts,
     exclusionCounts,
+    pipelineCounts,
     rubricVersion: REELMARK_RUBRIC_VERSION,
   };
 
@@ -1894,7 +1940,7 @@ Candidates: ${JSON.stringify(compact)}`,
         .join(' & ')
     : extraction.message;
 
-  const editorialNote =
+  const baseEditorialNote =
     references.length === 0
       ? `${extraction.message}${
           results.length > 0
@@ -1906,6 +1952,11 @@ Candidates: ${JSON.stringify(compact)}`,
         : fallbackUsed
           ? `Resolved ${refSummary}. Shared traits: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote} Ranked via deterministic evidence scoring (${fallbackReason}).${unresolvedNote}`
           : `Analyzed ${refSummary} via ${analysisNim.modelName}. Shared DNA: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote}${unresolvedNote}`;
+
+  const editorialNote =
+    results.length > 0 && verifiedCount === 0
+      ? `${baseEditorialNote} Note: 0 recommendations met full multi-source and constraint verification, so ${discoveryLeadCount} unverified discovery ${discoveryLeadCount === 1 ? 'lead is' : 'leads are'} listed separately.`
+      : baseEditorialNote;
 
   // Deduplicate status entries cleanly while retaining the richest record per provider
   const uniqueStatuses = Array.from(

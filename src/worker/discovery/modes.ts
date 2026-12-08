@@ -7,6 +7,7 @@ import type {
   ExclusionDiagnosticCounts,
   InterpretedIntent,
   NimRoleAttemptDiagnostic,
+  PipelineStageCounts,
   ProviderStatusCategory,
   SourceProviderStatus,
   StageTimingsMs,
@@ -39,7 +40,7 @@ import {
   searchWikidata,
   searchWikipedia,
 } from '../sources/catalogSources';
-import {mergeRawCandidates, type RawCandidate} from '../sources/types';
+import {interleaveCandidatesBySource, mergeRawCandidates, type RawCandidate} from '../sources/types';
 import {WebSearchAdapter} from '../sources/webSearchAdapter';
 import {
   assessHardConstraints,
@@ -220,9 +221,7 @@ ${tasteContext}
 Hard Exclusions (avoid): ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`;
 
   const res = await analysisNim.completeJson<Partial<InterpretedIntent>>(systemPrompt, userPrompt, budget, {
-    temperature: 0.25,
-    maxTokens: 4096,
-    timeoutMs: 16000,
+    timeoutMs: 18000,
   });
 
   const emptyButValid = res.ok && !res.data;
@@ -238,6 +237,14 @@ Hard Exclusions (avoid): ${ctx.exclusions.map((e) => e.value).join(', ') || 'non
     latencyMs: res.latencyMs,
     attemptCount: res.attemptCount ?? 1,
     ok: Boolean(res.ok && res.data),
+    reasoningEnabled: res.reasoningEnabled,
+    reasoningBudget: res.reasoningBudget,
+    maxTokens: res.maxTokens,
+    finishReason: res.finishReason,
+    promptTokens: res.promptTokens,
+    completionTokens: res.completionTokens,
+    reasoningTokens: res.reasoningTokens,
+    totalTokens: res.totalTokens,
   };
 
   if (!res.ok || !res.data) {
@@ -324,6 +331,7 @@ async function rankWithNimOrFallback(
   fallbackReason?: string;
   nimErrorType?: NimErrorType;
   nimAttempt?: NimRoleAttemptDiagnostic;
+  submittedToNimCount: number;
 }> {
   const deterministic = recheckDiscoveredTitles(
     deterministicScoreAndFormat(candidates, query, evidenceIntent, ctx, filters, modeBoost, limit, {}, constraints),
@@ -338,7 +346,7 @@ async function rankWithNimOrFallback(
       results: deterministic,
       editorialNote:
         candidates.length === 0
-          ? 'No candidates passed active filters and exclusions.'
+          ? 'No candidates passed active filters, hard constraints, and exclusions.'
           : 'Ranked using deterministic evidence scoring and your active taste profile.',
       providerLabel: 'deterministic-metadata-fallback',
       rankingSuccess: false,
@@ -346,6 +354,7 @@ async function rankWithNimOrFallback(
       fallbackUsed: !rankingNim.isConfigured,
       fallbackReason: reason,
       nimErrorType: !rankingNim.isConfigured ? 'unconfigured' : undefined,
+      submittedToNimCount: 0,
     };
   }
 
@@ -389,7 +398,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       uncertaintyNote?: string;
     }>;
     noFitReason?: string;
-  }>(systemPrompt, userPrompt, budget, {temperature: 0.25, maxTokens: 8192, timeoutMs: 24000});
+  }>(systemPrompt, userPrompt, budget, {timeoutMs: 26000});
 
   const nimAttempt: NimRoleAttemptDiagnostic = {
     role: 'ranking',
@@ -400,6 +409,14 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     latencyMs: res.latencyMs,
     attemptCount: res.attemptCount ?? 1,
     ok: res.ok,
+    reasoningEnabled: res.reasoningEnabled,
+    reasoningBudget: res.reasoningBudget,
+    maxTokens: res.maxTokens,
+    finishReason: res.finishReason,
+    promptTokens: res.promptTokens,
+    completionTokens: res.completionTokens,
+    reasoningTokens: res.reasoningTokens,
+    totalTokens: res.totalTokens,
   };
 
   if (!res.ok) {
@@ -415,6 +432,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       fallbackReason: reason,
       nimErrorType: res.errorType || priorError.type || 'invalid_response',
       nimAttempt,
+      submittedToNimCount: compactCandidates.length,
     };
   }
 
@@ -424,7 +442,10 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       'NVIDIA NIM returned a valid empty ranking: no candidate met its evidence bar.';
     return {
       results: deterministic,
-      editorialNote: `Ranked via deterministic evidence scoring (${reason}).`,
+      editorialNote:
+        deterministic.length > 0
+          ? `NIM returned zero grounded picks (${reason}). Showing deterministic evidence matches below.`
+          : `No candidates qualified (${reason}).`,
       providerLabel: res.providerLabel,
       rankingSuccess: false,
       statusCategory: 'zero_results',
@@ -432,6 +453,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       fallbackUsed: true,
       fallbackReason: reason,
       nimAttempt: {...nimAttempt, ok: true, statusCategory: 'zero_results'},
+      submittedToNimCount: compactCandidates.length,
     };
   }
 
@@ -547,13 +569,17 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
         fallbackReason: reason,
         nimErrorType: 'invalid_response',
         nimAttempt: {...nimAttempt, ok: false, statusCategory: 'invalid_response'},
+        submittedToNimCount: compactCandidates.length,
       };
     }
     const reason =
-      'NIM returned valid candidate picks, all of which failed Reelmark deterministic evidence or constraint thresholds.';
+      'NIM returned valid candidate picks, all of which failed Ms. Carter\'s App deterministic evidence or constraint thresholds.';
     return {
       results: deterministic,
-      editorialNote: `Ranked via deterministic evidence scoring (${reason}).`,
+      editorialNote:
+        deterministic.length > 0
+          ? `NIM picks lacked sufficient retrieved evidence (${reason}). Showing deterministic evidence matches below.`
+          : `No verified recommendations qualified (${reason}).`,
       providerLabel: 'deterministic-metadata-fallback',
       rankingSuccess: false,
       statusCategory: 'valid_model_response_all_candidates_rejected_by_evidence_gate',
@@ -566,6 +592,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
         ok: true,
         statusCategory: 'valid_model_response_all_candidates_rejected_by_evidence_gate',
       },
+      submittedToNimCount: compactCandidates.length,
     };
   }
 
@@ -578,6 +605,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
     latencyMs: res.latencyMs,
     fallbackUsed: false,
     nimAttempt: {...nimAttempt, ok: true, statusCategory: res.statusCategory || 'ok'},
+    submittedToNimCount: compactCandidates.length,
   };
 }
 
@@ -719,7 +747,7 @@ export async function executeDiscoveryMode(
   const evidenceIntent = deterministicInterpretPrompt(effectiveQuery, filters.category, filters, overrides);
 
   const statuses: SourceProviderStatus[] = [];
-  let rawPool: RawCandidate[] = [];
+  const rawPoolGroups: RawCandidate[][] = [];
   let modeBoost: 'balanced' | 'obscurity' | 'mood' | 'serendipity' = 'balanced';
   const useJikan = shouldSearchJikan(effectiveQuery, filters, payload.mode, payload.explorePreset);
   const decadeHint =
@@ -753,7 +781,7 @@ export async function executeDiscoveryMode(
       sources.searchWeb(`${seedQuery} hidden gem`, filters.category, env, budget),
     ]);
     statuses.push(ia.status, wiki.status, tv.status, jikan.status, ...web.statuses);
-    rawPool = [...ia.candidates, ...wiki.candidates, ...tv.candidates, ...jikan.candidates, ...web.candidates];
+    rawPoolGroups.push(ia.candidates, wiki.candidates, tv.candidates, jikan.candidates, web.candidates);
     modeBoost = 'serendipity';
   } else if (payload.mode === 'hidden_gems') {
     const qBase = (intent.searchQueries[0] || effectiveQuery)
@@ -764,6 +792,9 @@ export async function executeDiscoveryMode(
       constraintTail && !qBase.toLowerCase().includes(constraintTail.toLowerCase())
         ? `${qBase} ${constraintTail}`.trim()
         : qBase;
+    const altQuery = intent.searchQueries.find(
+      (candidateQ) => candidateQ.trim().toLowerCase() !== qBase.trim().toLowerCase(),
+    );
     const wikiQuery = constraintTail ? `${q1} film` : `${q1} film OR cult`;
     const [ia, wd, wiki, jikan, web] = await Promise.all([
       sources.searchInternetArchive(q1, filters.category, env, budget, 6),
@@ -773,11 +804,19 @@ export async function executeDiscoveryMode(
       sources.searchWeb(`${q1} underrated film`, filters.category, env, budget),
     ]);
     statuses.push(ia.status, wd.status, wiki.status, jikan.status, ...web.statuses);
-    rawPool = [...ia.candidates, ...wd.candidates, ...wiki.candidates, ...jikan.candidates, ...web.candidates];
+    rawPoolGroups.push(ia.candidates, wd.candidates, wiki.candidates, jikan.candidates, web.candidates);
+    if (altQuery && budget.canSpend(1)) {
+      const extraWiki = await sources.searchWikipedia(altQuery, filters.category, env, budget, 5);
+      statuses.push(extraWiki.status);
+      rawPoolGroups.push(extraWiki.candidates);
+    }
     modeBoost = 'obscurity';
   } else if (payload.mode === 'mood_finder') {
     const moodTerms = [overrides.temporaryMood, filters.mood, ...intent.moods].filter(Boolean).join(' ');
     const moodQuery = `${moodTerms} ${intent.searchQueries[0] || effectiveQuery}`.trim();
+    const altQuery = intent.searchQueries.find(
+      (candidateQ) => candidateQ.trim().toLowerCase() !== (intent.searchQueries[0] || effectiveQuery).trim().toLowerCase(),
+    );
     const [wiki, tv, jikan, tmdb, web] = await Promise.all([
       sources.searchWikipedia(moodQuery, filters.category, env, budget, 7),
       sources.searchTVMaze(moodTerms || effectiveQuery, env, budget, 6),
@@ -786,7 +825,12 @@ export async function executeDiscoveryMode(
       sources.searchWeb(`${moodQuery} film OR series`, filters.category, env, budget),
     ]);
     statuses.push(wiki.status, tv.status, jikan.status, tmdb.status, ...web.statuses);
-    rawPool = [...wiki.candidates, ...tv.candidates, ...jikan.candidates, ...tmdb.candidates, ...web.candidates];
+    rawPoolGroups.push(wiki.candidates, tv.candidates, jikan.candidates, tmdb.candidates, web.candidates);
+    if (altQuery && budget.canSpend(1)) {
+      const extraWiki = await sources.searchWikipedia(altQuery, filters.category, env, budget, 5);
+      statuses.push(extraWiki.status);
+      rawPoolGroups.push(extraWiki.candidates);
+    }
     modeBoost = 'mood';
   } else if (payload.mode === 'explore') {
     const presetQueries = EXPLORE_PRESETS[payload.explorePreset || 'forgotten_cartoons'] || [effectiveQuery];
@@ -819,7 +863,7 @@ export async function executeDiscoveryMode(
       sources.searchWeb(facetQuery, filters.category, env, budget),
     ]);
     statuses.push(wiki.status, ia.status, tv.status, jikan.status, yt.status, ...web.statuses);
-    rawPool = [...wiki.candidates, ...ia.candidates, ...tv.candidates, ...jikan.candidates, ...yt.candidates, ...web.candidates];
+    rawPoolGroups.push(wiki.candidates, ia.candidates, tv.candidates, jikan.candidates, yt.candidates, web.candidates);
     modeBoost = 'obscurity';
   } else {
     // quick_picks: Fast parallel multi-source curation across catalogs + general WebSearchAdapter
@@ -857,30 +901,35 @@ export async function executeDiscoveryMode(
       sources.searchWeb(q, filters.category, env, budget),
     ]);
     statuses.push(wiki.status, tv.status, jikan.status, ia.status, tmdb.status, yt.status, ...web.statuses);
-    rawPool = [
-      ...wiki.candidates,
-      ...tv.candidates,
-      ...jikan.candidates,
-      ...ia.candidates,
-      ...tmdb.candidates,
-      ...yt.candidates,
-      ...web.candidates,
-    ];
-    // Secondary Wikipedia search + concise TVMaze keyword fallback when needed
-    const altQuery = intent.searchQueries.find(
+    rawPoolGroups.push(
+      wiki.candidates,
+      tv.candidates,
+      jikan.candidates,
+      ia.candidates,
+      tmdb.candidates,
+      yt.candidates,
+      web.candidates,
+    );
+    // Secondary independent search queries (Wikipedia + Wikidata/TVMaze fallback) when helpful
+    const secondaryQueries = intent.searchQueries.filter(
       (candidateQ) => candidateQ.trim().toLowerCase() !== baseQ.trim().toLowerCase(),
     );
-    if (altQuery && budget.canSpend(2)) {
-      const extraWiki = await sources.searchWikipedia(altQuery, filters.category, env, budget, 6);
+    if (secondaryQueries[0] && budget.canSpend(2)) {
+      const extraWiki = await sources.searchWikipedia(secondaryQueries[0], filters.category, env, budget, 6);
       statuses.push(extraWiki.status);
-      rawPool.push(...extraWiki.candidates);
+      rawPoolGroups.push(extraWiki.candidates);
+    }
+    if (secondaryQueries[1] && rawPoolGroups.flat().length < 10 && budget.canSpend(2)) {
+      const extraWd = await sources.searchWikidata(secondaryQueries[1], filters.category, env, budget, 5);
+      statuses.push(extraWd.status);
+      rawPoolGroups.push(extraWd.candidates);
     }
     if (tv.candidates.length === 0 && budget.canSpend(1)) {
       const tvKeyword = intent.genres[0] || intent.themes.find((t) => t.length >= 4) || intent.moods[0];
       if (tvKeyword) {
         const extraTv = await sources.searchTVMaze(tvKeyword, env, budget, 5);
         statuses.push(extraTv.status);
-        rawPool.push(...extraTv.candidates);
+        rawPoolGroups.push(extraTv.candidates);
       }
     }
     modeBoost = 'balanced';
@@ -894,7 +943,7 @@ export async function executeDiscoveryMode(
     .filter((t) => t.length >= 3);
 
   const dedupStarted = Date.now();
-  const deduped = mergeRawCandidates(rawPool);
+  const deduped = interleaveCandidatesBySource(rawPoolGroups);
   stageTimingsMs.dedupNormalization = Date.now() - dedupStarted;
 
   const isCreatorOrCustomCategory =
@@ -976,6 +1025,10 @@ export async function executeDiscoveryMode(
       return true;
     });
 
+  const rawRetrievedCountBase = rawPoolGroups.reduce((sum, grp) => sum + grp.length, 0);
+  let totalRawRetrieved = rawRetrievedCountBase;
+  let totalDedupedUnique = deduped.length;
+
   let filtered = applyFilters(enriched);
 
   // Last-resort broadening: preserve active constraints (decade, country, category, explore preset)
@@ -1032,7 +1085,11 @@ export async function executeDiscoveryMode(
         }
       }),
     );
-    filtered = applyFilters(enrichedFallback);
+    const dedupedKeys = new Set(deduped.map((c) => c.normalizedKey));
+    const novelFallback = mergeRawCandidates(enrichedFallback).filter((c) => !dedupedKeys.has(c.normalizedKey));
+    totalRawRetrieved += fallbackSearch.candidates.length;
+    totalDedupedUnique += novelFallback.length;
+    filtered = applyFilters(novelFallback);
   }
   stageTimingsMs.constraintFiltering = Date.now() - filterStarted;
 
@@ -1094,6 +1151,25 @@ export async function executeDiscoveryMode(
   stageTimingsMs.persistence = Date.now() - persistStarted;
   stageTimingsMs.totalRequestMs = Date.now() - requestStartedAt;
 
+  const verifiedCount = ranked.results.filter((r) => r.verifiedBySources).length;
+  const discoveryLeadCount = ranked.results.length - verifiedCount;
+  const pipelineCounts: PipelineStageCounts = {
+    rawRetrieved: totalRawRetrieved,
+    dedupedUnique: totalDedupedUnique,
+    excludedByWorkspaceOrFilter: exclusionCounts.otherExcluded,
+    hardConstraintViolations: exclusionCounts.hardConstraintViolations,
+    validationRejected: exclusionCounts.validationRejected,
+    passedValidation: filtered.length,
+    submittedToNim: ranked.submittedToNimCount,
+    verifiedCount,
+    discoveryLeadCount,
+  };
+
+  const finalEditorialNote =
+    ranked.results.length > 0 && verifiedCount === 0
+      ? `${ranked.editorialNote} Note: 0 recommendations met full multi-source and constraint verification, so ${discoveryLeadCount} unverified discovery ${discoveryLeadCount === 1 ? 'lead is' : 'leads are'} listed separately.`
+      : ranked.editorialNote;
+
   const diagnostics: AiDiagnostics = {
     configuredModel: nim.modelName,
     activeProvider: providerUsed,
@@ -1120,6 +1196,7 @@ export async function executeDiscoveryMode(
     stageTimingsMs,
     nimRoleAttempts,
     exclusionCounts,
+    pipelineCounts,
     rubricVersion: REELMARK_RUBRIC_VERSION,
   };
 
@@ -1134,7 +1211,7 @@ export async function executeDiscoveryMode(
     diagnostics,
     sourcesConsulted: statuses,
     results: ranked.results,
-    editorialNote: ranked.editorialNote,
+    editorialNote: finalEditorialNote,
     createdAt,
   };
 }

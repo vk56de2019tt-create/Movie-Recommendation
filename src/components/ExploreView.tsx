@@ -227,13 +227,34 @@ export function ExploreView({
             )}
           </div>
           {resultGroups.verified.length === 0 && resultGroups.discoveryLeads.length === 0 ? (
-            <p className="rounded-xl border border-white/10 bg-[#16181D] p-6 text-sm text-[#9C9890]">
-              {response.mediaConstraintConflict
-                ? 'No search was run because the category constraints conflict. Resolve the category conflict above and retry.'
-                : 'No titles matched those exact facets. Clear the country or era filter to broaden the thread.'}
-            </p>
+            <div className="rounded-xl border border-white/10 bg-[#16181D] p-6 space-y-1.5">
+              <p className="text-sm text-[#F3F1EC]">
+                {response.mediaConstraintConflict
+                  ? 'No search was run because the category constraints conflict. Resolve the category conflict above and retry.'
+                  : 'No verified titles matched those exact facets.'}
+              </p>
+              {!response.mediaConstraintConflict && (
+                <p className="text-xs text-[#9C9890]">
+                  {response.fallbackReason ||
+                    response.editorialNote ||
+                    'Clear the country or era filter to broaden the thread.'}
+                </p>
+              )}
+            </div>
           ) : (
             <div className="space-y-6">
+              {resultGroups.verified.length === 0 && resultGroups.discoveryLeads.length > 0 && (
+                <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-4 text-xs text-amber-100 space-y-1">
+                  <p className="font-medium text-amber-200">
+                    0 candidates passed full multi-source and constraint verification.
+                  </p>
+                  <p className="text-amber-100/80">
+                    {response.fallbackReason ||
+                      response.editorialNote ||
+                      'Unverified leads are listed separately below.'}
+                  </p>
+                </div>
+              )}
               {resultGroups.verified.length > 0 && (
                 <section className="space-y-3">
                   <h3 className="font-display text-lg text-[#F3F1EC]">

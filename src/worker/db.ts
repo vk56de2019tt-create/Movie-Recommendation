@@ -5,6 +5,7 @@ import type {WorkerEnv} from './env';
 let schemaReady = false;
 let researchMetadataReady = false;
 let workspaceSecretsTableReady = false;
+let tasteFeedbackSchemaReady = false;
 
 const RESEARCH_METADATA_COLUMNS: Array<{name: string; definition: string}> = [
   {name: 'genres_json', definition: 'TEXT'},
@@ -124,14 +125,29 @@ const BOOTSTRAP_STATEMENTS = [
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     dimension TEXT NOT NULL,
     value TEXT NOT NULL,
+    normalized_value TEXT NOT NULL,
     weight REAL NOT NULL DEFAULT 1.0,
     source TEXT NOT NULL DEFAULT 'learned',
     source_item_key TEXT,
     forgotten INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
-    UNIQUE(workspace_id, dimension, value)
+    UNIQUE(workspace_id, dimension, normalized_value, source)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_taste_workspace ON taste_signals(workspace_id, forgotten, weight DESC)`,
+  `CREATE TABLE IF NOT EXISTS taste_signal_contributions (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    source_item_key TEXT NOT NULL,
+    dimension TEXT NOT NULL,
+    value TEXT NOT NULL,
+    normalized_value TEXT NOT NULL,
+    contribution_weight REAL NOT NULL,
+    forgotten INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    UNIQUE(workspace_id, source_item_key, dimension, normalized_value)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_taste_contrib_lookup ON taste_signal_contributions(workspace_id, dimension, normalized_value, forgotten)`,
+  `CREATE INDEX IF NOT EXISTS idx_taste_contrib_item ON taste_signal_contributions(workspace_id, source_item_key)`,
   `CREATE TABLE IF NOT EXISTS exclusions (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -295,10 +311,77 @@ async function ensureWorkspaceSecretsTable(db: D1Database): Promise<void> {
   }
 }
 
+async function ensureTasteFeedbackSchema(db: D1Database): Promise<void> {
+  if (tasteFeedbackSchemaReady) {
+    return;
+  }
+  try {
+    const tasteTable = await db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'taste_signals'`)
+      .first<{sql?: string}>();
+    if (!tasteTable?.sql) {
+      return;
+    }
+    const ddl = tasteTable.sql.toLowerCase();
+    if (!ddl.includes('normalized_value') || !ddl.includes('normalized_value, source')) {
+      await db.batch([
+        db.prepare(`CREATE TABLE IF NOT EXISTS taste_signals_v2 (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+          dimension TEXT NOT NULL,
+          value TEXT NOT NULL,
+          normalized_value TEXT NOT NULL,
+          weight REAL NOT NULL DEFAULT 1.0,
+          source TEXT NOT NULL DEFAULT 'learned',
+          source_item_key TEXT,
+          forgotten INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          UNIQUE(workspace_id, dimension, normalized_value, source)
+        )`),
+        db.prepare(`INSERT OR IGNORE INTO taste_signals_v2 (
+          id, workspace_id, dimension, value, normalized_value, weight, source, source_item_key, forgotten, updated_at
+        )
+        SELECT id, workspace_id, dimension, value, LOWER(TRIM(value)), weight, source, source_item_key, forgotten, updated_at
+        FROM taste_signals
+        ORDER BY ABS(weight) DESC, updated_at DESC`),
+        db.prepare(`DROP TABLE taste_signals`),
+        db.prepare(`ALTER TABLE taste_signals_v2 RENAME TO taste_signals`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_taste_workspace ON taste_signals(workspace_id, forgotten, weight DESC)`),
+      ]);
+    }
+    await db.batch([
+      db.prepare(`CREATE TABLE IF NOT EXISTS taste_signal_contributions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        source_item_key TEXT NOT NULL,
+        dimension TEXT NOT NULL,
+        value TEXT NOT NULL,
+        normalized_value TEXT NOT NULL,
+        contribution_weight REAL NOT NULL,
+        forgotten INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        UNIQUE(workspace_id, source_item_key, dimension, normalized_value)
+      )`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_taste_contrib_lookup ON taste_signal_contributions(workspace_id, dimension, normalized_value, forgotten)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_taste_contrib_item ON taste_signal_contributions(workspace_id, source_item_key)`),
+      db.prepare(`INSERT OR IGNORE INTO taste_signal_contributions (
+        id, workspace_id, source_item_key, dimension, value, normalized_value, contribution_weight, forgotten, updated_at
+      )
+      SELECT 'legacy:' || id, workspace_id, source_item_key, dimension, value, normalized_value, weight, forgotten, updated_at
+      FROM taste_signals
+      WHERE source = 'learned' AND source_item_key IS NOT NULL`),
+    ]);
+    tasteFeedbackSchemaReady = true;
+  } catch {
+    // Non-fatal in restricted mocks; table operations will surface D1 errors if genuinely unavailable.
+  }
+}
+
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady) {
     await ensureResearchMetadataColumns(db);
     await ensureWorkspaceSecretsTable(db);
+    await ensureTasteFeedbackSchema(db);
     return;
   }
   try {
@@ -306,6 +389,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     schemaReady = true;
     await ensureResearchMetadataColumns(db);
     await ensureWorkspaceSecretsTable(db);
+    await ensureTasteFeedbackSchema(db);
     return;
   } catch {
     // Fresh local database — initialize tables and category registry
@@ -314,6 +398,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   await db.batch(BOOTSTRAP_STATEMENTS.map((sql) => db.prepare(sql)));
   researchMetadataReady = true;
   workspaceSecretsTableReady = true;
+  tasteFeedbackSchemaReady = true;
 
   const seedStmts = DEFAULT_CATEGORIES.map((cat) =>
     db

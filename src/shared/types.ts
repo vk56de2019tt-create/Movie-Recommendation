@@ -224,6 +224,14 @@ export interface NimRoleAttemptDiagnostic {
   latencyMs?: number;
   attemptCount: number;
   ok: boolean;
+  reasoningEnabled?: boolean;
+  reasoningBudget?: number;
+  maxTokens?: number;
+  finishReason?: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  reasoningTokens?: number;
+  totalTokens?: number;
 }
 
 export interface StageTimingsMs {
@@ -248,6 +256,18 @@ export interface ExclusionDiagnosticCounts {
   otherExcluded: number;
 }
 
+export interface PipelineStageCounts {
+  rawRetrieved: number;
+  dedupedUnique: number;
+  excludedByWorkspaceOrFilter: number;
+  hardConstraintViolations: number;
+  validationRejected: number;
+  passedValidation: number;
+  submittedToNim: number;
+  verifiedCount: number;
+  discoveryLeadCount: number;
+}
+
 export interface AiDiagnostics {
   configuredModel: string;
   activeProvider: string;
@@ -269,6 +289,7 @@ export interface AiDiagnostics {
   stageTimingsMs?: StageTimingsMs;
   nimRoleAttempts?: NimRoleAttemptDiagnostic[];
   exclusionCounts?: ExclusionDiagnosticCounts;
+  pipelineCounts?: PipelineStageCounts;
   rubricVersion?: string;
 }
 
@@ -462,6 +483,7 @@ export interface TasteSignal {
   weight: number;
   source: 'learned' | 'manual';
   sourceItemKey?: string | null;
+  supportingItemsCount?: number;
   forgotten: boolean;
   updatedAt: string;
 }
