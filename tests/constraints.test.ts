@@ -517,6 +517,7 @@ test('Defect B: missing hard-constraint metadata cannot be marked verifiedBySour
       {
         sources: {
           searchWikipedia: async () => ({candidates: [], status: {provider: 'Wikipedia', category: 'structured_catalog', status: 'empty', resultCount: 0}}),
+          searchWikidata: async () => ({candidates: [], status: {provider: 'Wikidata', category: 'structured_catalog', status: 'empty', resultCount: 0}}),
           searchTVMaze: async () => ({candidates: [], status: {provider: 'TVMaze', category: 'structured_catalog', status: 'empty', resultCount: 0}}),
           searchJikan: async () => ({candidates: [], status: {provider: 'Jikan (MAL)', category: 'structured_catalog', status: 'empty', resultCount: 0}}),
           searchInternetArchive: async () => ({candidates: [], status: {provider: 'Internet Archive', category: 'structured_catalog', status: 'empty', resultCount: 0}}),

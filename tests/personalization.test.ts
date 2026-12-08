@@ -329,3 +329,237 @@ test('Dimension-aware preference scoring respects zero weights and proportional 
     'negative preference penalty must scale proportionally with signal weight',
   );
 });
+
+test('Explicit metadata clearing, forget-all preserving manual rules, and reapplying feedback after forgetting', async () => {
+  const db = createSqliteD1();
+  const api = createTestApp(db);
+
+  // Manual signal must survive learn/forget operations
+  await api.request('POST', '/taste/signal', {dimension: 'genre', value: 'Noir', weight: 2.5});
+
+  // Save item with creators + genres + like
+  await api.request('POST', '/library/item', {
+    itemKey: 'meta-clear::2021',
+    title: 'Clear Test',
+    category: 'movies',
+    creators: 'Director Original',
+    metadata: {genres: ['Thriller', 'Mystery'], moods: ['tense'], themes: []},
+    sentiment: 'like',
+  });
+
+  let taste = (await api.request('GET', '/taste')).json as unknown as TastePayload;
+  assert.ok(taste.signals.some((s) => s.dimension === 'creator' && s.value === 'Director Original' && s.source === 'learned'));
+  assert.ok(taste.signals.some((s) => s.dimension === 'genre' && s.value === 'Mystery' && s.source === 'learned'));
+
+  // Update metadata with creators: null and Mystery removed -> stale signals must clear immediately
+  await api.request('POST', '/library/item', {
+    itemKey: 'meta-clear::2021',
+    title: 'Clear Test',
+    category: 'movies',
+    creators: null,
+    metadata: {genres: ['Thriller'], moods: [], themes: []},
+  });
+  taste = (await api.request('GET', '/taste')).json as unknown as TastePayload;
+  assert.equal(taste.signals.some((s) => s.dimension === 'creator' && s.source === 'learned'), false);
+  assert.equal(taste.signals.some((s) => s.dimension === 'genre' && s.value === 'Mystery' && s.source === 'learned'), false);
+  assert.ok(taste.signals.some((s) => s.dimension === 'genre' && s.value === 'Thriller' && s.source === 'learned'));
+
+  // Dislike -> like -> favorite -> unfavorite sequence
+  await api.request('POST', '/library/item', {itemKey: 'meta-clear::2021', title: 'Clear Test', category: 'movies', sentiment: 'dislike'});
+  taste = (await api.request('GET', '/taste')).json as unknown as TastePayload;
+  assert.equal(taste.signals.find((s) => s.dimension === 'genre' && s.value === 'Thriller')?.weight, -1.2);
+
+  await api.request('POST', '/library/item', {itemKey: 'meta-clear::2021', title: 'Clear Test', category: 'movies', sentiment: 'like', isFavorite: true});
+  taste = (await api.request('GET', '/taste')).json as unknown as TastePayload;
+  assert.equal(taste.signals.find((s) => s.dimension === 'genre' && s.value === 'Thriller')?.weight, 1.5);
+
+  await api.request('POST', '/library/item', {itemKey: 'meta-clear::2021', title: 'Clear Test', category: 'movies', isFavorite: false});
+  taste = (await api.request('GET', '/taste')).json as unknown as TastePayload;
+  assert.equal(taste.signals.find((s) => s.dimension === 'genre' && s.value === 'Thriller')?.weight, 1.0);
+
+  // Forget only this item -> Thriller removed, Noir manual untouched, forgottenCount == 1
+  await api.request('POST', '/taste/forget', {sourceItemKey: 'meta-clear::2021'});
+  taste = (await api.request('GET', '/taste')).json as unknown as TastePayload;
+  assert.equal(taste.signals.some((s) => s.source === 'learned'), false);
+  assert.equal(taste.signals.find((s) => s.dimension === 'genre' && s.value === 'Noir' && s.source === 'manual')?.weight, 2.5);
+  assert.equal(taste.forgottenCount, 2, 'both genre:Thriller and style:movies learned signals for this item should be marked forgotten');
+
+  // Reapplying fresh feedback to a previously forgotten item restores its learned signals cleanly
+  await api.request('POST', '/library/item', {
+    itemKey: 'meta-clear::2021',
+    title: 'Clear Test',
+    category: 'movies',
+    sentiment: 'like',
+    rating: 5,
+  });
+  taste = (await api.request('GET', '/taste')).json as unknown as TastePayload;
+  assert.equal(taste.signals.find((s) => s.dimension === 'genre' && s.value === 'Thriller' && s.source === 'learned')?.weight, 1.5);
+  assert.equal(taste.forgottenCount, 0);
+
+  // Forget ALL learned signals -> clears learned signals while preserving manual signal
+  await api.request('POST', '/library/item', {
+    itemKey: 'second::2022',
+    title: 'Second',
+    category: 'movies',
+    metadata: {genres: ['Sci-Fi'], moods: [], themes: []},
+    sentiment: 'like',
+  });
+  const forgetAllRes = await api.request('POST', '/taste/forget', {forgetAllLearned: true});
+  assert.equal(forgetAllRes.status, 200);
+  taste = (await api.request('GET', '/taste')).json as unknown as TastePayload;
+  assert.equal(taste.signals.some((s) => s.source === 'learned'), false);
+  assert.equal(taste.signals.find((s) => s.dimension === 'genre' && s.value === 'Noir' && s.source === 'manual')?.weight, 2.5);
+});
+
+function wrapRawSqliteAsD1(sqlite: DatabaseSync): D1Database {
+  const makeStmt = (sql: string, boundArgs: unknown[] = []) => ({
+    bind(...args: unknown[]) {
+      return makeStmt(sql, args);
+    },
+    async all<T = Record<string, unknown>>() {
+      const stmt = sqlite.prepare(sql);
+      return {results: stmt.all(...(boundArgs as never[])) as T[], success: true, meta: {}};
+    },
+    async first<T = Record<string, unknown>>() {
+      const stmt = sqlite.prepare(sql);
+      return (stmt.get(...(boundArgs as never[])) as T | undefined) ?? null;
+    },
+    async run() {
+      const stmt = sqlite.prepare(sql);
+      stmt.run(...(boundArgs as never[]));
+      return {success: true, meta: {}};
+    },
+    _exec() {
+      const stmt = sqlite.prepare(sql);
+      stmt.run(...(boundArgs as never[]));
+    },
+  });
+  return {
+    prepare: (sql: string) => makeStmt(sql),
+    async batch(statements: Array<{_exec?: () => void; run?: () => Promise<unknown>}>) {
+      sqlite.exec('BEGIN;');
+      try {
+        for (const s of statements) {
+          if (typeof s._exec === 'function') s._exec();
+          else if (typeof s.run === 'function') await s.run();
+        }
+        sqlite.exec('COMMIT;');
+      } catch (err) {
+        sqlite.exec('ROLLBACK;');
+        throw err;
+      }
+      return [];
+    },
+  } as unknown as D1Database;
+}
+
+test('Migration 0006 and ensureSchema normalize legacy/mixed whitespace duplicates and preserve multi-item history', async () => {
+  const migrationsDir = path.resolve(process.cwd(), 'migrations');
+  const pre0005Files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => /^000[1-4]_.*\.sql$/.test(f))
+    .sort();
+  assert.equal(pre0005Files.length, 4);
+  const now = new Date().toISOString();
+
+  // Case A: Pre-0005 legacy database with whitespace-variant duplicate signals across multiple items & manual rules
+  const legacySqlite = new DatabaseSync(':memory:');
+  legacySqlite.exec('PRAGMA foreign_keys = ON;');
+  for (const f of pre0005Files) {
+    legacySqlite.exec(fs.readFileSync(path.join(migrationsDir, f), 'utf8'));
+  }
+  legacySqlite.prepare(`INSERT INTO workspaces (id, token_hash, label, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`).run('ws-legacy', 'h-legacy', 'Legacy', now, now);
+  legacySqlite.prepare(
+    `INSERT INTO library_items (id, workspace_id, item_key, title, category, metadata_json, in_watchlist, watched, is_favorite, sentiment, rating, notes, is_hidden, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0, 'like', 5, NULL, 0, ?, ?)`,
+  ).run('li-1', 'ws-legacy', 'film-1::2019', 'Film One', 'movies', JSON.stringify({genres: ['Dark  Comedy'], moods: [], themes: []}), now, now);
+  legacySqlite.prepare(
+    `INSERT INTO library_items (id, workspace_id, item_key, title, category, metadata_json, in_watchlist, watched, is_favorite, sentiment, rating, notes, is_hidden, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0, 'like', NULL, NULL, 0, ?, ?)`,
+  ).run('li-2', 'ws-legacy', 'film-2::2020', 'Film Two', 'movies', JSON.stringify({genres: ['DARK COMEDY'], moods: [], themes: []}), now, now);
+  legacySqlite.prepare(
+    `INSERT INTO taste_signals (id, workspace_id, dimension, value, weight, source, source_item_key, forgotten, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+  ).run('sig-1', 'ws-legacy', 'genre', 'Dark  Comedy', 1.5, 'learned', 'film-1::2019', now);
+  legacySqlite.prepare(
+    `INSERT INTO taste_signals (id, workspace_id, dimension, value, weight, source, source_item_key, forgotten, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+  ).run('sig-2', 'ws-legacy', 'genre', 'DARK COMEDY', 1.0, 'learned', 'film-2::2020', now);
+  legacySqlite.prepare(
+    `INSERT INTO taste_signals (id, workspace_id, dimension, value, weight, source, source_item_key, forgotten, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+  ).run('sig-m', 'ws-legacy', 'genre', '  Dark   Comedy  ', 3.0, 'manual', null, now);
+
+  const legacyDb = wrapRawSqliteAsD1(legacySqlite);
+  await ensureSchema(legacyDb);
+
+  const legacyRows = legacySqlite
+    .prepare(`SELECT dimension, normalized_value, source, weight FROM taste_signals WHERE workspace_id = 'ws-legacy'`)
+    .all() as Array<{dimension: string; normalized_value: string; source: string; weight: number}>;
+  const learnedRow = legacyRows.find((r) => r.source === 'learned');
+  const manualRow = legacyRows.find((r) => r.source === 'manual');
+  assert.equal(learnedRow?.normalized_value, 'dark comedy');
+  assert.equal(learnedRow?.weight, 2.5, 'both whitespace-variant item contributions (1.5 + 1.0) must be preserved');
+  assert.equal(manualRow?.normalized_value, 'dark comedy');
+  assert.equal(manualRow?.weight, 3.0);
+
+  const legacyContribs = legacySqlite
+    .prepare(`SELECT source_item_key, normalized_value, contribution_weight FROM taste_signal_contributions WHERE workspace_id = 'ws-legacy'`)
+    .all() as Array<{source_item_key: string; normalized_value: string; contribution_weight: number}>;
+  assert.equal(legacyContribs.length, 2);
+  assert.equal(legacyContribs.every((c) => c.normalized_value === 'dark comedy'), true);
+
+  // Case B: Forward SQL migration 0005 -> 0006 normalizes mixed whitespace and keeps forgotten flags intact
+  const sql0005Db = new DatabaseSync(':memory:');
+  sql0005Db.exec('PRAGMA foreign_keys = ON;');
+  for (const f of [...pre0005Files, '0005_taste_feedback_ledger.sql']) {
+    sql0005Db.exec(fs.readFileSync(path.join(migrationsDir, f), 'utf8'));
+  }
+  sql0005Db.prepare(`INSERT INTO workspaces (id, token_hash, label, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`).run('ws-m6', 'h-m6', 'M6', now, now);
+  sql0005Db.prepare(
+    `INSERT INTO taste_signal_contributions (id, workspace_id, source_item_key, dimension, value, normalized_value, contribution_weight, forgotten, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run('ev-a', 'ws-m6', 'item-a::2020', 'genre', 'Dark\t Comedy', 'dark\t comedy', 1.5, 0, now);
+  sql0005Db.prepare(
+    `INSERT INTO taste_signal_contributions (id, workspace_id, source_item_key, dimension, value, normalized_value, contribution_weight, forgotten, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run('ev-b', 'ws-m6', 'item-b::2021', 'genre', 'Dark   Comedy', 'dark   comedy', 1.0, 0, now);
+  sql0005Db.prepare(
+    `INSERT INTO taste_signal_contributions (id, workspace_id, source_item_key, dimension, value, normalized_value, contribution_weight, forgotten, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run('ev-f', 'ws-m6', 'item-f::2022', 'genre', 'Dark Comedy', 'dark comedy', 1.0, 1, now);
+  sql0005Db.prepare(
+    `INSERT INTO taste_signals (id, workspace_id, dimension, value, normalized_value, weight, source, source_item_key, forgotten, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'manual', NULL, 0, ?)`,
+  ).run('sig-man', 'ws-m6', 'genre', 'Dark  Comedy', 'dark  comedy', 2.0, now);
+
+  sql0005Db.exec(fs.readFileSync(path.join(migrationsDir, '0006_taste_ledger_normalization_repair.sql'), 'utf8'));
+
+  const m6Signals = sql0005Db
+    .prepare(`SELECT normalized_value, source, weight, forgotten FROM taste_signals WHERE workspace_id = 'ws-m6'`)
+    .all() as Array<{normalized_value: string; source: string; weight: number; forgotten: number}>;
+  assert.equal(m6Signals.find((r) => r.source === 'learned')?.normalized_value, 'dark comedy');
+  assert.equal(m6Signals.find((r) => r.source === 'learned')?.weight, 2.5, 'forgotten ev-f stays excluded while active ev-a + ev-b sum to 2.5');
+  assert.equal(m6Signals.find((r) => r.source === 'learned')?.forgotten, 0);
+  assert.equal(m6Signals.find((r) => r.source === 'manual')?.normalized_value, 'dark comedy');
+  assert.equal(m6Signals.find((r) => r.source === 'manual')?.weight, 2.0);
+
+  const m6Contribs = sql0005Db
+    .prepare(`SELECT id, normalized_value, forgotten FROM taste_signal_contributions WHERE workspace_id = 'ws-m6'`)
+    .all() as Array<{id: string; normalized_value: string; forgotten: number}>;
+  assert.equal(m6Contribs.length, 3);
+  assert.equal(m6Contribs.every((c) => c.normalized_value === 'dark comedy'), true);
+  assert.equal(m6Contribs.find((c) => c.id === 'ev-f')?.forgotten, 1);
+});
+
+test('ensureSchema surfaces genuine SQL migration errors instead of swallowing them', async () => {
+  const brokenSqlite = new DatabaseSync(':memory:');
+  // Create workspaces + taste_signals with a missing required column (`weight`) to trigger real SQL error
+  brokenSqlite.exec(`
+    CREATE TABLE workspaces (id TEXT PRIMARY KEY);
+    CREATE TABLE taste_signals (id TEXT PRIMARY KEY, workspace_id TEXT, dimension TEXT, value TEXT);
+  `);
+  const brokenDb = wrapRawSqliteAsD1(brokenSqlite);
+  await assert.rejects(() => ensureSchema(brokenDb));
+});
+

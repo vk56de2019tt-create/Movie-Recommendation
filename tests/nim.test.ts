@@ -262,6 +262,7 @@ test('Discovery pipeline distinguishes evidence-gate-rejected valid picks from e
         status: {provider: 'Wikipedia', category: 'structured_catalog' as const, status: 'ok' as const, statusCategory: 'ok' as const, resultCount: 1},
       }),
       searchTVMaze: async () => emptyStatus('TVMaze'),
+      searchWikidata: async () => emptyStatus('Wikidata'),
       searchJikan: async () => emptyStatus('Jikan (MAL)'),
       searchInternetArchive: async () => emptyStatus('Internet Archive'),
       searchOptionalTmdb: async () => unconfiguredStatus('TMDB (Optional)'),

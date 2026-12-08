@@ -635,7 +635,7 @@ export default function App() {
                     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#9C9890]">
                       <span>Sources checked:</span>
                       {discoveryResponse.sourcesConsulted.map((s, idx) => (
-                        <span key={`${s.provider}-${idx}`}>
+                        <span key={`${s.provider}-${idx}`} title={s.detail || undefined}>
                           {s.provider} (
                           {s.status === 'ok'
                             ? `${s.resultCount} hits${s.latencyMs ? `, ${s.latencyMs}ms` : ''}`
@@ -644,6 +644,21 @@ export default function App() {
                         </span>
                       ))}
                     </div>
+
+                    {discoveryResponse.diagnostics?.pipelineCounts && (() => {
+                      const pc = discoveryResponse.diagnostics.pipelineCounts;
+                      const filteredOut =
+                        pc.hardConstraintViolations + pc.validationRejected + pc.excludedByWorkspaceOrFilter;
+                      return (
+                        <p className="font-mono-tabular text-[11px] text-[#9C9890]">
+                          Pipeline: {pc.rawRetrieved} raw → {pc.dedupedUnique} unique → {pc.passedValidation} passed filters
+                          {filteredOut > 0
+                            ? ` (${pc.hardConstraintViolations} constraint · ${pc.validationRejected} validation · ${pc.excludedByWorkspaceOrFilter} excluded)`
+                            : ''}{' '}
+                          → {pc.submittedToNim} sent to NIM → {pc.verifiedCount} verified · {pc.discoveryLeadCount} leads
+                        </p>
+                      );
+                    })()}
                   </div>
 
                   {discoveryResultGroups.verified.length === 0 && discoveryResultGroups.discoveryLeads.length === 0 ? (
@@ -651,7 +666,16 @@ export default function App() {
                       <p className="text-sm text-[#F3F1EC]">
                         {discoveryResponse.mediaConstraintConflict
                           ? 'No search was run because the category constraints conflict.'
-                          : 'No verified recommendations qualified for this request.'}
+                          : discoveryResponse.diagnostics?.pipelineCounts?.rawRetrieved === 0
+                            ? 'No catalog candidates were retrieved from configured providers.'
+                            : discoveryResponse.diagnostics?.pipelineCounts?.passedValidation === 0
+                              ? 'Retrieved candidates failed category, validation, or exclusion constraints.'
+                              : discoveryResponse.diagnostics?.rankingStatusCategory === 'zero_results'
+                                ? 'NVIDIA NIM found no candidate matching the request premise.'
+                                : discoveryResponse.diagnostics?.rankingStatusCategory ===
+                                    'valid_model_response_all_candidates_rejected_by_evidence_gate'
+                                  ? 'Model recommendations did not meet minimum retrieved-evidence thresholds.'
+                                  : 'No candidates met minimum verification and evidence thresholds.'}
                       </p>
                       <p className="text-xs text-[#9C9890]">
                         {discoveryResponse.mediaConstraintConflict

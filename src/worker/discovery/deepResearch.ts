@@ -616,9 +616,12 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
   // STAGE 2: Search multiple independent sources & general web search
   if (row.current_stage === 1) {
     const searchPlan = safeJsonParse<{strategies: string[]}>(row.search_plan_json, {strategies: [row.query]});
-    const qPrimary = searchPlan.strategies[0] || row.query;
-    const qSecondary = searchPlan.strategies[1] || qPrimary;
-    const qWeb = searchPlan.strategies[2] || `${row.query} obscure web series OR documentary`;
+    const distinctStrategies = Array.from(
+      new Set((searchPlan.strategies || [row.query]).map((s) => s.trim()).filter(Boolean)),
+    );
+    const qPrimary = distinctStrategies[0] || row.query;
+    const qSecondary = distinctStrategies[1] || qPrimary;
+    const qWeb = distinctStrategies[2] || `${row.query} obscure web series OR documentary`;
     const webSearch = new WebSearchAdapter();
     const useJikan = shouldSearchJikan(row.query, filters, 'deep_research');
 
@@ -627,8 +630,8 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       qSecondary !== qPrimary
         ? searchWikipedia(qSecondary, row.category, env, budget, 5)
         : Promise.resolve({candidates: [], status: {provider: 'Wikipedia (Secondary)', category: 'structured_catalog' as const, status: 'empty' as const, resultCount: 0}}),
-      searchWikidata(qPrimary, row.category, env, budget, 6),
-      searchTVMaze(qPrimary, env, budget, 6),
+      searchWikidata(qSecondary || qPrimary, row.category, env, budget, 6),
+      searchTVMaze(qSecondary !== qPrimary ? qSecondary : qPrimary, env, budget, 6),
       useJikan
         ? searchJikan(qPrimary, env, budget, 5)
         : Promise.resolve({
@@ -865,7 +868,7 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
         queryTerms,
       });
       const categoryFail =
-        val.valid && !matchesRequestedCategory(val.classifiedCategory, filters.category)
+        val.valid && !matchesRequestedCategory(val.classifiedCategory, filters.category, rawLike.format)
           ? `Media type (${val.classifiedCategory}) does not match requested category (${filters.category})`
           : null;
       const constraintAssessment = assessHardConstraints(rawLike, hardConstraints);
@@ -1067,6 +1070,18 @@ Hard Exclusions: ${ctx.exclusions.map((e) => e.value).join(', ') || 'none'}`,
       }));
 
       const nimRes = await researchNim.completeJson<{
+        executiveSummary?: string;
+        crossCheckNotes?: string[];
+        picks?: Array<{
+          index: number;
+          premiseSimilarity?: number;
+          genreAlignment?: number;
+          narrativeSimilarity?: number;
+          characterSimilarity?: number;
+          moodAtmosphere?: number;
+          superficialOnly?: boolean;
+          uncertaintyNote?: string;
+        }>;
         ranked?: Array<{
           index: number;
           premiseSimilarity?: number;
@@ -1115,11 +1130,16 @@ Candidates: ${JSON.stringify(compact)}`,
       };
       nimRoleAttempts.push(attemptEntry);
 
-      if (nimRes.ok && nimRes.data?.ranked?.length) {
+      const rawModelPicks = nimRes.data?.picks?.length
+        ? nimRes.data.picks
+        : nimRes.data?.ranked?.length
+          ? nimRes.data.ranked
+          : [];
+      if (nimRes.ok && rawModelPicks.length > 0) {
         const seen = new Set<number>();
         let validIndexCount = 0;
         const nimRankedWithConstraintStatus: Array<{item: DiscoveredTitle; unverifiedCount: number}> = [];
-        for (const item of nimRes.data.ranked) {
+        for (const item of rawModelPicks) {
           if (
             typeof item.index !== 'number' ||
             !Number.isInteger(item.index) ||

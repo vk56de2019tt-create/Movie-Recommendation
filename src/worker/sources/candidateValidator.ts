@@ -279,7 +279,7 @@ export function classifyMediaType(
   if (/\banime\b/.test(blob)) {
     return 'anime';
   }
-  if (/\banimated television series\b|\banimated series\b/.test(blob)) {
+  if (/\banimated\s+(?:[a-z-]+\s+){0,3}(?:television\s+)?series\b|\banimated\s+(?:tv\s+)?show\b/.test(blob)) {
     return 'animated_series';
   }
   if (/\bcartoon\b|\banimated short\b/.test(blob)) {
@@ -321,13 +321,13 @@ export function classifyMediaType(
   return 'unknown';
 }
 
-export function isListicleOrArticleTitle(title: string): boolean {
+export function isListicleOrArticleTitle(title: string, description = ''): boolean {
   const lower = title.trim().toLowerCase();
-  // Digit-led roundups (e.g. "20 Rare 1980s Sci-Fi Action Cartoons", "10 Workplace Comedies...")
+  // Digit-led roundups (e.g. "20 Rare 1980s Sci-Fi Action Cartoons", "My Top 20 Mystery Anime Shows...")
   // Numerals inside descriptors are allowed, while real titles like "1917", "12 Angry Men",
   // and "2001: A Space Odyssey" do not use plural entertainment listicle nouns.
   if (
-    /(?:^|[:#]\s*)\d+\s+(?:[a-z0-9'-]+\s+){0,6}(?:movies|films|tv\s+shows|shows|series|sitcoms|comedies|thrillers|horrors|dramas|documentaries|animes|cartoons|recommendations|hidden\s+gems)\b/.test(
+    /(?:^|[:#]\s*|\b(?:my|our|the|top|best)\s+)\d+\s+(?:[a-z0-9'-]+\s+){0,6}(?:movies|films|tv\s+shows|shows|series|sitcoms|comedies|thrillers|horrors|dramas|documentaries|animes|cartoons|recommendations|hidden\s+gems)\b/.test(
       lower,
     ) ||
     /^episode\s+#?\d+\s*[:\-–]/i.test(lower) ||
@@ -335,6 +335,17 @@ export function isListicleOrArticleTitle(title: string): boolean {
     /\s-\s*(?:newsbreak|collider|screen\s*rant|indiewire|variety|deadline|movieweb|whatculture|looper|watchmojo|taste\s+of\s+cinema)\s*$/.test(
       lower,
     )
+  ) {
+    return true;
+  }
+  const hasStandaloneWorkCue =
+    /\b(?:is|was)\s+(?:an?\s+)?(?:\d{4}\s+)?(?:[a-z-]+\s+){0,5}(?:film|movie|television\s+series|tv\s+series|animated\s+(?:[a-z-]+\s+){0,2}series|miniseries|documentary|short\s+film|web\s+series|anime)\b/i.test(
+      description,
+    );
+  if (
+    !hasStandaloneWorkCue &&
+    /^(?:[a-z]+\s+){1,4}(?:tv\s+)?(?:shows|movies|films|series|cartoons|anime|animes)$/i.test(lower) &&
+    (/\s·\s*\d+\b/.test(description) || description.trim().length < 60)
   ) {
     return true;
   }
@@ -370,7 +381,11 @@ export function isListicleOrArticleTitle(title: string): boolean {
   return false;
 }
 
-export function matchesRequestedCategory(candidateCategory: string, requestedCategory: string): boolean {
+export function matchesRequestedCategory(
+  candidateCategory: string,
+  requestedCategory: string,
+  candidateFormat?: string,
+): boolean {
   if (!requestedCategory || requestedCategory === 'everything' || requestedCategory === 'other') {
     return true;
   }
@@ -400,7 +415,12 @@ export function matchesRequestedCategory(candidateCategory: string, requestedCat
     );
   }
   if (requestedCategory === 'animated_series') {
-    return candidateCategory === 'animated_series' || candidateCategory === 'cartoons' || candidateCategory === 'anime';
+    return (
+      candidateCategory === 'animated_series' ||
+      candidateCategory === 'cartoons' ||
+      candidateCategory === 'anime' ||
+      (candidateCategory === 'miniseries' && candidateFormat === 'animation')
+    );
   }
   if (CREATOR_CATEGORY_SET.has(requestedCategory)) {
     return (
@@ -525,8 +545,13 @@ export function classifyCandidateKind(
   ) {
     return 'individual_episode';
   }
+  const isScreenAdaptationOfGame =
+    /\b(?:is|was)\s+(?:an?\s+)?(?:\d{4}\s+)?(?:[a-z-]+\s+){0,5}(?:film|movie|television\s+series|tv\s+series|animated\s+(?:[a-z-]+\s+){0,2}series|miniseries|anime)\b/i.test(
+      descLower,
+    ) && /\b(?:based on|adapted from|adaptation of)\b/i.test(descLower);
   if (
     !hasTrustedCatalog &&
+    !isScreenAdaptationOfGame &&
     (/\b(?:video game|role-playing game|action role-playing|first-person shooter|third-person shooter|board game|card game|tabletop game|walkthrough\s+guide|quest\s+guide|mission\s+guide|trophy\s+guide|achievement\s+guide|enigma\s+puzzle|enigma\s+mission)\b/i.test(
       combined,
     ) ||
@@ -723,7 +748,13 @@ export function validateWatchableCandidate(
   }
 
   // Reject non-watchable media such as video games, walkthrough guides, or tabletop games
+  // (while preserving actual screen adaptations like "is an animated series based on the video game")
+  const isWatchableGameAdaptation =
+    /\b(?:is|was)\s+(?:an?\s+)?(?:\d{4}\s+)?(?:[a-z-]+\s+){0,5}(?:film|movie|television\s+series|tv\s+series|animated\s+(?:[a-z-]+\s+){0,2}series|miniseries|anime)\b/i.test(
+      descLower,
+    ) && /\b(?:based on|adapted from|adaptation of)\b/i.test(descLower);
   if (
+    !isWatchableGameAdaptation &&
     /\b(?:video game|role-playing game|action role-playing|first-person shooter|third-person shooter|board game|card game|tabletop game|walkthrough\s+guide|quest\s+guide|mission\s+guide|trophy\s+guide|achievement\s+guide|enigma\s+puzzle|enigma\s+mission)\b/i.test(
       combined,
     )
@@ -742,13 +773,18 @@ export function validateWatchableCandidate(
   }
 
   // Reject listicle articles masquerading as titles
-  if (isListicleOrArticleTitle(title)) {
+  if (isListicleOrArticleTitle(title, candidate.description)) {
     return {valid: false, reason: 'Listicle or review article, not a watchable title', classifiedCategory: 'unknown'};
   }
 
   // Reject raw TV broadcast replays, timestamped news airings, and VHS/DVD/piracy archival rips
   if (isRawVideoUploadOrPiracyArtifact(title, descLower, candidate.sources)) {
     return {valid: false, reason: 'Broadcast replay, stream spam, or raw archival rip, not a standalone work', classifiedCategory: 'unknown'};
+  }
+
+  const adultExplicitRequested = options.queryTerms?.some((t) => /^(?:hentai|erotic|erotica|porn|pornographic|adult)$/i.test(t));
+  if (!adultExplicitRequested && /\b(?:hentai|pornograph(?:y|ic)|erotic\s+ova|adult\s+video)\b/i.test(combined)) {
+    return {valid: false, reason: 'Explicit adult work excluded for general discovery', classifiedCategory: 'unknown'};
   }
 
   // Reject biography / person pages & fictional character pages
@@ -835,7 +871,7 @@ export function validateWatchableCandidate(
   }
 
   // Enforce requested category (e.g., Movies when references are TV series)
-  if (options.requestedCategory && !matchesRequestedCategory(classified, options.requestedCategory)) {
+  if (options.requestedCategory && !matchesRequestedCategory(classified, options.requestedCategory, candidate.format)) {
     return {
       valid: false,
       reason: `Media type (${classified}) does not match requested category (${options.requestedCategory})`,

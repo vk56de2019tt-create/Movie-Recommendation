@@ -217,6 +217,11 @@ export function ExploreView({
                 ? ` · Web search: ${response.diagnostics.serperStatusCategory}`
                 : ''}
             </p>
+            {response.diagnostics?.pipelineCounts && (
+              <p className="mt-1 font-mono-tabular text-[11px] text-[#9C9890]">
+                Pipeline: {response.diagnostics.pipelineCounts.rawRetrieved} raw → {response.diagnostics.pipelineCounts.dedupedUnique} unique → {response.diagnostics.pipelineCounts.passedValidation} passed filters → {response.diagnostics.pipelineCounts.submittedToNim} sent to NIM → {response.diagnostics.pipelineCounts.verifiedCount} verified · {response.diagnostics.pipelineCounts.discoveryLeadCount} leads
+              </p>
+            )}
             {response.fallbackUsed && (
               <p className="mt-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-amber-200">
                 Deterministic fallback active: {response.fallbackReason || response.diagnostics?.fallbackReason || 'AI interpretation or ranking was unavailable.'}
@@ -231,7 +236,11 @@ export function ExploreView({
               <p className="text-sm text-[#F3F1EC]">
                 {response.mediaConstraintConflict
                   ? 'No search was run because the category constraints conflict. Resolve the category conflict above and retry.'
-                  : 'No verified titles matched those exact facets.'}
+                  : response.diagnostics?.pipelineCounts?.rawRetrieved === 0
+                    ? 'No catalog candidates were retrieved for those facets.'
+                    : response.diagnostics?.pipelineCounts?.passedValidation === 0
+                      ? 'Retrieved candidates failed category, validation, or exclusion filters.'
+                      : 'No candidates met minimum verification and evidence thresholds.'}
               </p>
               {!response.mediaConstraintConflict && (
                 <p className="text-xs text-[#9C9890]">

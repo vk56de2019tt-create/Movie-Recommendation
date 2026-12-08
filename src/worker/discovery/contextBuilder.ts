@@ -37,7 +37,7 @@ export async function loadWorkspaceDiscoveryContext(
     db
       .prepare(
         `SELECT dimension, value, weight FROM taste_signals
-         WHERE workspace_id = ? AND forgotten = 0
+         WHERE workspace_id = ? AND forgotten = 0 AND weight != 0
          ORDER BY ABS(weight) DESC LIMIT 100`,
       )
       .bind(workspaceId)
@@ -126,6 +126,7 @@ export interface HardConstraintSet {
   country?: string;
   language?: string;
   format?: 'animation' | 'live_action' | 'hybrid';
+  avoidMainstream?: boolean;
   /** Distinguishes explicit user/filter constraints from optional inferred signals. */
   explicit?: {
     year?: boolean;
@@ -276,6 +277,12 @@ function inferLanguageFromQuery(lower: string): string | undefined {
   return undefined;
 }
 
+const AVOID_MAINSTREAM_CLAUSE_RE =
+  /\b(?:avoid|no|without|skip|exclude|not)\s+(?:the\s+)?(?:obvious\s+|very\s+|overly\s+)?(?:mainstream|popular|blockbuster|obvious)\b(?:\s+(?:picks?|choices?|titles?|shows?|movies?|films?|recommendations?|ones?))?/gi;
+
+const MAINSTREAM_AVOID_TERM_RE =
+  /^(?:the\s+)?(?:obvious\s+|very\s+|overly\s+)?(?:mainstream|popular|blockbuster|obvious)(?:\s+(?:picks?|choices?|titles?|shows?|movies?|films?|recommendations?|ones?))?$/i;
+
 /**
  * Converts explicit filters and natural-language hard constraints into one deterministic set.
  * Contradictions are detected here, before any provider request is made.
@@ -298,12 +305,14 @@ export function resolveHardConstraints(query: string, filters: DiscoveryFilters)
     filters.animationStyle === 'animation' || filters.animationStyle === 'live_action' || filters.animationStyle === 'hybrid'
       ? filters.animationStyle
       : undefined;
+  const avoidMainstream = new RegExp(AVOID_MAINSTREAM_CLAUSE_RE.source, 'i').test(lower);
 
   if (filters.country) requested.push(`country=${filters.country}`);
   if (filters.language) requested.push(`language=${filters.language}`);
   if (filters.releasePeriod) requested.push(`period=${filters.releasePeriod}`);
   if (filters.runtime && filters.runtime !== 'any') requested.push(`runtime=${filters.runtime}`);
   if (format) requested.push(`format=${format}`);
+  if (avoidMainstream) requested.push('avoid mainstream picks');
 
   const decadeMatch = lower.match(/\b(18[0-9]0|19[2-9]0|20[0-3]0)s\b/);
   if (decadeMatch) {
@@ -439,6 +448,7 @@ export function resolveHardConstraints(query: string, filters: DiscoveryFilters)
     country,
     language: effectiveLanguage,
     format,
+    avoidMainstream,
     explicit: {
       year: yearMin !== undefined || yearMax !== undefined,
       runtime:
@@ -587,8 +597,23 @@ export function checkCandidateExcluded(
     .join(' ')
     .toLowerCase();
 
+  const effectiveConstraints = constraints ?? resolveHardConstraints('', filters);
+  const filterExclusions = [
+    ...(filters.excludedFranchises || []),
+    ...(filters.excludedTopics || []),
+    ...intentAvoid,
+  ];
+  const avoidMainstreamRequested =
+    Boolean(effectiveConstraints.avoidMainstream) ||
+    filterExclusions.some((term) => MAINSTREAM_AVOID_TERM_RE.test(term.trim())) ||
+    ctx.exclusions.some((ex) => MAINSTREAM_AVOID_TERM_RE.test(ex.normalizedValue));
+
+  if (avoidMainstreamRequested && candidate.popularityHint === 'mainstream') {
+    return 'Matches avoid constraint (mainstream)';
+  }
+
   for (const ex of ctx.exclusions) {
-    if (!ex.normalizedValue) continue;
+    if (!ex.normalizedValue || MAINSTREAM_AVOID_TERM_RE.test(ex.normalizedValue)) continue;
     if (ex.kind === 'title' && titleLower.includes(ex.normalizedValue)) {
       return `Excluded title (${ex.value})`;
     }
@@ -600,13 +625,9 @@ export function checkCandidateExcluded(
     }
   }
 
-  const filterExclusions = [
-    ...(filters.excludedFranchises || []),
-    ...(filters.excludedTopics || []),
-    ...intentAvoid,
-  ];
   for (const term of filterExclusions) {
     const clean = term.trim().toLowerCase();
+    if (MAINSTREAM_AVOID_TERM_RE.test(clean)) continue;
     if (clean.length >= 3 && textBlob.includes(clean)) {
       return `Matches avoid constraint (${term})`;
     }
@@ -626,7 +647,6 @@ export function checkCandidateExcluded(
     }
   }
 
-  const effectiveConstraints = constraints ?? resolveHardConstraints('', filters);
   const assessment = assessHardConstraints(candidate, effectiveConstraints);
   if (assessment.violation) {
     return assessment.violation;
@@ -647,14 +667,23 @@ export function deterministicInterpretPrompt(
     'to', 'like', 'similar', 'about', 'for', 'show', 'really', 'very', 'more', 'without', 'being',
     'main', 'plot', 'have', 'probably', 'never', 'heard', 'of', 'watch', 'worth', 'watching', 'anything',
     'but', 'style', 'atmosphere', 'vibe', 'vibes', 'movies', 'shows', 'series', 'films', 'movie', 'film',
+    'slightly', 'somewhat', 'fairly', 'bit', 'little', 'picks', 'pick', 'choices', 'titles', 'obvious',
+    'mainstream', 'avoid', 'exclude', 'skip',
   ]);
 
-  const avoid: string[] = [];
-  const withoutMatches = lower.match(/(?:without|no|avoid|except|not)\s+([a-z0-9\s-]{3,28})/g) || [];
+  const avoidMainstream = new RegExp(AVOID_MAINSTREAM_CLAUSE_RE.source, 'i').test(lower);
+  const avoid: string[] = avoidMainstream ? ['mainstream'] : [];
+  const strippedLower = lower
+    .replace(AVOID_MAINSTREAM_CLAUSE_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const withoutMatches = strippedLower.match(/(?:without|no|avoid|except|not)\s+([a-z0-9\s-]{3,28})/g) || [];
   for (const m of withoutMatches) {
     const cleaned = m.replace(/^(?:without|no|avoid|except|not)\s+/i, '').split(/[,.]/)[0].trim();
     if (
       cleaned.length >= 3 &&
+      !MAINSTREAM_AVOID_TERM_RE.test(cleaned) &&
       !/^(?:shows?|movies?|films?|series|anime|more\s+than|less\s+than|under|over|longer\s+than|shorter\s+than)\b/i.test(
         cleaned,
       )
@@ -664,10 +693,10 @@ export function deterministicInterpretPrompt(
   }
 
   const moodTokens = [
-    'dark', 'funny', 'clever', 'eerie', 'mystery', 'cozy', 'bleak', 'surreal', 'unsettling',
+    'dark', 'funny', 'eerie', 'mystery', 'cozy', 'bleak', 'surreal', 'unsettling',
     'whimsical', 'tense', 'melancholic', 'absurd', 'contemplative', 'satirical', 'warm', 'gritty',
-    'mature', 'grounded', 'noir',
-  ].filter((t) => lower.includes(t) || (overrides.temporaryMood || '').toLowerCase().includes(t));
+    'mature', 'grounded', 'noir', 'foreboding', 'ominous', 'uncanny', 'creepy', 'haunting', 'sinister',
+  ].filter((t) => strippedLower.includes(t) || (overrides.temporaryMood || '').toLowerCase().includes(t));
 
   const inferredGenres = [
     {pattern: /\b(?:sci[-\s]?fi|science fiction|cyberpunk|space opera|first contact)\b/i, genre: 'Sci-Fi'},
@@ -687,33 +716,33 @@ export function deterministicInterpretPrompt(
     {pattern: /\b(?:musical|choreography|song and dance)\b/i, genre: 'Music'},
     {pattern: /\b(?:historical|ancient rome|roman empire)\b/i, genre: 'History'},
   ]
-    .filter(({pattern}) => pattern.test(lower))
+    .filter(({pattern}) => pattern.test(strippedLower))
     .map(({genre}) => genre);
 
-  if (/\bnot boring\b|\bexciting\b|\bfast-paced\b/.test(lower)) {
+  if (/\bnot boring\b|\bexciting\b|\bfast-paced\b/.test(strippedLower)) {
     moodTokens.push('exciting', 'fast-paced', 'suspenseful');
   }
-  if (/\bmakes me cry\b|\bsad\b|\bgrief\b|\btearjerker\b/.test(lower)) {
+  if (/\bmakes me cry\b|\bsad\b|\bgrief\b|\btearjerker\b/.test(strippedLower)) {
     moodTokens.push('emotional', 'sad', 'melancholic');
   }
-  if (/\bfun\b|\bgood time\b/.test(lower)) {
+  if (/\bfun\b|\bgood time\b/.test(strippedLower)) {
     moodTokens.push('fun', 'lighthearted');
   }
-  if (/\bweird\b|\bartsy\b|\bsurreal\b|\bexperimental\b/.test(lower)) {
+  if (/\bweird\b|\bartsy\b|\bsurreal\b|\bexperimental\b/.test(strippedLower)) {
     moodTokens.push('surreal', 'experimental', 'arthouse');
   }
-  if (/\bbinge\b/.test(lower)) {
+  if (/\bbinge\b/.test(strippedLower)) {
     moodTokens.push('bingeable');
   }
-  if (/\bchristmas\b|\bholiday\b/.test(lower)) {
+  if (/\bchristmas\b|\bholiday\b/.test(strippedLower)) {
     moodTokens.push('festive', 'warm');
   }
 
   const characterArchetypes: string[] = [];
   const asksForCapableFemaleCharacters =
-    /\b(?:girls?|women|female|heroines?)\b/i.test(lower) &&
-    /\b(?:cool|strong|badass|capable|competent|interesting|awesome|smart)\b/i.test(lower);
-  if (asksForCapableFemaleCharacters || /\b(?:female|women)[- ]led\b|\bfemale protagonists?\b/i.test(lower)) {
+    /\b(?:girls?|women|female|heroines?)\b/i.test(strippedLower) &&
+    /\b(?:cool|strong|badass|capable|competent|interesting|awesome|smart)\b/i.test(strippedLower);
+  if (asksForCapableFemaleCharacters || /\b(?:female|women)[- ]led\b|\bfemale protagonists?\b/i.test(strippedLower)) {
     characterArchetypes.push(
       'strong female character',
       'capable female character',
@@ -722,21 +751,35 @@ export function deterministicInterpretPrompt(
       'capable women',
     );
   }
-  if (/\bclever female villain\b|\bfemale villain\b/i.test(lower)) {
+  if (/\bclever female villain\b|\bfemale villain\b/i.test(strippedLower)) {
     characterArchetypes.push('clever female villain', 'female antagonist');
   }
-  if (/\boverpowered (?:main )?character\b|\boverpowered protagonist\b/i.test(lower)) {
+  if (/\boverpowered (?:main )?character\b|\boverpowered protagonist\b/i.test(strippedLower)) {
     characterArchetypes.push('overpowered protagonist');
   }
+  if (
+    /\b(?:layered|complex|nuanced|flawed|morally\s+(?:grey|gray|ambiguous)|deeply\s+drawn|multidimensional)\s+(?:characters?|characterization|cast|protagonists?|relationships?|dynamics?)\b|\bcomplex\s+relationships?\b/i.test(
+      strippedLower,
+    )
+  ) {
+    characterArchetypes.push('layered characters', 'complex relationships');
+  }
 
-  const narrativeStyle = /\boverarching plot\b|\bstrong serialized plot\b/i.test(lower)
-    ? ['serialized overarching plot']
-    : [];
+  const narrativeStyle: string[] = [];
+  if (/\boverarching plot\b|\bstrong serialized plot\b/i.test(strippedLower)) {
+    narrativeStyle.push('serialized overarching plot');
+  }
+  if (/\b(?:clever|intricate|ingenious|puzzle[-\s]?box|labyrinthine|interlocking|cerebral)\b/i.test(strippedLower)) {
+    narrativeStyle.push('clever mystery', 'intricate plot');
+  }
+  if (/\b(?:unconventional|non[-\s]?linear|nonlinear|fragmented|antholog(?:y|ical)|experimental)\b/i.test(strippedLower)) {
+    narrativeStyle.push('unconventional structure');
+  }
 
   const obscurityTarget =
     overrides.temporaryObscurity ||
     filters.popularity ||
-    (/obscure|unknown|never heard|hidden|forgotten|indie|cult|weird|unusual/i.test(lower)
+    (avoidMainstream || /obscure|unknown|never heard|hidden|forgotten|indie|cult|weird|unusual/i.test(lower)
       ? 'obscure_deep_cut'
       : 'any');
 
@@ -745,15 +788,17 @@ export function deterministicInterpretPrompt(
     'please', 'pls', 'need', 'want', 'boring', 'cool', 'really', 'very', 'too', 'not', 'non',
     'watch', 'watching', 'recommend', 'recommendation', 'recommendations', 'best', 'top', 'new',
     'old', 'little', 'much', 'more', 'less', 'like', 'similar', 'show', 'shows', 'movie', 'movies',
-    'film', 'films', 'series',
+    'film', 'films', 'series', 'unusual', 'layered', 'characters', 'character', 'clever', 'eerie',
   ]);
-  const keywords = lower
+  const queryWithoutAvoidClauses = strippedLower.replace(/(?:without|no|avoid|except|not)\s+[a-z0-9\s-]{3,28}/gi, ' ');
+  const keywords = queryWithoutAvoidClauses
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 2 && !stopWords.has(w) && !vagueQueryWords.has(w))
     .slice(0, 7);
 
   const genres = [...new Set([...(filters.genre ? [filters.genre] : []), ...inferredGenres])];
+  const genreTokensLower = new Set(genres.flatMap((g) => g.toLowerCase().split(/\s+/)));
 
   const catPhrase =
     category === 'everything'
@@ -764,10 +809,20 @@ export function deterministicInterpretPrompt(
 
   const genrePhrase = genres.slice(0, 2).join(' ');
   const moodPhrase = [...new Set(moodTokens)].slice(0, 2).join(' ');
-  const strongKeywords = keywords.filter((word) => !vagueQueryWords.has(word));
+  const strongKeywords = keywords.filter((word) => !vagueQueryWords.has(word) && !genreTokensLower.has(word.toLowerCase()));
+  const themeTokens: string[] = [];
+  if (/\b(?:unusual|distinctive|inventive|rich|strange|peculiar)?\s*(?:world[-\s]?building|worldbuilding|lore|realm)\b/i.test(strippedLower)) {
+    themeTokens.push(/\bunusual\s+world[-\s]?building\b|\bunusual\s+worldbuilding\b/i.test(strippedLower) ? 'unusual worldbuilding' : 'worldbuilding');
+  }
+  for (const kw of strongKeywords) {
+    if (!themeTokens.includes(kw)) {
+      themeTokens.push(kw);
+    }
+  }
+
   const useGenreLedSearch =
     strongKeywords.length === 0 ||
-    (genres.length > 0 && /\b(?:good|something|anything|not boring|watch tonight|need|want|pls|please)\b/.test(lower));
+    (genres.length > 0 && /\b(?:good|something|anything|not boring|watch tonight|need|want|pls|please)\b/.test(strippedLower));
 
   const queryCore = useGenreLedSearch
     ? [moodPhrase, genrePhrase].filter(Boolean).join(' ')
@@ -779,14 +834,21 @@ export function deterministicInterpretPrompt(
     query.slice(0, 60);
 
   const synonymAngles: string[] = [];
+  const conceptProbeText = [
+    strippedLower,
+    ...themeTokens,
+    ...narrativeStyle,
+    ...characterArchetypes,
+    ...moodTokens,
+  ].join(' ');
   for (const group of CONCEPT_SYNONYM_GROUPS) {
-    if (group.some((phrase) => lower.includes(phrase))) {
-      const alt = group.find((phrase) => !lower.includes(phrase) && phrase.split(/\s+/).length <= 3);
+    if (group.some((phrase) => conceptProbeText.includes(phrase))) {
+      const alt = group.find((phrase) => !strippedLower.includes(phrase) && phrase.split(/\s+/).length <= 2);
       if (alt) {
         synonymAngles.push([alt, genrePhrase || catPhrase].filter(Boolean).join(' ').trim());
       }
     }
-    if (synonymAngles.length >= 2) break;
+    if (synonymAngles.length >= 3) break;
   }
 
   const moodGenreQuery = [moodPhrase, genrePhrase, catPhrase].filter(Boolean).join(' ').trim();
@@ -803,7 +865,25 @@ export function deterministicInterpretPrompt(
     moodGenreQuery,
     fallbackCore,
   ]
-    .map((q) => q.replace(/\s+/g, ' ').trim())
+    .map((q) => {
+      // Deduplicate repeated words inside an individual query string while preserving richer casing (e.g. "Sci-Fi")
+      const seenIndex = new Map<string, number>();
+      const outWords: string[] = [];
+      for (const w of q.replace(/\s+/g, ' ').trim().split(' ')) {
+        if (!w) continue;
+        const wl = w.toLowerCase();
+        const existingIdx = seenIndex.get(wl);
+        if (existingIdx !== undefined) {
+          if (outWords[existingIdx] === wl && w !== wl) {
+            outWords[existingIdx] = w;
+          }
+          continue;
+        }
+        seenIndex.set(wl, outWords.length);
+        outWords.push(w);
+      }
+      return outWords.join(' ');
+    })
     .filter((q) => q.length >= 3);
 
   const searchQueries: string[] = [];
@@ -820,10 +900,10 @@ export function deterministicInterpretPrompt(
   return {
     moods: [...new Set(moodTokens)],
     genres,
-    themes: strongKeywords.slice(0, 4),
-    narrativeStyle,
+    themes: themeTokens.slice(0, 5),
+    narrativeStyle: [...new Set(narrativeStyle)],
     atmosphere: [...new Set(moodTokens)].slice(0, 2).join(', ') || undefined,
-    animationStyle: /animat|cartoon|anime|stop-motion/i.test(lower)
+    animationStyle: /animat|cartoon|anime|stop-motion/i.test(strippedLower)
       ? 'animated'
       : filters.animationStyle !== 'any'
         ? filters.animationStyle
@@ -831,13 +911,13 @@ export function deterministicInterpretPrompt(
     characterArchetypes: [...new Set(characterArchetypes)],
     preferredLength: filters.runtime && filters.runtime !== 'any'
       ? filters.runtime
-      : /\b(?:short|brief|quick)\b/i.test(lower)
+      : /\b(?:short|brief|quick)\b/i.test(strippedLower)
         ? 'short'
         : undefined,
     releasePeriod: filters.releasePeriod,
     language: filters.language,
     obscurityTarget,
-    avoid,
+    avoid: [...new Set(avoid)],
     anchorTitles: [],
     searchQueries,
   };
@@ -859,6 +939,7 @@ const GENERIC_WEAK_TOKENS = new Set([
   'person', 'people', 'solver', 'problem', 'world', 'life', 'time', 'great', 'good', 'best', 'young',
   'human', 'driven', 'based', 'style', 'elements', 'threads', 'thread', 'between', 'through', 'against',
   'around', 'into', 'with', 'from', 'that', 'this', 'more', 'mature', 'classic', 'modern', 'something',
+  'slightly', 'avoid', 'obvious', 'mainstream', 'picks', 'pick',
 ]);
 
 const BROAD_GENRE_TOKENS = new Set([
@@ -875,10 +956,13 @@ const CONCEPT_SYNONYM_GROUPS: string[][] = [
   ['unreliable narrator', 'fractured memory', 'deceptive narration', 'subjective reality', 'hallucinated perspective', 'questionable reality'],
   ['isolated outpost', 'remote station', 'snowbound', 'antarctic research', 'deep space station', 'cutoff settlement', 'cabin fever', 'trapped in isolation'],
   ['small town secrets', 'small-town secrets', 'hidden conspiracy', 'occult folklore', 'quiet town mystery', 'folk horror', 'rural cult'],
+  ['unusual worldbuilding', 'worldbuilding', 'unusual setting', 'unusual world', 'distinctive setting', 'inventive setting', 'inventive world', 'peculiar world', 'strange world', 'otherworldly', 'otherworldly realm', 'alternate world', 'hidden realm', 'mythic lore', 'rich lore', 'folklore', 'arcane lore', 'surreal town', 'peculiar town', 'bizarre town', 'eccentric town', 'enigmatic forest', 'surreal setting', 'fantastic setting'],
+  ['layered characters', 'layered characterization', 'rich characterization', 'nuanced characterization', 'deep characterization', 'complex characters', 'complex relationships', 'complicated relationships', 'nuanced relationships', 'morally complex', 'morally ambiguous', 'morally flawed', 'flawed characters', 'deeply drawn characters', 'multidimensional', 'psychological depth', 'hidden motives', 'secret agendas', 'shifting loyalties', 'conflicted cast', 'ensemble dynamics', 'character-driven'],
+  ['clever mystery', 'clever writing', 'cleverly constructed', 'cleverly plotted', 'intricate plotting', 'intricate plot', 'intricately plotted', 'puzzle box', 'puzzle-box', 'labyrinthine', 'ingenious', 'smartly written', 'smart mystery', 'interlocking clues', 'interconnected threads', 'layered mystery', 'twisty', 'cerebral', 'deductive'],
+  ['unconventional structure', 'unconventional narrative', 'unusual structure', 'nonlinear narrative', 'nonlinear timeline', 'fragmented timeline', 'reverse chronology', 'anthology', 'anthological', 'experimental structure', 'framing device'],
   ['slow burn paranoia', 'slow-burn paranoia', 'surveillance dread', 'creeping paranoia', 'conspiracy thriller', 'psychological dread'],
   ['found family', 'ragtag crew', 'misfit crew', 'unlikely allies', 'makeshift family', 'band of misfits'],
   ['reluctant partners', 'odd couple', 'buddy cops', 'mismatched detectives', 'bickering partners'],
-  ['nonlinear narrative', 'nonlinear timeline', 'fragmented timeline', 'reverse chronology', 'anthology', 'anthological'],
   ['whodunit', 'murder mystery', 'closed circle mystery', 'locked room', 'sleuth', 'amateur detective', 'forensic investigation'],
   ['heist', 'caper', 'elaborate robbery', 'con artist', 'confidence game', 'high stakes theft'],
   ['coming of age', 'coming-of-age', 'adolescent awakening', 'growing up', 'teenage transition', 'rite of passage'],
@@ -888,7 +972,7 @@ const CONCEPT_SYNONYM_GROUPS: string[][] = [
   ['ethical dilemma', 'moral ambiguity', 'morally grey', 'corrupting power', 'descent into criminality'],
   ['satire', 'satirical', 'biting satire', 'deadpan comedy', 'dark humor', 'black comedy', 'absurdist humor'],
   ['melancholic', 'wistful', 'bittersweet', 'poignant', 'bleak', 'somber', 'elegiac'],
-  ['eerie', 'unsettling', 'uncanny', 'claustrophobic', 'foreboding', 'ominous', 'atmospheric dread'],
+  ['eerie', 'unsettling', 'uncanny', 'claustrophobic', 'foreboding', 'ominous', 'atmospheric dread', 'creepy', 'sinister', 'haunting', 'spooky', 'spectral', 'otherworldly', 'disorienting'],
   ['warm', 'heartwarming', 'gentle', 'comforting', 'cozy', 'tender', 'sincere'],
   ['strong female character', 'capable female character', 'female protagonist', 'female hero', 'capable women', 'resourceful woman', 'formidable heroine'],
   ['serialized overarching plot', 'serialized arc', 'overarching mystery', 'multi-season arc', 'long-form serialization'],
@@ -1257,12 +1341,26 @@ export function computeEvidenceScore(
     'film', 'films', 'watch', 'watching', 'tonight', 'today', 'boring', 'good', 'great', 'best',
     'overlooked', 'hidden', 'gems', 'weird', 'artsy', 'intimate', 'please', 'need',
   ]);
+  // Prevent cross-dimension modifier adjectives from polluting standalone premise keywords
+  const nonPremiseQueryTokens = new Set([
+    'unusual', 'layered', 'clever', 'slightly', 'avoid', 'obvious', 'mainstream', 'picks', 'pick',
+    'characters', 'character',
+  ]);
   const nonAnchorQueryTerms = hasExplicitSimilarityCues
     ? []
     : query
         .toLowerCase()
+        .replace(AVOID_MAINSTREAM_CLAUSE_RE, ' ')
+        .replace(/(?:without|no|avoid|except|not)\s+[a-z0-9\s-]{3,28}/gi, ' ')
         .split(/[^a-z0-9]+/)
-        .filter((t) => t.length >= 4 && !stopWords.has(t) && !anchorTokens.has(t) && !GENERIC_WEAK_TOKENS.has(t));
+        .filter(
+          (t) =>
+            t.length >= 4 &&
+            !stopWords.has(t) &&
+            !anchorTokens.has(t) &&
+            !GENERIC_WEAK_TOKENS.has(t) &&
+            !nonPremiseQueryTokens.has(t),
+        );
 
   // 1. Premise Similarity (0..25) — phrase & concept based, ignoring broad genres so genres aren't double-counted
   const premisePool = [...new Set([...(similarityCues.premiseTerms || []), ...intent.themes, ...nonAnchorQueryTerms])];
@@ -1404,7 +1502,7 @@ export function computeEvidenceScore(
       {source: 'synopsis', field: 'description', text: c.description},
       {source: 'themes', field: 'themes', text: c.themes.join('. ')},
     ]},
-    {dimension: 'genre', score: cappedGenre, terms: coreGenres, fields: [
+    {dimension: 'genre', score: cappedGenre, terms: [...coreGenres, ...partialGenres], fields: [
       {source: 'genres', field: 'genres', text: c.genres.join('. ')},
       {source: 'synopsis', field: 'description', text: c.description},
     ]},

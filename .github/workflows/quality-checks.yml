@@ -68,6 +68,19 @@ jobs:
       - name: Build production artifacts
         run: npm run build
 
+      - name: Preflight Cloudflare deployment credentials
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CLOUDFLARE_ACCOUNT_ID:-}" || -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+            echo "ERROR: Required GitHub Actions secrets CLOUDFLARE_ACCOUNT_ID and/or CLOUDFLARE_API_TOKEN are missing or empty."
+            exit 1
+          fi
+          echo "Cloudflare deployment credentials present."
+
       - name: Apply remote D1 migrations
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -80,3 +93,15 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: npx wrangler deploy
 
+      - name: Post-deploy smoke verification
+        shell: bash
+        env:
+          DEPLOY_HEALTH_URL: ${{ vars.REELMARK_DEPLOY_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DEPLOY_HEALTH_URL:-}" ]]; then
+            echo "REELMARK_DEPLOY_URL variable not configured; skipping live HTTP smoke check."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 15 "${DEPLOY_HEALTH_URL%/}/api/health" >/dev/null
+          echo "Post-deploy /api/health smoke verification passed."

@@ -1,11 +1,12 @@
 import type {D1Database, KVNamespace} from '@cloudflare/workers-types';
 import {DEFAULT_CATEGORIES} from '../shared/categories';
 import type {WorkerEnv} from './env';
+import {normalizeSignalValue} from './libraryRoutes';
 
-let schemaReady = false;
-let researchMetadataReady = false;
-let workspaceSecretsTableReady = false;
-let tasteFeedbackSchemaReady = false;
+const schemaReadyDbs = new WeakSet<object>();
+const researchMetadataReadyDbs = new WeakSet<object>();
+const workspaceSecretsTableReadyDbs = new WeakSet<object>();
+const tasteFeedbackSchemaReadyDbs = new WeakSet<object>();
 
 const RESEARCH_METADATA_COLUMNS: Array<{name: string; definition: string}> = [
   {name: 'genres_json', definition: 'TEXT'},
@@ -256,7 +257,7 @@ const BOOTSTRAP_STATEMENTS = [
 ];
 
 async function ensureResearchMetadataColumns(db: D1Database): Promise<void> {
-  if (researchMetadataReady) {
+  if (researchMetadataReadyDbs.has(db)) {
     return;
   }
   try {
@@ -268,87 +269,375 @@ async function ensureResearchMetadataColumns(db: D1Database): Promise<void> {
       }
       try {
         await db.prepare(`ALTER TABLE research_candidates ADD COLUMN ${column.name} ${column.definition}`).run();
-      } catch {
-        // A concurrent request may have added the column; treat it as migrated.
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/duplicate column/i.test(msg)) {
+          throw err;
+        }
       }
     }
-    researchMetadataReady = true;
-  } catch {
-    // Table not created yet; the bootstrap or migration will create it with the columns.
+    researchMetadataReadyDbs.add(db);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/no such table/i.test(msg)) {
+      return;
+    }
+    throw err;
   }
 }
 
 async function ensureWorkspaceSecretsTable(db: D1Database): Promise<void> {
-  if (workspaceSecretsTableReady) {
+  if (workspaceSecretsTableReadyDbs.has(db)) {
     return;
   }
-  try {
-    await db
-      .prepare(
-        `CREATE TABLE IF NOT EXISTS workspace_provider_secrets (
-          id TEXT PRIMARY KEY,
-          workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-          provider TEXT NOT NULL,
-          encrypted_value TEXT NOT NULL,
-          iv TEXT NOT NULL,
-          key_version INTEGER NOT NULL DEFAULT 1,
-          last_four TEXT NOT NULL,
-          last_tested_at TEXT,
-          last_test_status TEXT,
-          last_test_detail TEXT,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          UNIQUE(workspace_id, provider)
-        )`,
-      )
-      .run();
-    await db
-      .prepare(`CREATE INDEX IF NOT EXISTS idx_workspace_secrets_workspace ON workspace_provider_secrets(workspace_id)`)
-      .run();
-    workspaceSecretsTableReady = true;
-  } catch {
-    // Non-fatal in restricted mocks; table operations will surface D1 errors if genuinely unavailable.
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS workspace_provider_secrets (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        encrypted_value TEXT NOT NULL,
+        iv TEXT NOT NULL,
+        key_version INTEGER NOT NULL DEFAULT 1,
+        last_four TEXT NOT NULL,
+        last_tested_at TEXT,
+        last_test_status TEXT,
+        last_test_detail TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(workspace_id, provider)
+      )`,
+    )
+    .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_workspace_secrets_workspace ON workspace_provider_secrets(workspace_id)`)
+    .run();
+  workspaceSecretsTableReadyDbs.add(db);
+}
+
+interface RawTasteSignalRow {
+  id: string;
+  workspace_id: string;
+  dimension: string;
+  value: string;
+  normalized_value?: string | null;
+  weight: number;
+  source: string;
+  source_item_key: string | null;
+  forgotten: number;
+  updated_at: string;
+}
+
+interface RawTasteContributionRow {
+  id: string;
+  workspace_id: string;
+  source_item_key: string;
+  dimension: string;
+  value: string;
+  normalized_value: string;
+  contribution_weight: number;
+  forgotten: number;
+  updated_at: string;
+}
+
+function clampWeight(weight: number): number {
+  return Math.max(-5.0, Math.min(5.0, Math.round(weight * 100) / 100));
+}
+
+function preferCanonicalContribution(
+  existing: RawTasteContributionRow | undefined,
+  candidate: RawTasteContributionRow,
+): RawTasteContributionRow {
+  if (!existing) return candidate;
+  if (existing.forgotten !== candidate.forgotten) {
+    return candidate.forgotten === 0 ? candidate : existing;
   }
+  return candidate.updated_at >= existing.updated_at ? candidate : existing;
+}
+
+function preferCanonicalSignal(
+  existing: RawTasteSignalRow | undefined,
+  candidate: RawTasteSignalRow,
+): RawTasteSignalRow {
+  if (!existing) return candidate;
+  if (existing.forgotten !== candidate.forgotten) {
+    return candidate.forgotten === 0 ? candidate : existing;
+  }
+  return candidate.updated_at >= existing.updated_at ? candidate : existing;
+}
+
+async function rebuildCanonicalTasteLedger(
+  db: D1Database,
+  signalRows: RawTasteSignalRow[],
+  existingContributions: RawTasteContributionRow[],
+): Promise<void> {
+  const contribMap = new Map<string, RawTasteContributionRow>();
+  for (const row of existingContributions) {
+    const norm = normalizeSignalValue(row.normalized_value || row.value);
+    if (!norm) continue;
+    const itemKey = `${row.workspace_id}::${row.source_item_key}::${row.dimension}::${norm}`;
+    contribMap.set(
+      itemKey,
+      preferCanonicalContribution(contribMap.get(itemKey), {
+        ...row,
+        value: row.value.trim().slice(0, 80) || norm,
+        normalized_value: norm.slice(0, 80),
+      }),
+    );
+  }
+
+  const manualMap = new Map<string, RawTasteSignalRow>();
+  const unattributedLearnedBuckets = new Map<string, RawTasteSignalRow[]>();
+
+  for (const row of signalRows) {
+    const norm = normalizeSignalValue(row.value);
+    if (!norm) continue;
+    const trimmedValue = row.value.trim().slice(0, 80) || norm;
+    const source = row.source === 'manual' ? 'manual' : 'learned';
+    if (source === 'manual') {
+      const mKey = `${row.workspace_id}::${row.dimension}::${norm}`;
+      manualMap.set(
+        mKey,
+        preferCanonicalSignal(manualMap.get(mKey), {
+          ...row,
+          value: trimmedValue,
+          normalized_value: norm.slice(0, 80),
+          weight: clampWeight(Number(row.weight || 0)),
+          source: 'manual',
+          source_item_key: null,
+        }),
+      );
+      continue;
+    }
+
+    if (row.source_item_key) {
+      const cKey = `${row.workspace_id}::${row.source_item_key}::${row.dimension}::${norm}`;
+      if (!contribMap.has(cKey)) {
+        contribMap.set(cKey, {
+          id: `legacy:${row.id}`,
+          workspace_id: row.workspace_id,
+          source_item_key: row.source_item_key,
+          dimension: row.dimension,
+          value: trimmedValue,
+          normalized_value: norm.slice(0, 80),
+          contribution_weight: Number(row.weight || 0),
+          forgotten: Number(row.forgotten || 0),
+          updated_at: row.updated_at,
+        });
+      }
+    } else {
+      const uKey = `${row.workspace_id}::${row.dimension}::${norm}`;
+      const bucket = unattributedLearnedBuckets.get(uKey) || [];
+      bucket.push({
+        ...row,
+        value: trimmedValue,
+        normalized_value: norm.slice(0, 80),
+      });
+      unattributedLearnedBuckets.set(uKey, bucket);
+    }
+  }
+
+  const learnedSignalMap = new Map<string, RawTasteSignalRow>();
+
+  for (const [key, rows] of unattributedLearnedBuckets.entries()) {
+    const activeRows = rows.filter((r) => Number(r.forgotten) === 0);
+    const ordered = [...(activeRows.length > 0 ? activeRows : rows)].sort((a, b) =>
+      b.updated_at.localeCompare(a.updated_at),
+    );
+    const latest = ordered[0];
+    if (!latest) continue;
+    const weight =
+      activeRows.length > 0
+        ? clampWeight(activeRows.reduce((sum, r) => sum + Number(r.weight || 0), 0))
+        : clampWeight(Number(latest.weight || 0));
+    learnedSignalMap.set(key, {
+      id: latest.id,
+      workspace_id: latest.workspace_id,
+      dimension: latest.dimension,
+      value: latest.value,
+      normalized_value: latest.normalized_value!,
+      weight,
+      source: 'learned',
+      source_item_key: null,
+      forgotten: activeRows.length > 0 ? 0 : 1,
+      updated_at: latest.updated_at,
+    });
+  }
+
+  const contribBuckets = new Map<string, RawTasteContributionRow[]>();
+  for (const contrib of contribMap.values()) {
+    const key = `${contrib.workspace_id}::${contrib.dimension}::${contrib.normalized_value}`;
+    const bucket = contribBuckets.get(key) || [];
+    bucket.push(contrib);
+    contribBuckets.set(key, bucket);
+  }
+
+  for (const [key, contribs] of contribBuckets.entries()) {
+    const activeContribs = contribs.filter((c) => Number(c.forgotten) === 0);
+    const ordered = [...(activeContribs.length > 0 ? activeContribs : contribs)].sort((a, b) =>
+      b.updated_at.localeCompare(a.updated_at),
+    );
+    const latest = ordered[0];
+    if (!latest) continue;
+
+    const existingAgg = signalRows.find(
+      (r) =>
+        r.source !== 'manual' &&
+        r.workspace_id === latest.workspace_id &&
+        r.dimension === latest.dimension &&
+        normalizeSignalValue(r.value) === latest.normalized_value,
+    );
+
+    const activeSum = activeContribs.reduce((sum, c) => sum + Number(c.contribution_weight || 0), 0);
+    const forgottenAvg =
+      contribs.reduce((sum, c) => sum + Number(c.contribution_weight || 0), 0) / Math.max(1, contribs.length);
+
+    learnedSignalMap.set(key, {
+      id: existingAgg?.id || `agg:${latest.id}`,
+      workspace_id: latest.workspace_id,
+      dimension: latest.dimension,
+      value: latest.value,
+      normalized_value: latest.normalized_value,
+      weight: activeContribs.length > 0 ? clampWeight(activeSum) : clampWeight(forgottenAvg),
+      source: 'learned',
+      source_item_key: latest.source_item_key,
+      forgotten: activeContribs.length > 0 ? 0 : 1,
+      updated_at: latest.updated_at,
+    });
+  }
+
+  const canonicalContribs = Array.from(contribMap.values());
+  const canonicalSignals = [...manualMap.values(), ...learnedSignalMap.values()];
+
+  await db.batch([
+    db.prepare(`DROP TABLE IF EXISTS taste_signal_contributions_repaired`),
+    db.prepare(`CREATE TABLE taste_signal_contributions_repaired (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      source_item_key TEXT NOT NULL,
+      dimension TEXT NOT NULL,
+      value TEXT NOT NULL,
+      normalized_value TEXT NOT NULL,
+      contribution_weight REAL NOT NULL,
+      forgotten INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      UNIQUE(workspace_id, source_item_key, dimension, normalized_value)
+    )`),
+    db.prepare(`DROP TABLE IF EXISTS taste_signals_v2`),
+    db.prepare(`CREATE TABLE taste_signals_v2 (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      dimension TEXT NOT NULL,
+      value TEXT NOT NULL,
+      normalized_value TEXT NOT NULL,
+      weight REAL NOT NULL DEFAULT 1.0,
+      source TEXT NOT NULL DEFAULT 'learned',
+      source_item_key TEXT,
+      forgotten INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      UNIQUE(workspace_id, dimension, normalized_value, source)
+    )`),
+  ]);
+
+  const insertStmts = [
+    ...canonicalContribs.map((c) =>
+      db
+        .prepare(
+          `INSERT INTO taste_signal_contributions_repaired (
+             id, workspace_id, source_item_key, dimension, value, normalized_value, contribution_weight, forgotten, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          c.id,
+          c.workspace_id,
+          c.source_item_key,
+          c.dimension,
+          c.value,
+          c.normalized_value,
+          c.contribution_weight,
+          c.forgotten,
+          c.updated_at,
+        ),
+    ),
+    ...canonicalSignals.map((s) =>
+      db
+        .prepare(
+          `INSERT INTO taste_signals_v2 (
+             id, workspace_id, dimension, value, normalized_value, weight, source, source_item_key, forgotten, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          s.id,
+          s.workspace_id,
+          s.dimension,
+          s.value,
+          s.normalized_value!,
+          s.weight,
+          s.source,
+          s.source_item_key,
+          s.forgotten,
+          s.updated_at,
+        ),
+    ),
+  ];
+
+  for (let i = 0; i < insertStmts.length; i += 50) {
+    await db.batch(insertStmts.slice(i, i + 50));
+  }
+
+  await db.batch([
+    db.prepare(`DROP TABLE IF EXISTS taste_signal_contributions`),
+    db.prepare(`ALTER TABLE taste_signal_contributions_repaired RENAME TO taste_signal_contributions`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_taste_contrib_lookup ON taste_signal_contributions(workspace_id, dimension, normalized_value, forgotten)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_taste_contrib_item ON taste_signal_contributions(workspace_id, source_item_key)`),
+    db.prepare(`DROP TABLE taste_signals`),
+    db.prepare(`ALTER TABLE taste_signals_v2 RENAME TO taste_signals`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_taste_workspace ON taste_signals(workspace_id, forgotten, weight DESC)`),
+  ]);
 }
 
 async function ensureTasteFeedbackSchema(db: D1Database): Promise<void> {
-  if (tasteFeedbackSchemaReady) {
+  if (tasteFeedbackSchemaReadyDbs.has(db)) {
     return;
   }
-  try {
-    const tasteTable = await db
-      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'taste_signals'`)
-      .first<{sql?: string}>();
-    if (!tasteTable?.sql) {
-      return;
-    }
-    const ddl = tasteTable.sql.toLowerCase();
-    if (!ddl.includes('normalized_value') || !ddl.includes('normalized_value, source')) {
-      await db.batch([
-        db.prepare(`CREATE TABLE IF NOT EXISTS taste_signals_v2 (
-          id TEXT PRIMARY KEY,
-          workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-          dimension TEXT NOT NULL,
-          value TEXT NOT NULL,
-          normalized_value TEXT NOT NULL,
-          weight REAL NOT NULL DEFAULT 1.0,
-          source TEXT NOT NULL DEFAULT 'learned',
-          source_item_key TEXT,
-          forgotten INTEGER NOT NULL DEFAULT 0,
-          updated_at TEXT NOT NULL,
-          UNIQUE(workspace_id, dimension, normalized_value, source)
-        )`),
-        db.prepare(`INSERT OR IGNORE INTO taste_signals_v2 (
-          id, workspace_id, dimension, value, normalized_value, weight, source, source_item_key, forgotten, updated_at
+  const tasteTable = await db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'taste_signals'`)
+    .first<{sql?: string}>();
+  if (!tasteTable?.sql) {
+    tasteFeedbackSchemaReadyDbs.add(db);
+    return;
+  }
+
+  const ddl = tasteTable.sql.toLowerCase();
+  const hasV2Columns = ddl.includes('normalized_value') && ddl.includes('normalized_value, source');
+
+  const contribTable = await db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'taste_signal_contributions'`)
+    .first<{sql?: string}>();
+
+  if (!hasV2Columns) {
+    const legacyRowsRes = await db
+      .prepare(
+        `SELECT id, workspace_id, dimension, value, weight, source, source_item_key, forgotten, updated_at
+         FROM taste_signals`,
+      )
+      .all<RawTasteSignalRow>();
+    let existingContribs: RawTasteContributionRow[] = [];
+    if (contribTable?.sql) {
+      const cRes = await db
+        .prepare(
+          `SELECT id, workspace_id, source_item_key, dimension, value, normalized_value, contribution_weight, forgotten, updated_at
+           FROM taste_signal_contributions`,
         )
-        SELECT id, workspace_id, dimension, value, LOWER(TRIM(value)), weight, source, source_item_key, forgotten, updated_at
-        FROM taste_signals
-        ORDER BY ABS(weight) DESC, updated_at DESC`),
-        db.prepare(`DROP TABLE taste_signals`),
-        db.prepare(`ALTER TABLE taste_signals_v2 RENAME TO taste_signals`),
-        db.prepare(`CREATE INDEX IF NOT EXISTS idx_taste_workspace ON taste_signals(workspace_id, forgotten, weight DESC)`),
-      ]);
+        .all<RawTasteContributionRow>();
+      existingContribs = cRes.results || [];
     }
+    await rebuildCanonicalTasteLedger(db, legacyRowsRes.results || [], existingContribs);
+    tasteFeedbackSchemaReadyDbs.add(db);
+    return;
+  }
+
+  if (!contribTable?.sql) {
     await db.batch([
       db.prepare(`CREATE TABLE IF NOT EXISTS taste_signal_contributions (
         id TEXT PRIMARY KEY,
@@ -364,41 +653,78 @@ async function ensureTasteFeedbackSchema(db: D1Database): Promise<void> {
       )`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_taste_contrib_lookup ON taste_signal_contributions(workspace_id, dimension, normalized_value, forgotten)`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_taste_contrib_item ON taste_signal_contributions(workspace_id, source_item_key)`),
-      db.prepare(`INSERT OR IGNORE INTO taste_signal_contributions (
-        id, workspace_id, source_item_key, dimension, value, normalized_value, contribution_weight, forgotten, updated_at
-      )
-      SELECT 'legacy:' || id, workspace_id, source_item_key, dimension, value, normalized_value, weight, forgotten, updated_at
-      FROM taste_signals
-      WHERE source = 'learned' AND source_item_key IS NOT NULL`),
     ]);
-    tasteFeedbackSchemaReady = true;
-  } catch {
-    // Non-fatal in restricted mocks; table operations will surface D1 errors if genuinely unavailable.
   }
+
+  const [signalRowsRes, contribRowsRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT id, workspace_id, dimension, value, normalized_value, weight, source, source_item_key, forgotten, updated_at
+         FROM taste_signals`,
+      )
+      .all<RawTasteSignalRow>(),
+    db
+      .prepare(
+        `SELECT id, workspace_id, source_item_key, dimension, value, normalized_value, contribution_weight, forgotten, updated_at
+         FROM taste_signal_contributions`,
+      )
+      .all<RawTasteContributionRow>(),
+  ]);
+
+  const signalRows = signalRowsRes.results || [];
+  const contribRows = contribRowsRes.results || [];
+  const contribSet = new Set(
+    contribRows.map((c) => `${c.workspace_id}::${c.source_item_key}::${c.dimension}::${normalizeSignalValue(c.normalized_value || c.value)}`),
+  );
+
+  const needsCanonicalRepair =
+    contribRows.some((c) => c.normalized_value !== normalizeSignalValue(c.value) || c.value !== c.value.trim()) ||
+    signalRows.some(
+      (s) =>
+        s.normalized_value !== normalizeSignalValue(s.value) ||
+        s.value !== s.value.trim() ||
+        (s.source === 'learned' &&
+          s.source_item_key !== null &&
+          !contribSet.has(`${s.workspace_id}::${s.source_item_key}::${s.dimension}::${normalizeSignalValue(s.value)}`)),
+    );
+
+  if (needsCanonicalRepair) {
+    await rebuildCanonicalTasteLedger(db, signalRows, contribRows);
+  }
+
+  tasteFeedbackSchemaReadyDbs.add(db);
 }
 
 export async function ensureSchema(db: D1Database): Promise<void> {
-  if (schemaReady) {
+  if (schemaReadyDbs.has(db)) {
     await ensureResearchMetadataColumns(db);
     await ensureWorkspaceSecretsTable(db);
     await ensureTasteFeedbackSchema(db);
     return;
   }
+  let hasWorkspaces = false;
   try {
     await db.prepare('SELECT 1 FROM workspaces LIMIT 1').first();
-    schemaReady = true;
+    hasWorkspaces = true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/no such table/i.test(msg)) {
+      throw err;
+    }
+  }
+
+  if (hasWorkspaces) {
+    schemaReadyDbs.add(db);
     await ensureResearchMetadataColumns(db);
     await ensureWorkspaceSecretsTable(db);
     await ensureTasteFeedbackSchema(db);
     return;
-  } catch {
-    // Fresh local database — initialize tables and category registry
   }
 
   await db.batch(BOOTSTRAP_STATEMENTS.map((sql) => db.prepare(sql)));
-  researchMetadataReady = true;
-  workspaceSecretsTableReady = true;
-  tasteFeedbackSchemaReady = true;
+  researchMetadataReadyDbs.add(db);
+  workspaceSecretsTableReadyDbs.add(db);
+  tasteFeedbackSchemaReadyDbs.add(db);
 
   const seedStmts = DEFAULT_CATEGORIES.map((cat) =>
     db
@@ -409,7 +735,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       .bind(cat.slug, cat.label, cat.description, cat.mediaFamily, cat.isCustom ? 1 : 0, cat.sortOrder, cat.enabled ? 1 : 0),
   );
   await db.batch(seedStmts);
-  schemaReady = true;
+  schemaReadyDbs.add(db);
 }
 
 export async function sha256Hex(input: string): Promise<string> {

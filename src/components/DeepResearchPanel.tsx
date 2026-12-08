@@ -305,6 +305,11 @@ export function DeepResearchPanel({
             </div>
           )}
           <p className="text-sm leading-relaxed text-[#F3F1EC]">{session.finalSynthesis.executiveSummary}</p>
+          {session.finalSynthesis.diagnostics?.pipelineCounts && (
+            <p className="font-mono-tabular text-[11px] text-[#9C9890]">
+              Pipeline: {session.finalSynthesis.diagnostics.pipelineCounts.rawRetrieved} raw → {session.finalSynthesis.diagnostics.pipelineCounts.dedupedUnique} unique → {session.finalSynthesis.diagnostics.pipelineCounts.passedValidation} passed filters → {session.finalSynthesis.diagnostics.pipelineCounts.submittedToNim} sent to NIM → {session.finalSynthesis.diagnostics.pipelineCounts.verifiedCount} verified · {session.finalSynthesis.diagnostics.pipelineCounts.discoveryLeadCount} leads
+            </p>
+          )}
           {session.finalSynthesis.crossCheckNotes.length > 0 && (
             <p className="text-xs text-[#9C9890]">
               {session.finalSynthesis.crossCheckNotes.join(' · ')}

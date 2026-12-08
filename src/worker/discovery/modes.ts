@@ -171,6 +171,21 @@ function skippedJikanResult(): {candidates: RawCandidate[]; status: SourceProvid
   };
 }
 
+function pickDistinctQueries(candidates: Array<string | undefined | null>, limit = 4): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of candidates) {
+    const clean = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : '';
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 async function interpretWithNimOrFallback(
   nim: NimClient,
   mode: DiscoveryMode,
@@ -398,7 +413,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       uncertaintyNote?: string;
     }>;
     noFitReason?: string;
-  }>(systemPrompt, userPrompt, budget, {timeoutMs: 26000});
+  }>(systemPrompt, userPrompt, budget, {timeoutMs: 28000});
 
   const nimAttempt: NimRoleAttemptDiagnostic = {
     role: 'ranking',
@@ -579,7 +594,7 @@ Candidates: ${JSON.stringify(compactCandidates)}`;
       editorialNote:
         deterministic.length > 0
           ? `NIM picks lacked sufficient retrieved evidence (${reason}). Showing deterministic evidence matches below.`
-          : `No verified recommendations qualified (${reason}).`,
+          : `No candidates met Ms. Carter's App minimum evidence or hard-constraint requirements (${reason}).`,
       providerLabel: 'deterministic-metadata-fallback',
       rankingSuccess: false,
       statusCategory: 'valid_model_response_all_candidates_rejected_by_evidence_gate',
@@ -784,28 +799,51 @@ export async function executeDiscoveryMode(
     rawPoolGroups.push(ia.candidates, wiki.candidates, tv.candidates, jikan.candidates, web.candidates);
     modeBoost = 'serendipity';
   } else if (payload.mode === 'hidden_gems') {
-    const qBase = (intent.searchQueries[0] || effectiveQuery)
-      .replace(/\b(?:overlooked|hidden|gems?|underrated)\b/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim() || effectiveQuery;
+    const cleanedAngles = pickDistinctQueries(
+      intent.searchQueries.map((q) =>
+        q
+          .replace(/\b(?:overlooked|hidden|gems?|underrated)\b/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim(),
+      ),
+      4,
+    );
+    const qBase = cleanedAngles[0] || effectiveQuery;
     const q1 =
       constraintTail && !qBase.toLowerCase().includes(constraintTail.toLowerCase())
         ? `${qBase} ${constraintTail}`.trim()
         : qBase;
-    const altQuery = intent.searchQueries.find(
-      (candidateQ) => candidateQ.trim().toLowerCase() !== qBase.trim().toLowerCase(),
+    const altQuery = cleanedAngles.find((candidateQ) => candidateQ.toLowerCase() !== qBase.toLowerCase());
+    const thirdQuery = cleanedAngles.find(
+      (candidateQ) => candidateQ.toLowerCase() !== qBase.toLowerCase() && candidateQ.toLowerCase() !== (altQuery || '').toLowerCase(),
     );
-    const wikiQuery = constraintTail ? `${q1} film` : `${q1} film OR cult`;
-    const [ia, wd, wiki, jikan, web] = await Promise.all([
+    const isSeriesTarget = ['television_series', 'animated_series', 'miniseries', 'anime', 'cartoons', 'everything'].includes(
+      filters.category,
+    );
+    const wikiQuery = isSeriesTarget ? q1 : constraintTail ? `${q1} film` : `${q1} film OR cult`;
+    const webSuffix = isSeriesTarget ? 'underrated series' : 'underrated film';
+    const [ia, wd, wiki, tv, jikan, web] = await Promise.all([
       sources.searchInternetArchive(q1, filters.category, env, budget, 6),
-      sources.searchWikidata(`${q1}`, filters.category, env, budget, 6),
+      sources.searchWikidata(altQuery || q1, filters.category, env, budget, 6),
       sources.searchWikipedia(wikiQuery, filters.category, env, budget, 6),
+      isSeriesTarget
+        ? sources.searchTVMaze(altQuery || q1, env, budget, 6)
+        : Promise.resolve({
+            candidates: [] as RawCandidate[],
+            status: {
+              provider: 'TVMaze',
+              category: 'structured_catalog' as const,
+              status: 'not_run' as const,
+              statusCategory: 'not_run' as const,
+              resultCount: 0,
+            },
+          }),
       useJikan ? sources.searchJikan(q1, env, budget, 5) : Promise.resolve(skippedJikanResult()),
-      sources.searchWeb(`${q1} underrated film`, filters.category, env, budget),
+      sources.searchWeb(`${thirdQuery || altQuery || q1} ${webSuffix}`, filters.category, env, budget),
     ]);
-    statuses.push(ia.status, wd.status, wiki.status, jikan.status, ...web.statuses);
-    rawPoolGroups.push(ia.candidates, wd.candidates, wiki.candidates, jikan.candidates, web.candidates);
-    if (altQuery && budget.canSpend(1)) {
+    statuses.push(ia.status, wd.status, wiki.status, tv.status, jikan.status, ...web.statuses);
+    rawPoolGroups.push(ia.candidates, wd.candidates, wiki.candidates, tv.candidates, jikan.candidates, web.candidates);
+    if (altQuery && altQuery.toLowerCase() !== wikiQuery.toLowerCase() && budget.canSpend(1)) {
       const extraWiki = await sources.searchWikipedia(altQuery, filters.category, env, budget, 5);
       statuses.push(extraWiki.status);
       rawPoolGroups.push(extraWiki.candidates);
@@ -813,20 +851,19 @@ export async function executeDiscoveryMode(
     modeBoost = 'obscurity';
   } else if (payload.mode === 'mood_finder') {
     const moodTerms = [overrides.temporaryMood, filters.mood, ...intent.moods].filter(Boolean).join(' ');
-    const moodQuery = `${moodTerms} ${intent.searchQueries[0] || effectiveQuery}`.trim();
-    const altQuery = intent.searchQueries.find(
-      (candidateQ) => candidateQ.trim().toLowerCase() !== (intent.searchQueries[0] || effectiveQuery).trim().toLowerCase(),
-    );
+    const distinctAngles = pickDistinctQueries([intent.searchQueries[0], ...intent.searchQueries.slice(1), effectiveQuery], 4);
+    const moodQuery = `${moodTerms} ${distinctAngles[0] || effectiveQuery}`.trim();
+    const altQuery = distinctAngles.find((candidateQ) => candidateQ.toLowerCase() !== (distinctAngles[0] || '').toLowerCase());
     const [wiki, tv, jikan, tmdb, web] = await Promise.all([
       sources.searchWikipedia(moodQuery, filters.category, env, budget, 7),
-      sources.searchTVMaze(moodTerms || effectiveQuery, env, budget, 6),
+      sources.searchTVMaze(altQuery || moodTerms || effectiveQuery, env, budget, 6),
       useJikan ? sources.searchJikan(moodQuery, env, budget, 5) : Promise.resolve(skippedJikanResult()),
       sources.searchOptionalTmdb(moodQuery, env, budget, 5),
-      sources.searchWeb(`${moodQuery} film OR series`, filters.category, env, budget),
+      sources.searchWeb(`${altQuery || moodQuery} film OR series`, filters.category, env, budget),
     ]);
     statuses.push(wiki.status, tv.status, jikan.status, tmdb.status, ...web.statuses);
     rawPoolGroups.push(wiki.candidates, tv.candidates, jikan.candidates, tmdb.candidates, web.candidates);
-    if (altQuery && budget.canSpend(1)) {
+    if (altQuery && altQuery.toLowerCase() !== moodQuery.toLowerCase() && budget.canSpend(1)) {
       const extraWiki = await sources.searchWikipedia(altQuery, filters.category, env, budget, 5);
       statuses.push(extraWiki.status);
       rawPoolGroups.push(extraWiki.candidates);
@@ -866,8 +903,9 @@ export async function executeDiscoveryMode(
     rawPoolGroups.push(wiki.candidates, ia.candidates, tv.candidates, jikan.candidates, yt.candidates, web.candidates);
     modeBoost = 'obscurity';
   } else {
-    // quick_picks: Fast parallel multi-source curation across catalogs + general WebSearchAdapter
-    const baseQ = intent.searchQueries[0] || effectiveQuery;
+    // quick_picks: Fast parallel multi-source curation with genuinely distinct query angles
+    const distinctAngles = pickDistinctQueries([...intent.searchQueries, effectiveQuery], 5);
+    const baseQ = distinctAngles[0] || effectiveQuery;
     const categoryQueryTag =
       filters.category === 'miniseries' && !/\bminiseries|mini-series|limited series\b/i.test(baseQ)
         ? 'miniseries'
@@ -875,16 +913,34 @@ export async function executeDiscoveryMode(
           ? 'short film'
           : filters.category === 'documentaries' && !/\bdocumentar/i.test(baseQ)
             ? 'documentary'
-            : '';
+            : filters.category === 'animated_series' && !/\banimated|animation|cartoon\b/i.test(baseQ)
+              ? 'animated series'
+              : '';
     const q = categoryQueryTag ? `${baseQ} ${categoryQueryTag}`.trim() : baseQ;
+    const altAngle1 = distinctAngles[1];
+    const altAngle2 = distinctAngles[2];
     const isCreatorCategory = ['youtube_videos', 'online_creator_content', 'web_series', 'educational_videos'].includes(
       filters.category,
     );
-    const [wiki, tv, jikan, ia, tmdb, yt, web] = await Promise.all([
+    const catalogShortQuery =
+      pickDistinctQueries(
+        [
+          [intent.animationStyle === 'animated' || /\banimated|animation\b/i.test(effectiveQuery) ? 'animated' : '', intent.genres[0]]
+            .filter(Boolean)
+            .join(' '),
+          intent.genres[0],
+          intent.moods[0],
+          altAngle1,
+          q,
+        ],
+        1,
+      )[0] || q;
+    const [wiki, tv, wd, jikan, ia, tmdb, yt, web] = await Promise.all([
       sources.searchWikipedia(q, filters.category, env, budget, 7),
-      sources.searchTVMaze(q, env, budget, 6),
-      useJikan ? sources.searchJikan(q, env, budget, 5) : Promise.resolve(skippedJikanResult()),
-      sources.searchInternetArchive(q, filters.category, env, budget, 4),
+      sources.searchTVMaze(catalogShortQuery, env, budget, 6),
+      sources.searchWikidata(altAngle2 || catalogShortQuery, filters.category, env, budget, 5),
+      useJikan ? sources.searchJikan(catalogShortQuery, env, budget, 5) : Promise.resolve(skippedJikanResult()),
+      sources.searchInternetArchive(altAngle1 || q, filters.category, env, budget, 4),
       sources.searchOptionalTmdb(q, env, budget, 5),
       isCreatorCategory
         ? sources.searchOptionalYouTube(q, env, budget, 5)
@@ -900,33 +956,31 @@ export async function executeDiscoveryMode(
           }),
       sources.searchWeb(q, filters.category, env, budget),
     ]);
-    statuses.push(wiki.status, tv.status, jikan.status, ia.status, tmdb.status, yt.status, ...web.statuses);
+    statuses.push(wiki.status, tv.status, wd.status, jikan.status, ia.status, tmdb.status, yt.status, ...web.statuses);
     rawPoolGroups.push(
       wiki.candidates,
       tv.candidates,
+      wd.candidates,
       jikan.candidates,
       ia.candidates,
       tmdb.candidates,
       yt.candidates,
       web.candidates,
     );
-    // Secondary independent search queries (Wikipedia + Wikidata/TVMaze fallback) when helpful
-    const secondaryQueries = intent.searchQueries.filter(
-      (candidateQ) => candidateQ.trim().toLowerCase() !== baseQ.trim().toLowerCase(),
-    );
-    if (secondaryQueries[0] && budget.canSpend(2)) {
-      const extraWiki = await sources.searchWikipedia(secondaryQueries[0], filters.category, env, budget, 6);
+    // Run additional distinct Wikipedia / TVMaze angles without repeating identical calls
+    if (altAngle1 && altAngle1.toLowerCase() !== q.toLowerCase() && budget.canSpend(2)) {
+      const extraWiki = await sources.searchWikipedia(altAngle1, filters.category, env, budget, 6);
       statuses.push(extraWiki.status);
       rawPoolGroups.push(extraWiki.candidates);
     }
-    if (secondaryQueries[1] && rawPoolGroups.flat().length < 10 && budget.canSpend(2)) {
-      const extraWd = await sources.searchWikidata(secondaryQueries[1], filters.category, env, budget, 5);
-      statuses.push(extraWd.status);
-      rawPoolGroups.push(extraWd.candidates);
+    if (altAngle2 && altAngle2.toLowerCase() !== q.toLowerCase() && altAngle2.toLowerCase() !== (altAngle1 || '').toLowerCase() && budget.canSpend(2)) {
+      const extraWiki2 = await sources.searchWikipedia(altAngle2, filters.category, env, budget, 5);
+      statuses.push(extraWiki2.status);
+      rawPoolGroups.push(extraWiki2.candidates);
     }
     if (tv.candidates.length === 0 && budget.canSpend(1)) {
       const tvKeyword = intent.genres[0] || intent.themes.find((t) => t.length >= 4) || intent.moods[0];
-      if (tvKeyword) {
+      if (tvKeyword && tvKeyword.toLowerCase() !== catalogShortQuery.toLowerCase()) {
         const extraTv = await sources.searchTVMaze(tvKeyword, env, budget, 5);
         statuses.push(extraTv.status);
         rawPoolGroups.push(extraTv.candidates);
@@ -957,7 +1011,7 @@ export async function executeDiscoveryMode(
     const isWiki = next.sources.some((s) => s.source === 'Wikipedia');
     const needsLeadCheck =
       next.categoryHint === 'unknown' ||
-      next.description.length < 180 ||
+      next.description.length < 360 ||
       !/\b(?:is|was)\s+a\s+(?:\d{4}\s+)?(?:[a-z-]+\s+){0,4}(?:film|movie|television series|tv series|miniseries|documentary|animated|anime|short film|web series)\b/i.test(
         next.description.slice(0, 180),
       );
@@ -1018,7 +1072,7 @@ export async function executeDiscoveryMode(
         exclusionCounts.validationRejected += 1;
         return false;
       }
-      if (!matchesRequestedCategory(val.classifiedCategory, filters.category)) {
+      if (!matchesRequestedCategory(val.classifiedCategory, filters.category, c.format)) {
         exclusionCounts.validationRejected += 1;
         return false;
       }
@@ -1122,7 +1176,13 @@ export async function executeDiscoveryMode(
   const fallbackReason =
     ranked.fallbackReason ||
     intentOutcome.fallbackReason ||
-    (!ranked.rankingSuccess ? 'NVIDIA NIM ranking did not run because no candidates passed validation.' : undefined);
+    (!ranked.rankingSuccess
+      ? totalRawRetrieved === 0
+        ? 'No catalog candidates were returned by active search providers.'
+        : filtered.length === 0
+          ? 'Retrieved candidates were filtered out by category, validation, or exclusion constraints before NIM ranking.'
+          : 'NVIDIA NIM ranking did not run for the filtered candidate pool.'
+      : undefined);
   const serperStatus = statuses.find((s) => s.provider === 'Serper Web Search');
   const totalNimLatency =
     (intentOutcome.latencyMs || 0) + (ranked.latencyMs || 0) || undefined;
@@ -1165,10 +1225,19 @@ export async function executeDiscoveryMode(
     discoveryLeadCount,
   };
 
+  const zeroResultEditorial =
+    totalRawRetrieved === 0
+      ? 'No catalog candidates were retrieved from configured providers for this query.'
+      : filtered.length === 0
+        ? `Retrieved ${totalRawRetrieved} raw candidates (${totalDedupedUnique} unique), and all failed category, validation, or exclusion filters.`
+        : ranked.editorialNote;
+
   const finalEditorialNote =
-    ranked.results.length > 0 && verifiedCount === 0
-      ? `${ranked.editorialNote} Note: 0 recommendations met full multi-source and constraint verification, so ${discoveryLeadCount} unverified discovery ${discoveryLeadCount === 1 ? 'lead is' : 'leads are'} listed separately.`
-      : ranked.editorialNote;
+    ranked.results.length === 0
+      ? zeroResultEditorial
+      : verifiedCount === 0
+        ? `${ranked.editorialNote} Note: 0 recommendations met full multi-source and constraint verification, so ${discoveryLeadCount} unverified discovery ${discoveryLeadCount === 1 ? 'lead is' : 'leads are'} listed separately.`
+        : ranked.editorialNote;
 
   const diagnostics: AiDiagnostics = {
     configuredModel: nim.modelName,

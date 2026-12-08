@@ -71,7 +71,10 @@ SCORING & INTEGRITY RULES:
   - narrativeSimilarity (0..20)
   - characterSimilarity (0..15)
   - moodAtmosphere (0..15)
+- Always score every dimension supported by the retrieved synopsis/metadata (including genreAlignment when the medium/genre matches), while keeping each dimension grounded in the text.
+- Return up to 6 to 8 genuinely fitting, diverse candidates ordered best-first (never pad with weak or irrelevant picks; if fewer qualify, return only the qualifying ones, or {"picks": [], "noFitReason": "..."} if none fit).
 - Genre compatibility alone MUST NEVER produce a high score: if a candidate only shares a genre, setting word, or superficial keyword with no premise, narrative, character, or tonal evidence, keep its total <= ${REELMARK_SCORE_CEILINGS.superficialGenreOnlyCap} (or omit it).
+- When "avoid" includes "mainstream" or "obscurityTarget" is "cult_indie" or "obscure_deep_cut", omit or strictly penalize globally famous blockbuster/flagship franchises in favor of lesser-known cult, indie, or international picks.
 - Promote diverse picks across different premises/approaches rather than near-duplicate franchise entries.
 - If candidate metadata is thin or ambiguous, set "uncertainty": "high" | "medium" | "low" and explain the gap in "uncertaintyNote" rather than guessing.
 - If no candidates genuinely fit the user's core premise/constraints, return {"picks": [], "noFitReason": "..."}.

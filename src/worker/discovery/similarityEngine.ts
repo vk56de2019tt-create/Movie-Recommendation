@@ -919,7 +919,12 @@ function explicitCategoryFromQuery(query: string): string | null {
   if (/\b(?:documentaries|documentary films?|docuseries)\b/.test(lower)) return 'documentaries';
   if (/\bweb series\b/.test(lower)) return 'web_series';
   if (/\b(?:miniseries|mini-series|limited series)\b/.test(lower)) return 'miniseries';
-  if (/\banimated\s+(?:tv\s+)?shows?\b|\bcartoon\s+series\b/.test(lower)) return 'animated_series';
+  if (
+    /\banimated\s+(?:[a-z-]+\s+){0,2}(?:tv\s+)?(?:shows?|series)\b|\bcartoon\s+(?:shows?|series)\b/.test(lower) &&
+    !/\bnot\s+animated\b/.test(lower)
+  ) {
+    return 'animated_series';
+  }
   if (/\bcartoon(?:s)?\b/.test(lower) && mentionsShows) return 'cartoons';
   if (/\bshort films?\b/.test(lower)) return 'short_films';
   if (mentionsMovies && !mentionsShows) return 'movies';
@@ -1581,7 +1586,7 @@ Taste Profile Positives: ${ctx.positiveSignals.slice(0, 25).map((s) => `${s.dime
       exclusionCounts.validationRejected += 1;
       return false;
     }
-    if (!matchesRequestedCategory(val.classifiedCategory, effectiveFilters.category)) {
+    if (!matchesRequestedCategory(val.classifiedCategory, effectiveFilters.category, c.format)) {
       exclusionCounts.validationRejected += 1;
       return false;
     }
@@ -1948,7 +1953,13 @@ Candidates: ${JSON.stringify(compact)}`,
             : ' No grounded recommendations matched without a valid reference.'
         }`
       : results.length === 0
-        ? `Resolved ${refSummary}, but found insufficient verified candidates matching "${effectiveFilters.category}" and active exclusions.${modifierNote}${unresolvedNote}`
+        ? `Resolved ${refSummary}, but ${
+            totalRawRetrieved === 0
+              ? 'no catalog candidates were returned for those references'
+              : validCandidates.length === 0
+                ? `retrieved candidates did not pass "${effectiveFilters.category}", validation, or active exclusions`
+                : 'no candidate met Ms. Carter\'s App minimum evidence thresholds'
+          }.${modifierNote}${unresolvedNote}`
         : fallbackUsed
           ? `Resolved ${refSummary}. Shared traits: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote} Ranked via deterministic evidence scoring (${fallbackReason}).${unresolvedNote}`
           : `Analyzed ${refSummary} via ${analysisNim.modelName}. Shared DNA: ${profile.sharedPremiseTraits.slice(0, 2).join('; ')}.${modifierNote}${unresolvedNote}`;

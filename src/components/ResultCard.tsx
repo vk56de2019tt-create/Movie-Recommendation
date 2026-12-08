@@ -90,10 +90,10 @@ export function ResultCard({
                   status === 'fully_verified' ||
                   status === 'catalog_verified_partial_constraints' ||
                   item.catalogVerified === true;
-                const catalogLabel = isCatalogMatch ? 'Catalog verified' : 'Discovery lead';
+                const catalogLabel = isCatalogMatch ? 'Catalog verified' : 'Unverified discovery lead';
                 const catalogTitle = isCatalogMatch
-                  ? 'Matched to a title-specific record on a trusted entertainment catalog.'
-                  : 'Discovered via web or community leads; not matched to a trusted title-specific catalog record.';
+                  ? 'Catalog record verified: matched to a title-specific record on a trusted entertainment catalog.'
+                  : 'Discovery lead only: surfaced via web/community search and not corroborated on a trusted catalog.';
                 const catalogStyle = isCatalogMatch
                   ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
                   : 'border-amber-400/30 bg-amber-500/10 text-amber-200';
@@ -103,17 +103,19 @@ export function ResultCard({
                     ? {
                         label: 'Constraints verified',
                         style: 'border-sky-400/30 bg-sky-500/10 text-sky-200',
-                        title: 'Explicit hard constraints were confirmed in retrieved metadata.',
+                        title: 'Explicit hard constraints (media type, year, runtime, country, language) were confirmed in retrieved metadata.',
                       }
                     : status === 'catalog_verified_partial_constraints' ||
                         unverifiedList.length > 0 ||
                         item.constraintsVerified === null
                       ? {
-                          label: 'Partially verified',
+                          label: unverifiedList.length
+                            ? `Constraints unverified (${unverifiedList.slice(0, 2).join(', ')})`
+                            : 'Constraints unverified',
                           style: 'border-amber-400/30 bg-amber-500/10 text-amber-200',
                           title: unverifiedList.length
-                            ? `Missing metadata for: ${unverifiedList.join(', ')}. Missing metadata is neither confirmed nor violated.`
-                            : 'Some explicit hard-constraint metadata was not retrieved.',
+                            ? `Hard constraints unverified for: ${unverifiedList.join(', ')}. Missing metadata is neither confirmed nor violated.`
+                            : 'Some explicit hard-constraint metadata was not present in retrieved records.',
                         }
                       : null;
 
@@ -139,11 +141,11 @@ export function ResultCard({
             </div>
             <span
               className="font-mono-tabular shrink-0 text-xs text-[#E5A93C]"
-              title="Evidence-fit score, not a verification or probability claim."
+              title="Subjective evidence-fit score based on retrieved synopsis and metadata only; not factual verification of subjective traits."
             >
               {item.confidence === 'insufficient'
                 ? 'Insufficient evidence'
-                : `${item.matchScore}% fit${item.confidence ? ` · ${item.confidence} confidence` : ''}`}
+                : `${item.matchScore}% evidence fit${item.confidence ? ` · ${item.confidence} evidence` : ''}`}
             </span>
           </div>
 
@@ -160,9 +162,12 @@ export function ResultCard({
           {item.scoreBreakdown && (
             <details className="text-xs text-[#9C9890]">
               <summary className="w-fit cursor-pointer underline decoration-white/20 underline-offset-4">
-                Score details (fit score is not verification)
+                Subjective evidence fit (not factual verification)
               </summary>
               <div className="mt-2 space-y-1.5">
+                <p className="text-[11px] text-[#9C9890]/90">
+                  Subjective fit and confidence measure retrieved text/metadata evidence only, not factual verification of creative quality or subjective traits.
+                </p>
                 <p className="font-mono-tabular">
                   Premise {item.scoreBreakdown.premiseSimilarity}/25 · Genre {item.scoreBreakdown.genreAlignment}/20 · Story {item.scoreBreakdown.narrativeSimilarity}/20 · Character {item.scoreBreakdown.characterSimilarity}/15 · Tone {item.scoreBreakdown.moodAtmosphere}/15
                   {item.scoreBreakdown.userPreferences !== 0
