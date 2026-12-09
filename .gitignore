@@ -7,7 +7,10 @@ coverage/
 .env*
 !.env.example
 .dev.vars*
+dev.vars
+dev.vars.*
 .wrangler/
+.aistudio/
 
 # Local evaluation outputs (regenerate with `npm run eval`)
 eval_results.json
